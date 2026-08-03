@@ -660,6 +660,158 @@ class HaplotypeCluster:
             logger.warning("Failed to run HaplotypeCluster. skipped")
 
 
+class RefGuidedScaffolding:
+    """Generate cluster-local initial tours from assembly-to-reference PAF.
+
+    Reference guidance is an initializer, analogous to HapHiC fast sorting.  It
+    never moves a contig between clusters; downstream optimizers may refine the
+    generated tours with contact evidence.
+    """
+
+    PAF_COLUMNS = [
+        "query", "query_length", "query_start", "query_end", "strand",
+        "target", "target_length", "target_start", "target_end", "matches",
+        "block_length", "mapq",
+    ]
+
+    def __init__(
+        self,
+        clustertable,
+        paf,
+        output_dir=".",
+        min_mapq=1,
+        min_identity=0.90,
+        require_mapped=False,
+    ):
+        self.clustertable = (
+            clustertable
+            if isinstance(clustertable, ClusterTable)
+            else ClusterTable(clustertable)
+        )
+        self.paf = Path(paf).absolute()
+        self.output_dir = Path(output_dir).absolute()
+        self.min_mapq = int(min_mapq)
+        self.min_identity = float(min_identity)
+        self.require_mapped = require_mapped
+
+    @staticmethod
+    def _natural_key(value):
+        return [
+            (1, int(part)) if part.isdigit() else (0, part.lower())
+            for part in re.split(r"(\d+)", str(value))
+        ]
+
+    def read_paf(self):
+        if not self.paf.is_file() or self.paf.stat().st_size == 0:
+            raise ValueError(
+                f"Reference-guided PAF is missing or empty: {self.paf}"
+            )
+
+        try:
+            df = pd.read_csv(
+                self.paf,
+                sep=r"\s+",
+                header=None,
+                usecols=range(12),
+                names=self.PAF_COLUMNS,
+                comment="#",
+            )
+        except (OSError, pd.errors.ParserError, ValueError) as exc:
+            raise ValueError(
+                f"Failed to parse reference-guided PAF `{self.paf}`: {exc}"
+            ) from exc
+
+        numeric_columns = [
+            "target_start", "target_end", "query_start", "query_end",
+            "matches", "block_length", "mapq",
+        ]
+        for column in numeric_columns:
+            df[column] = pd.to_numeric(df[column], errors="coerce")
+        df = df.dropna(subset=numeric_columns + ["target", "query", "strand"])
+        df["identity"] = df["matches"] / df["block_length"].replace(0, np.nan)
+        df = df[
+            (df["mapq"] >= self.min_mapq)
+            & (df["identity"] >= self.min_identity)
+            & df["strand"].isin(["+", "-"])
+        ].copy()
+        if df.empty:
+            return df
+
+        # Merge split alignments before resolving the best reference placement.
+        df = (
+            df.groupby(["target", "query", "strand"], sort=False, as_index=False)
+            .agg(
+                target_start=("target_start", "min"),
+                target_end=("target_end", "max"),
+                matches=("matches", "sum"),
+                block_length=("block_length", "sum"),
+                mapq=("mapq", "max"),
+            )
+        )
+        df["identity"] = df["matches"] / df["block_length"].replace(0, np.nan)
+        df["reference_position"] = (
+            df["target_start"] + df["target_end"]
+        ) / 2.0
+        return df[df["identity"] >= self.min_identity]
+
+    def _group_tour(self, group, contigs, alignments):
+        contig_set = set(contigs)
+        group_alignments = alignments[alignments["query"].isin(contig_set)]
+        placements = {}
+
+        if not group_alignments.empty:
+            target_support = group_alignments.groupby("target")["matches"].sum()
+            dominant_target = sorted(
+                target_support.items(),
+                key=lambda item: (-item[1], self._natural_key(item[0])),
+            )[0][0]
+            dominant = group_alignments[group_alignments["target"] == dominant_target]
+            for contig, candidates in dominant.groupby("query", sort=False):
+                best = candidates.sort_values(
+                    ["matches", "mapq", "identity"], ascending=False
+                ).iloc[0]
+                placements[contig] = (
+                    float(best["reference_position"]),
+                    str(best["strand"]),
+                )
+
+        if self.require_mapped and not placements:
+            raise ValueError(
+                f"Reference guidance produced no usable placements for group `{group}`."
+            )
+
+        original_rank = {contig: rank for rank, contig in enumerate(contigs)}
+        mapped = sorted(
+            placements,
+            key=lambda contig: (placements[contig][0], original_rank[contig]),
+        )
+        unmapped = [contig for contig in contigs if contig not in placements]
+        return [
+            f"{contig}{placements[contig][1]}" for contig in mapped
+        ] + [f"{contig}+" for contig in unmapped]
+
+    def run(self):
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        alignments = self.read_paf()
+        tours = []
+        mapped_contigs = set(alignments["query"]) if not alignments.empty else set()
+        cluster_contigs = set(self.clustertable.contigs)
+        logger.info(
+            "Generating reference-guided initial tours (%d/%d clustered contigs mapped).",
+            len(mapped_contigs & cluster_contigs),
+            len(cluster_contigs),
+        )
+
+        for group, contigs in self.clustertable.data.items():
+            tour_path = self.output_dir / f"{group}.tour"
+            tour = self._group_tour(group, contigs, alignments)
+            with open(tour_path, "w") as stream:
+                stream.write(">INIT\n")
+                stream.write(" ".join(tour) + "\n")
+            tours.append(str(tour_path))
+        return tours
+
+
 class Rename:
     ## wfmash
     PAF_HEADER = [
@@ -708,8 +860,20 @@ class Rename:
         tmp_dir="rename_workdir",
         force=False,
         aligner="wfmash",
+        rename_groups=True,
+        orient_groups=True,
+        order_groups=True,
+        preserve_unmapped=False,
+        require_mapped_groups=False,
+        reuse_alignment=False,
     ):
-        self.aligner = self._pick_aligner(aligner)
+        if reuse_alignment:
+            aligner = (aligner or "").lower().strip()
+            if aligner not in {"wfmash", "minigraph", "minimap2"}:
+                raise ValueError(f"Unsupported aligner: {aligner}")
+            self.aligner = aligner
+        else:
+            self.aligner = self._pick_aligner(aligner)
 
         self.ref = Path(ref).absolute()
         self.fasta = Path(fasta).absolute()
@@ -729,6 +893,11 @@ class Rename:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.force = force
+        self.rename_groups = rename_groups
+        self.orient_groups = orient_groups
+        self.order_groups = order_groups
+        self.preserve_unmapped = preserve_unmapped
+        self.require_mapped_groups = require_mapped_groups
        
 
 
@@ -996,6 +1165,7 @@ class Rename:
         preserving local overlaps/contig states natively present in the input AGP.
         """
         tmp_out = f"{out_agp_file}.tmp"
+        output_sort_keys = {}
         with open(tmp_out, "w") as out:
 
             def process_group(group_lines):
@@ -1003,7 +1173,11 @@ class Rename:
                     return []
                 chrom = group_lines[0].split("\t")[0]
                 action = rename_actions.get(
-                    chrom, {"new_name": chrom, "reverse": False}
+                    chrom,
+                    {"new_name": chrom, "reverse": False, "sort_key": chrom},
+                )
+                output_sort_keys[action["new_name"]] = action.get(
+                    "sort_key", action["new_name"]
                 )
 
                 new_lines = []
@@ -1069,13 +1243,22 @@ class Rename:
                     part_num = int(parts[3])
                 except Exception:
                     part_num = 0
-                body_rows.append((obj, obj_beg, part_num, line))
+                sort_key = output_sort_keys.get(obj, obj)
+                body_rows.append((sort_key, obj, obj_beg, part_num, line))
 
-        body_rows.sort(key=lambda x: (natsorted([x[0]])[0], x[1], x[2]))
+        def natural_key(value):
+            return [
+                (1, int(part)) if part.isdigit() else (0, part.lower())
+                for part in re.split(r"(\d+)", str(value))
+            ]
+
+        body_rows.sort(
+            key=lambda x: (natural_key(x[0]), natural_key(x[1]), x[2], x[3])
+        )
 
         with open(out_agp_file, "w") as out:
             out.writelines(header_lines)
-            out.writelines([r[3] for r in body_rows])
+            out.writelines([r[4] for r in body_rows])
 
         try:
             os.remove(tmp_out)
@@ -1357,13 +1540,20 @@ class Rename:
         for ref_first_chrom, chrom_list in first_chrom_to_other_chroms.items():
             sub_df = paf[paf["group"] == ref_first_chrom]
             if sub_df.empty:
+                logger.warning(
+                    f"No usable reference mapping for scaffold group(s): "
+                    f"{', '.join(map(str, chrom_list))}."
+                )
                 for chrom2 in chrom_list:
+                    unmapped_name = (
+                        chrom2 if self.preserve_unmapped else f"unrenamed_{chrom2}"
+                    )
                     rename_actions[chrom2] = {
-                        "new_name": f"unrenamed_{chrom2}",
-                        "ref_chrom": f"unrenamed_{chrom2}",
+                        "new_name": unmapped_name,
+                        "ref_chrom": unmapped_name,
                         "reverse": False,
                     }
-                    renamed_chrom_ref_list.append(f"unrenamed_{chrom2}")
+                    renamed_chrom_ref_list.append(unmapped_name)
                 continue
 
             assign_ref_group = sub_df.groupby("contig2")["matches"].sum().idxmax()
@@ -1439,18 +1629,25 @@ class Rename:
                     final_name = ref_chrom
                 else:
                     final_name = action["new_name"]
-                orient = "-" if action.get("reverse", False) else "+"
+                effective_name = final_name if self.rename_groups else chrom
+                effective_reverse = (
+                    action["reverse"] if self.orient_groups else False
+                )
+                sort_key = ref_chrom if self.order_groups else chrom
+                orient = "-" if effective_reverse else "+"
 
                 final_actions[chrom] = {
-                    "new_name": final_name,
-                    "reverse": action["reverse"],
+                    "new_name": effective_name,
+                    "reverse": effective_reverse,
+                    "sort_key": sort_key,
                 }
                 logger.debug(
-                    f"Rename {chrom} to {final_name} (rev={action['reverse']})"
+                    f"Reference guidance for {chrom}: name={effective_name}, "
+                    f"reference={ref_chrom}, reverse={effective_reverse}"
                 )
-                print(f"{chrom}\t{final_name}\t{orient}", file=out_rename)
+                print(f"{chrom}\t{effective_name}\t{orient}", file=out_rename)
 
-                if action["reverse"]:
+                if effective_reverse:
                     print(f"{chrom}", file=out_reverse)
 
         logger.info(f"Rename list output: {self.output_prefix}.rename.list")
@@ -1460,49 +1657,68 @@ class Rename:
         logger.info(f"Modified AGP has been written to {self.output}.")
 
     def run(self):
-        # tmpDir =  tempfile.mkdtemp(prefix=self.tmp_dir, dir='./')
-        tmpDir = self.tmp_dir
-        if Path(tmpDir).exists():
-            logger.info("Working on existing directory: {}".format(tmpDir))
+        start_dir = Path.cwd()
+        tmp_dir = Path(self.tmp_dir)
+        if not tmp_dir.is_absolute():
+            tmp_dir = start_dir / tmp_dir
+
+        if tmp_dir.exists():
+            logger.info(f"Working on existing directory: {tmp_dir}")
         else:
-            Path(tmpDir).mkdir(parents=True, exist_ok=True)
-            logger.info("Working on directory: {}".format(tmpDir))
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(f"Working on directory: {tmp_dir}")
 
-        os.chdir(tmpDir)
-        workdir = os.getcwd()
+        pseudo_agp_generated = False
+        try:
+            os.chdir(tmp_dir)
+            workdir = os.getcwd()
 
-        if not self.agp:
-            logger.info("No AGP provided, generating pseudo AGP from input FASTA.")
-            self.get_pseudo_agp()
-            pseudo_agp_generated = True
-        else:
-            pseudo_agp_generated = False
+            if not self.agp:
+                logger.info("No AGP provided, generating pseudo AGP from input FASTA.")
+                self.get_pseudo_agp()
+                pseudo_agp_generated = True
 
-        _, first_contigs_db, first_chrom_to_other_chroms = self.get_contigs()
-        if (
-            Path(self.paf).exists()
-            and Path(self.paf).stat().st_size > 0
-            and not self.force
-        ):
-            logger.warning(
-                f"PAF file `{self.paf}` exists, skipped mapping step, you can set `--force` to rerun mapping."
-            )
-        else:
-            self.global_align()
+            _, first_contigs_db, first_chrom_to_other_chroms = self.get_contigs()
+            if not first_contigs_db:
+                raise ValueError(
+                    f"No scaffold groups could be read from AGP: {self.agp}"
+                )
 
-        ref_align_df = self.read_paf(first_contigs_db)
+            if (
+                Path(self.paf).exists()
+                and Path(self.paf).stat().st_size > 0
+                and not self.force
+            ):
+                logger.warning(
+                    f"PAF file `{self.paf}` exists, skipped mapping step, "
+                    "use --force or --mono-force to rerun mapping."
+                )
+            else:
+                self.global_align()
 
-        self.align2(ref_align_df, first_chrom_to_other_chroms, workdir)
+            ref_align_df = self.read_paf(first_contigs_db)
+            ref_align_df = ref_align_df.dropna(subset=["group"])
+            if ref_align_df.empty and self.require_mapped_groups:
+                raise ValueError(
+                    "Reference guidance produced no usable alignments for the "
+                    "scaffold groups."
+                )
 
-        agp2fasta(self.output, str(self.fasta), f"{self.output_prefix}.fasta")
+            self.align2(ref_align_df, first_chrom_to_other_chroms, workdir)
 
-        if Path(self.first_contig).exists():
-            os.remove(self.first_contig)
+            if not self.output.is_file() or self.output.stat().st_size == 0:
+                raise ValueError(
+                    f"Reference-guided AGP output is missing or empty: {self.output}"
+                )
+            agp2fasta(self.output, str(self.fasta), f"{self.output_prefix}.fasta")
 
-        os.chdir("../")
-        if pseudo_agp_generated:
-            os.remove(f"{self.output}")
-        # shutil.rmtree(tmpDir)
+            if Path(self.first_contig).exists():
+                os.remove(self.first_contig)
+
+            if pseudo_agp_generated and self.output.exists():
+                os.remove(self.output)
+        finally:
+            os.chdir(start_dir)
 
 
 class AllhicOptimize:
@@ -1511,6 +1727,9 @@ class AllhicOptimize:
         clustertable,
         count_re,
         clm,
+        ref_guided_paf=None,
+        ref_guided_min_mapq=1,
+        ref_guided_min_identity=0.90,
         allele_table=None,
         fasta=None,
         corrected=False,
@@ -1533,6 +1752,11 @@ class AllhicOptimize:
 
         self.count_re = CountRE(count_re, minRE=1)
         self.clm_file = str(Path(clm).absolute())
+        self.ref_guided_paf = (
+            Path(ref_guided_paf).absolute() if ref_guided_paf else None
+        )
+        self.ref_guided_min_mapq = ref_guided_min_mapq
+        self.ref_guided_min_identity = ref_guided_min_identity
         self.allele_table = str(Path(allele_table).absolute()) if allele_table else None
         self.fasta = Path(fasta).absolute() if fasta else None
         self.corrected = corrected
@@ -1606,7 +1830,8 @@ class AllhicOptimize:
 
     @staticmethod
     def run_allhic_optimize(
-        allhic_path, count_re, clm, seed, npop, ngen, mutpb, logDist
+        allhic_path, count_re, clm, seed, npop, ngen, mutpb, logDist,
+        resume=False,
     ):
         cmd = [
             allhic_path,
@@ -1624,11 +1849,14 @@ class AllhicOptimize:
         ]
         if logDist:
             cmd.append("--logDist")
+        if resume:
+            cmd.append("--resume")
         run_cmd(cmd, log=os.devnull, out2err=True)
         return count_re.replace(".txt", ".tour")
 
     @staticmethod
-    def _run(allhic_path, count_re, clm, workdir, seed, npop, ngen, mutpb, logDist):
+    def _run(allhic_path, count_re, clm, workdir, seed, npop, ngen, mutpb,
+             logDist, resume=False):
         os.chdir(workdir)
 
         try:
@@ -1648,6 +1876,12 @@ class AllhicOptimize:
 
         out_tour = count_re.replace(".txt", ".tour")
         if len(contigs) == 1:
+            if resume and Path(out_tour).is_file() and Path(out_tour).stat().st_size > 0:
+                logger.info(
+                    f"Keep reference-guided tour for singleton group ({contigs[0]}): "
+                    f"{out_tour}"
+                )
+                return out_tour
             ctg = contigs[0]
             with open(out_tour, "w") as out:
                 out.write(f"{ctg}+\n")
@@ -1657,17 +1891,18 @@ class AllhicOptimize:
             return out_tour
 
         tmp_res = AllhicOptimize.run_allhic_optimize(
-            allhic_path, count_re, clm, seed, npop, ngen, mutpb, logDist
+            allhic_path, count_re, clm, seed, npop, ngen, mutpb, logDist,
+            resume=resume,
         )
 
         return tmp_res
 
     @staticmethod
     def _process_group(args):
-        group, contigs, count_re, allhic_path, workdir, seed, npop, ngen, mutpb, logDist = args
+        group, contigs, count_re, allhic_path, workdir, seed, npop, ngen, mutpb, logDist, resume = args
         tmp_count_re = AllhicOptimize.extract_count_re(group, contigs, count_re)
         tmp_clm = f"{group}.clm"
-        return (allhic_path, tmp_count_re, tmp_clm, workdir, seed, npop, ngen, mutpb, logDist)
+        return (allhic_path, tmp_count_re, tmp_clm, workdir, seed, npop, ngen, mutpb, logDist, resume)
 
     def run(self):
         from ..cli import build
@@ -1702,6 +1937,7 @@ class AllhicOptimize:
                     self.ngen,
                     self.mutpb,
                     self.logDist,
+                    bool(self.ref_guided_paf),
                 )
             )
 
@@ -1709,6 +1945,15 @@ class AllhicOptimize:
             args = pool.map(AllhicOptimize._process_group, args)
 
         AllhicOptimize.extract_clm_rust(self.clm_file, self.clusterfile, self.log_dir)
+
+        if self.ref_guided_paf:
+            RefGuidedScaffolding(
+                self.clustertable,
+                self.ref_guided_paf,
+                output_dir=workdir,
+                min_mapq=self.ref_guided_min_mapq,
+                min_identity=self.ref_guided_min_identity,
+            ).run()
 
         total_cpu_of_machine = cpu_count()
         if self.threads * 2 > total_cpu_of_machine:
@@ -1799,6 +2044,9 @@ class HapHiCSort:
         count_re,
         clm,
         split_contacts,
+        ref_guided_paf=None,
+        ref_guided_min_mapq=1,
+        ref_guided_min_identity=0.90,
         skip_allhic=False,
         allele_table=None,
         fasta=None,
@@ -1824,6 +2072,11 @@ class HapHiCSort:
 
         self.clm_file = str(Path(clm).absolute()) if clm else None
         self.split_contacts = Path(split_contacts).absolute()
+        self.ref_guided_paf = (
+            Path(ref_guided_paf).absolute() if ref_guided_paf else None
+        )
+        self.ref_guided_min_mapq = ref_guided_min_mapq
+        self.ref_guided_min_identity = ref_guided_min_identity
         self.skip_allhic = skip_allhic
         self.allele_table = str(Path(allele_table).absolute()) if allele_table else None
         self.fasta = Path(fasta).absolute() if fasta else None
@@ -1911,6 +2164,7 @@ class HapHiCSort:
         logDist=False,
         allhic_path="allhic",
         skip_allhic=False,
+        skip_fast_sort=False,
         threads=4,
         log_dir="logs",
     ):
@@ -1961,6 +2215,8 @@ class HapHiCSort:
 
         if logDist:
             cmd.append("--logDist")
+        if skip_fast_sort:
+            cmd.append("--skip_fast_sort")
         cmd.extend(txt)
         with open("HapHiC_sort.cmd.sh", "w") as out:
             print("/usr/bin/bash", file=out)
@@ -1974,6 +2230,7 @@ class HapHiCSort:
         split_contacts,
         workdir,
         skip_allhic=True,
+        skip_fast_sort=False,
         seed=42,
         npop=100,
         ngen=5000,
@@ -1994,6 +2251,7 @@ class HapHiCSort:
             logDist,
             allhic_path,
             skip_allhic,
+            skip_fast_sort,
             threads,
             log_dir,
         )
@@ -2027,26 +2285,37 @@ class HapHiCSort:
         else:
             HapHiCSort.extract_clm_rust(self.clm_file, self.clusterfile, self.log_dir)
 
+        if self.ref_guided_paf:
+            RefGuidedScaffolding(
+                self.clustertable,
+                self.ref_guided_paf,
+                output_dir=workdir,
+                min_mapq=self.ref_guided_min_mapq,
+                min_identity=self.ref_guided_min_identity,
+            ).run()
+
         total_cpu_of_machine = cpu_count()
         if self.threads * 2 > total_cpu_of_machine:
             threads = total_cpu_of_machine // 2
             logger.info(f"Use {threads} threads to run optimize.")
         else:
             threads = self.threads
-        HapHiCSort._run(
-            self.count_re_path,
-            self.split_contacts,
-            "./",
-            seed=self.seed,
-            npop=self.npop,
-            ngen=self.ngen,
-            mutpb=self.mutpb,
-            logDist=self.logDist,
-            allhic_path=self.allhic_path,
-            skip_allhic=self.skip_allhic,
-            threads=threads,
-            log_dir=self.log_dir,
-        )
+        if not (self.ref_guided_paf and self.skip_allhic):
+            HapHiCSort._run(
+                self.count_re_path,
+                self.split_contacts,
+                "./",
+                seed=self.seed,
+                npop=self.npop,
+                ngen=self.ngen,
+                mutpb=self.mutpb,
+                logDist=self.logDist,
+                allhic_path=self.allhic_path,
+                skip_allhic=self.skip_allhic,
+                skip_fast_sort=bool(self.ref_guided_paf),
+                threads=threads,
+                log_dir=self.log_dir,
+            )
 
         os.chdir(workdir)
 

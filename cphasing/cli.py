@@ -143,7 +143,15 @@ PIPE_OPTION_GROUPS = [
         {
             "name": "Options of Input Files",
             "options": ["--fasta", "--gfa", "--porec-data", "--paf", "--porectable", 
-                            "--pairs", "--hic1", "--hic2"]
+                            "--pairs", "--hic1", "--hic2", "--mono-ref"]
+        },
+        {
+            "name": "Options of Monoploid-reference Guidance",
+            "options": ["--mono-aligner", "--mono-min-mapq",
+                        "--mono-min-identity", "--mono-force",
+                        "--disable-mono-prepartition",
+                        "--disable-mono-guided-scaffolding",
+                        "--disable-mono-rename"]
         },
         {
             "name": "Advance Options of Pipeline",
@@ -815,6 +823,59 @@ def cli(verbose, quiet):
     type=click.Path(exists=True)
 )
 @click.option(
+    '--mono-ref',
+    metavar='PATH',
+    type=click.Path(exists=True, file_okay=True, dir_okay=False, readable=True),
+    default=None,
+    help='Monoploid or closely related reference FASTA used to guide '
+         'prepartition, scaffolding, and final chromosome naming.',
+)
+@click.option(
+    '--mono-aligner',
+    type=click.Choice(['minimap2', 'minigraph', 'wfmash']),
+    default='minigraph',
+    show_default=True,
+    help='Aligner used by monoploid-reference guidance stages.',
+)
+@click.option(
+    '--mono-min-mapq',
+    type=click.IntRange(min=0),
+    default=1,
+    show_default=True,
+    help='Minimum mapping quality for reference-guided prepartition.',
+)
+@click.option(
+    '--mono-min-identity',
+    type=click.FloatRange(min=0.0, max=1.0),
+    default=0.90,
+    show_default=True,
+    help='Minimum alignment identity for reference-guided prepartition.',
+)
+@click.option(
+    '--mono-force',
+    is_flag=True,
+    default=False,
+    help='Regenerate monoploid-reference alignments and derived outputs.',
+)
+@click.option(
+    '--disable-mono-prepartition',
+    is_flag=True,
+    default=False,
+    help='Disable automatic reference-guided first-cluster generation.',
+)
+@click.option(
+    '--disable-mono-guided-scaffolding',
+    is_flag=True,
+    default=False,
+    help='Disable reference-guided ordering and orientation of scaffolds.',
+)
+@click.option(
+    '--disable-mono-rename',
+    is_flag=True,
+    default=False,
+    help='Keep the original scaffold names instead of reference-guided names.',
+)
+@click.option(
     '--disable-merge-in-first',
     '--disable-merge-first',
     help="""
@@ -1238,6 +1299,14 @@ def pipeline(fasta,
             init_resolution1,
             init_resolution2,
             first_cluster,
+            mono_ref,
+            mono_aligner,
+            mono_min_mapq,
+            mono_min_identity,
+            mono_force,
+            disable_mono_prepartition,
+            disable_mono_guided_scaffolding,
+            disable_mono_rename,
             disable_merge_in_first,
             disable_merge_use_allele,
             allelic_positive_factor,
@@ -1328,6 +1397,27 @@ def pipeline(fasta,
     from .pipeline.pipeline import run 
     from .utilities import is_fastx
 
+    if mono_ref:
+        if (disable_mono_prepartition
+                and disable_mono_guided_scaffolding
+                and disable_mono_rename):
+            raise click.UsageError(
+                "--mono-ref would be unused because all monoploid-reference "
+                "guidance stages are disabled."
+            )
+        if first_cluster and not disable_mono_prepartition:
+            raise click.UsageError(
+                "--mono-ref automatic prepartition conflicts with "
+                "--first-cluster. Choose either a supplied cluster table or "
+                "automatic reference-guided prepartition; alternatively add "
+                "--disable-mono-prepartition."
+            )
+    elif (mono_force or disable_mono_prepartition
+            or disable_mono_guided_scaffolding or disable_mono_rename):
+        raise click.UsageError(
+            "Monoploid-reference guidance options require --mono-ref."
+        )
+
     try:
         allelic_positive_factor = float(allelic_positive_factor)
     except ValueError:
@@ -1386,6 +1476,8 @@ def pipeline(fasta,
                     f"min_weight={min_weight}, min_cis_weight={min_cis_weight}, "
                     f"edge_length={edge_length}, alleles_trim_length={alleles_trim_length}")
 
+    if scaffolding_method == "fast":
+        scaffolding_method == "haphic_fast"
 
     if edge_length != "None" and edge_length != "none" and edge_length is not None:
         edge_length = edge_length
@@ -1457,6 +1549,14 @@ def pipeline(fasta,
             init_resolution1=init_resolution1,
             init_resolution2=init_resolution2,
             first_cluster=first_cluster,
+            mono_ref=mono_ref,
+            mono_aligner=mono_aligner,
+            mono_min_mapq=mono_min_mapq,
+            mono_min_identity=mono_min_identity,
+            mono_force=mono_force,
+            disable_mono_prepartition=disable_mono_prepartition,
+            disable_mono_guided_scaffolding=disable_mono_guided_scaffolding,
+            disable_mono_rename=disable_mono_rename,
             normalize=normalize,
             allelic_factor=allelic_factor,
             disable_merge_in_first=disable_merge_in_first,
@@ -1498,6 +1598,10 @@ def pipeline(fasta,
         export_log(f"cphasing_{today}.log.txt")
 
         logger.exception(e)
+        if mono_ref:
+            raise click.ClickException(
+                f"Monoploid-reference pipeline stage failed: {e}"
+            ) from e
         
 
     os.chdir(outdir_abs)
@@ -3690,6 +3794,13 @@ def kprune(alleletable, contacts,
     show_default=True,
 )
 @click.option(
+    '--aligner',
+    help="The aligner used for mapping.",
+    type=click.Choice(["minimap2", "minigraph", "wfmash", ]),
+    default="minigraph",
+    show_default=True
+)
+@click.option(
     "-o",
     "--output",
     metavar="PATH",
@@ -3697,12 +3808,12 @@ def kprune(alleletable, contacts,
     help="Path of output cluster table.",
     show_default=True,
 )
-def prepartition(ref, query, threads, output):
+def prepartition(ref, query, threads, aligner, output):
     """
     Prepartition contigs by mapping it to a reference.
     """
     from .prepartition import PrePartition
-    pp = PrePartition(ref, query, threads=threads, output=output)
+    pp = PrePartition(ref, query, threads=threads, aligner=aligner, output=output)
     pp.run()
 
 
@@ -5575,12 +5686,12 @@ def fasta_dup(fasta, collapsed_list, output):
     "--scaffolding-method",
     "method",
     metavar="STR",
-    help="The method of scaffolding, `['precision', 'cphasing', 'allhic', 'haphic_fast']`. "
+    help="The method of scaffolding, `['precision', 'cphasing', 'allhic', 'fast']`. "
     "precision: haphic_fastsort + allhic, which will quicker than allhic only. "
     "It is worth noting that `allhic` in `C-Phasing` is parameterized to "
     "achieve better results than the previous version",
     default="precision",
-    type=click.Choice(["precision", "cphasing", "allhic", "haphic_fast"]),
+    type=click.Choice(["precision", "cphasing", "allhic", "fast", "haphic_fast"]),
     show_default=True
 )
 @click.option(
@@ -5589,6 +5700,26 @@ def fasta_dup(fasta, collapsed_list, output):
     default="allhic",
     help="Path of the allhic executable, only used when method is `allhic` or `precision`.",
     show_default=True,
+)
+@click.option(
+    "--ref-guided-paf",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Assembly-to-reference PAF used to initialize scaffold tours.",
+)
+@click.option(
+    "--ref-guided-min-mapq",
+    type=click.IntRange(min=0),
+    default=1,
+    show_default=True,
+    help="Minimum mapping quality for reference-guided tour anchors.",
+)
+@click.option(
+    "--ref-guided-min-identity",
+    type=click.FloatRange(min=0.0, max=1.0),
+    default=0.90,
+    show_default=True,
+    help="Minimum alignment identity for reference-guided tour anchors.",
 )
 @click.option(
     "-ehc",
@@ -5694,6 +5825,9 @@ def scaffolding(clustertable, count_re, clm,
                 corrected,
                 method,
                 allhic_path,
+                ref_guided_paf,
+                ref_guided_min_mapq,
+                ref_guided_min_identity,
                 enable_haplotype_cluster,
                 keep_temp,
                 output, 
@@ -5732,8 +5866,17 @@ def scaffolding(clustertable, count_re, clm,
     if fasta is None:
         logger.warning("Will not generate the agp file, because the fasta not be specified")                               
 
+    if ref_guided_paf and method == "cphasing":
+        raise click.UsageError(
+            "--ref-guided-paf is supported by precision, allhic, and fast methods"
+        )
+
     if method == "allhic":
-        ao = AllhicOptimize(clustertable, count_re, clm, allele_table=allele_table, corrected=corrected,
+        ao = AllhicOptimize(clustertable, count_re, clm,
+                                ref_guided_paf=ref_guided_paf,
+                                ref_guided_min_mapq=ref_guided_min_mapq,
+                                ref_guided_min_identity=ref_guided_min_identity,
+                                allele_table=allele_table, corrected=corrected,
                                 allhic_path=allhic_path, enable_haplotype_cluster=enable_haplotype_cluster,
                                 fasta=fasta, keep_temp=keep_temp, output=output, 
                                 disable_output_fasta=disable_output_fasta, threads=threads,
@@ -5741,7 +5884,11 @@ def scaffolding(clustertable, count_re, clm,
         ao.run()
     elif method == "precision":
         assert split_contacts is not None, "split_contacts file must specified by `-sc` parameters"
-        hs = HapHiCSort(clustertable, count_re, clm, split_contacts, corrected=corrected,
+        hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
+                                ref_guided_paf=ref_guided_paf,
+                                ref_guided_min_mapq=ref_guided_min_mapq,
+                                ref_guided_min_identity=ref_guided_min_identity,
+                                corrected=corrected,
                                 allele_table=allele_table, keep_temp=keep_temp,
                                 allhic_path=allhic_path, 
                                 enable_haplotype_cluster=enable_haplotype_cluster,
@@ -5758,7 +5905,10 @@ def scaffolding(clustertable, count_re, clm,
         co.run()
     else:
         assert split_contacts is not None, "split_contacts file must specified by `-sc` parameters"
-        hs = HapHiCSort(clustertable, count_re, clm, split_contacts, 
+        hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
+                        ref_guided_paf=ref_guided_paf,
+                        ref_guided_min_mapq=ref_guided_min_mapq,
+                        ref_guided_min_identity=ref_guided_min_identity,
                         enable_haplotype_cluster=enable_haplotype_cluster,
                         keep_temp=keep_temp, skip_allhic=True, corrected=corrected,
                         allele_table=allele_table, fasta=fasta, output=output, 
@@ -7251,6 +7401,76 @@ def pairs2cool2(pairs, outcool,
     p = Pairs2(pairs, min_mapq=min_mapq, 
                chunksize=chunksize, threads=threads)
     p.to_cool(outcool, binsize=binsize)
+
+
+@cli.command(cls=RichCommand, epilog=__epilog__, no_args_is_help=True)
+@click.argument(
+    "paf",
+    metavar="PAF",
+    type=click.Path(exists=True, dir_okay=False),
+)
+@click.argument(
+    "agp",
+    metavar="AGP",
+    type=click.Path(exists=True, dir_okay=False),
+)
+@click.option(
+    "-o",
+    "--output",
+    multiple=True,
+    default=("mono-reference.dotplot.png",),
+    show_default=True,
+    help="Output image path; repeat to write multiple formats.",
+)
+@click.option(
+    "--min-mapq",
+    type=click.IntRange(min=0),
+    default=1,
+    show_default=True,
+)
+@click.option(
+    "--min-identity",
+    type=click.FloatRange(min=0.0, max=1.0),
+    default=0.90,
+    show_default=True,
+)
+@click.option(
+    "--max-alignments",
+    type=click.IntRange(min=0),
+    default=0,
+    show_default=True,
+    help="Explicitly retain this many strongest PAF records; 0 plots all records.",
+)
+@click.option("--dpi", type=click.IntRange(min=1), default=600, show_default=True)
+@click.option(
+    "--hap-pattern",
+    default=r"^(Chr\d+)(?:g\d+)?$",
+    show_default=True,
+    help="Regex whose first capture group is the homologous chromosome label.",
+)
+def dotplot(
+    paf,
+    agp,
+    output,
+    min_mapq,
+    min_identity,
+    max_alignments,
+    dpi,
+    hap_pattern,
+):
+    """Plot contig-to-reference PAF alignments in final AGP coordinates."""
+    from .plot import plot_reference_dotplot
+
+    plot_reference_dotplot(
+        paf,
+        agp,
+        output,
+        min_mapq=min_mapq,
+        min_identity=min_identity,
+        max_alignments=max_alignments,
+        dpi=dpi,
+        hap_pattern=hap_pattern,
+    )
 
 
 @cli.command(cls=RichCommand, epilog=__epilog__, no_args_is_help=True)

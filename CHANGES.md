@@ -1,3 +1,12 @@
+## [v0.3.3] - 2026-09-01
+
+
+#### Enhancement
+- `prepartition`: Improved the total length of successfully clustered contigs.
+- `pipeline`: Added `--mono-ref` to guide prepartition, scaffolding, and final
+  chromosome naming, with a reference dotplot for evaluation.
+
+
 ## [v0.3.2] - 2026-07-14
 
 #### Added

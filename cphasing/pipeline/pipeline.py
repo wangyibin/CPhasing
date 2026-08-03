@@ -6,9 +6,11 @@ pipeline of C-Phasing
 """
 
 import logging
+import json
 import os
 import os.path as op
 import re
+import shlex
 import sys
 import shutil
 import glob
@@ -33,7 +35,8 @@ from ..cli import (mapper as porec_mapper,
                     scaffolding,
                     pairs2cool,
                     pairs2pqs,
-                    plot
+                    plot,
+                    dotplot,
 )
 from ..core import Pairs2
 from .._config import *
@@ -59,6 +62,378 @@ from ..utilities import (
 
 monitor = MemoryMonitor()
 logger = logging.getLogger(__name__)
+
+
+def _file_signature(path):
+    path = Path(path).absolute()
+    stat = path.stat()
+    return {
+        "path": str(path),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _write_manifest(path, data):
+    path = Path(path)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp_path, "w") as stream:
+        json.dump(data, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    os.replace(tmp_path, path)
+
+
+def _manifest_matches(path, expected):
+    path = Path(path)
+    if not path.is_file():
+        return False
+    try:
+        with open(path) as stream:
+            return json.load(stream) == expected
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _validate_cluster_table(path):
+    from ..core import ClusterTable
+
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError(f"Cluster table is missing or empty: {path}")
+    try:
+        table = ClusterTable(str(path))
+        if not table.groups or not table.contigs:
+            raise ValueError("the table contains no groups or contigs")
+    except Exception as exc:
+        raise ValueError(f"Malformed cluster table `{path}`: {exc}") from exc
+    return str(path.absolute())
+
+
+def _validate_agp(path):
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError(f"AGP file is missing or empty: {path}")
+
+    records = 0
+    with open(path) as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) != 9:
+                raise ValueError(
+                    f"Malformed AGP `{path}` at line {line_number}: expected 9 columns"
+                )
+            try:
+                int(fields[1])
+                int(fields[2])
+                int(fields[3])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Malformed AGP `{path}` at line {line_number}: invalid coordinates"
+                ) from exc
+            records += 1
+    if records == 0:
+        raise ValueError(f"AGP file contains no records: {path}")
+    return str(path.absolute())
+
+
+def _publish_agp(source, destination):
+    source = Path(_validate_agp(source))
+    destination = Path(destination).absolute()
+    if source != destination:
+        shutil.copy2(source, destination)
+    return _validate_agp(destination)
+
+
+def _resolve_resume_agp(workdir, corrected=False, reassembled=False,
+                        duplicated=False):
+    workdir = Path(workdir)
+    stage_candidates = [
+        "groups.dup.agp" if duplicated else None,
+        "groups.reassemble.agp" if reassembled else None,
+        "groups.corrected.agp" if corrected else None,
+        "groups.scaffolding.agp",
+    ]
+    current_stage = None
+    for candidate in stage_candidates:
+        if candidate and (workdir / candidate).is_file():
+            _validate_agp(workdir / candidate)
+            current_stage = candidate
+            break
+
+    final = workdir / "groups.final.agp"
+    if final.is_file():
+        _validate_agp(final)
+        if (current_stage is None
+                or final.stat().st_mtime_ns
+                >= (workdir / current_stage).stat().st_mtime_ns):
+            return final.name
+    if current_stage is not None:
+        return current_stage
+    raise FileNotFoundError(
+        f"No step-4 AGP is available for downstream steps in `{workdir}`."
+    )
+
+
+def _mono_prepartition_config(ref, query, aligner, min_mapq, min_identity):
+    return {
+        "schema_version": 1,
+        "stage": "prepartition",
+        "reference": _file_signature(ref),
+        "query": _file_signature(query),
+        "aligner": aligner,
+        "min_mapq": min_mapq,
+        "min_identity": min_identity,
+    }
+
+
+def _expose_mono_paf(workdir, ref, query):
+    workdir = Path(workdir).absolute()
+    source = workdir / f"{Path(ref).stem}.{Path(query).stem}.paf"
+    link = workdir / "mono-reference.paf"
+    if not source.is_file() or source.stat().st_size == 0:
+        return None
+    if link.is_symlink():
+        if link.resolve() == source.resolve():
+            return str(link.absolute())
+        link.unlink()
+    elif link.exists():
+        raise FileExistsError(
+            f"Cannot expose shared mono-reference PAF because `{link}` is not a symlink."
+        )
+    link.symlink_to(os.path.relpath(source, link.parent))
+    return str(link.absolute())
+
+
+def _find_compatible_mono_paf(workdir, ref, query, aligner, min_mapq,
+                              min_identity):
+    workdir = Path(workdir).absolute()
+    manifest = workdir / "prepartition.manifest.json"
+    expected = _mono_prepartition_config(
+        ref, query, aligner, min_mapq, min_identity
+    )
+    if not _manifest_matches(manifest, expected):
+        return None
+    shared_paf = workdir / "mono-reference.paf"
+    if shared_paf.is_file() and shared_paf.stat().st_size > 0:
+        return str(shared_paf.absolute())
+    return _expose_mono_paf(workdir, ref, query)
+
+
+def _run_mono_prepartition(ref, query, workdir, aligner, min_mapq,
+                           min_identity, force, threads):
+    from ..prepartition import PrePartition
+
+    workdir = Path(workdir).absolute()
+    workdir.mkdir(parents=True, exist_ok=True)
+    output = workdir / "prepartition.clusters.txt"
+    manifest = workdir / "prepartition.manifest.json"
+    expected = _mono_prepartition_config(
+        ref, query, aligner, min_mapq, min_identity
+    )
+
+    if not force and _manifest_matches(manifest, expected):
+        try:
+            validated = _validate_cluster_table(output)
+            _expose_mono_paf(workdir, ref, query)
+            logger.info(f"Using compatible mono-reference prepartition: `{validated}`")
+            return validated
+        except ValueError:
+            logger.warning("Existing mono-reference prepartition is invalid; regenerating.")
+
+    if shutil.which(aligner) is None:
+        raise RuntimeError(
+            f"Configured mono-reference aligner `{aligner}` was not found in PATH."
+        )
+
+    start_dir = Path.cwd()
+    try:
+        os.chdir(workdir)
+        prepartition = PrePartition(
+            ref=ref,
+            query=query,
+            aligner=aligner,
+            min_mapq=min_mapq,
+            min_identity=min_identity,
+            force=True,
+            output=output.name,
+            threads=threads,
+            log_dir="logs",
+        )
+        prepartition.run()
+    finally:
+        os.chdir(start_dir)
+
+    validated = _validate_cluster_table(output)
+    _expose_mono_paf(workdir, ref, query)
+    _write_manifest(manifest, expected)
+    return validated
+
+
+def _run_mono_alignment(ref, query, workdir, aligner, min_mapq,
+                        min_identity, force, threads):
+    """Create the shared PAF without enabling reference prepartition."""
+    from ..prepartition import PrePartition
+
+    workdir = Path(workdir).absolute()
+    workdir.mkdir(parents=True, exist_ok=True)
+    manifest = workdir / "mono-reference.manifest.json"
+    expected = _mono_prepartition_config(
+        ref, query, aligner, min_mapq, min_identity
+    )
+    expected["stage"] = "alignment"
+    shared_paf = workdir / "mono-reference.paf"
+    if (not force and _manifest_matches(manifest, expected)
+            and shared_paf.is_file() and shared_paf.stat().st_size > 0):
+        return str(shared_paf.absolute())
+
+    if shutil.which(aligner) is None:
+        raise RuntimeError(
+            f"Configured mono-reference aligner `{aligner}` was not found in PATH."
+        )
+
+    start_dir = Path.cwd()
+    try:
+        os.chdir(workdir)
+        mapper = PrePartition(
+            ref=ref,
+            query=query,
+            aligner=aligner,
+            min_mapq=min_mapq,
+            min_identity=min_identity,
+            force=True,
+            output="unused.prepartition.clusters.txt",
+            threads=threads,
+            log_dir="logs",
+        )
+        mapper.mapping()
+    finally:
+        os.chdir(start_dir)
+
+    exposed = _expose_mono_paf(workdir, ref, query)
+    if exposed is None:
+        raise ValueError("Mono-reference alignment did not produce a usable PAF.")
+    _write_manifest(manifest, expected)
+    return exposed
+
+
+def _run_mono_agp_rename(ref, fasta, input_agp, workdir, aligner, force,
+                         threads, shared_paf=None):
+    from ..algorithms.scaffolding import Rename
+
+    workdir = Path(workdir).absolute()
+    input_agp = Path(input_agp).absolute()
+    _validate_agp(input_agp)
+
+    output = workdir / "groups.final.agp"
+    unrenamed = workdir / "groups.unrename.agp"
+    manifest = workdir / "groups.mono.manifest.json"
+    config = {
+        "schema_version": 3,
+        "stage": "agp-rename",
+        "reference": _file_signature(ref),
+        "fasta": _file_signature(fasta),
+        "input_name": input_agp.name,
+        "aligner": aligner,
+    }
+
+    rename_workdir = workdir / "mono_reference_workdir"
+    rename_workdir.mkdir(parents=True, exist_ok=True)
+    rename_paf = rename_workdir / f"ref.{aligner}.paf"
+    use_shared_paf = False
+    if shared_paf:
+        shared_paf = Path(shared_paf).absolute()
+        if shared_paf.is_file() and shared_paf.stat().st_size > 0:
+            if rename_paf.is_symlink() or rename_paf.exists():
+                rename_paf.unlink()
+            rename_paf.symlink_to(os.path.relpath(shared_paf, rename_paf.parent))
+            use_shared_paf = True
+
+    if not use_shared_paf and rename_paf.is_symlink():
+        rename_paf.unlink()
+    config["shared_paf"] = (
+        _file_signature(shared_paf) if use_shared_paf else None
+    )
+
+    if not force and manifest.is_file() and output.is_file():
+        try:
+            with open(manifest) as stream:
+                cached = json.load(stream)
+            cached_source = unrenamed
+            source_matches = (
+                cached_source.is_file()
+                and cached.get("source") == _file_signature(cached_source)
+            )
+            reusable = (
+                cached.get("config") == config
+                and cached.get("output") == _file_signature(output)
+                and source_matches
+            )
+            if reusable:
+                validated = _validate_agp(output)
+                logger.info(f"Using compatible mono-reference AGP: `{validated}`")
+                return validated
+        except (OSError, ValueError, TypeError):
+            logger.warning("Existing mono-reference AGP is invalid; regenerating.")
+
+    if not use_shared_paf and shutil.which(aligner) is None:
+        raise RuntimeError(
+            f"Configured mono-reference aligner `{aligner}` was not found in PATH."
+        )
+
+    if input_agp != unrenamed:
+        shutil.copy2(input_agp, unrenamed)
+    guidance_input = unrenamed
+    source_signature = _file_signature(guidance_input)
+
+    command = [
+        "cphasing", "rename", "--ref", str(Path(ref).absolute()),
+        "--fasta", str(Path(fasta).absolute()), "--agp", str(guidance_input),
+        "--aligner", aligner, "--threads", str(threads), "--output", str(output),
+    ]
+    if force:
+        command.append("--force")
+    with open(workdir / "mono-reference.cmd.sh", "w") as stream:
+        stream.write("# Integrated pipeline behavior: rename=True\n")
+        if use_shared_paf:
+            stream.write(f"# Reusing PAF: {shared_paf}\n")
+        stream.write(" ".join(shlex.quote(str(item)) for item in command) + "\n")
+
+    start_dir = Path.cwd()
+    try:
+        os.chdir(workdir)
+        guidance = Rename(
+            ref=ref,
+            fasta=fasta,
+            agp=guidance_input,
+            output=output,
+            threads=threads,
+            force=not use_shared_paf,
+            aligner=aligner,
+            tmp_dir="mono_reference_workdir",
+            log_dir="logs",
+            rename_groups=True,
+            orient_groups=False,
+            order_groups=False,
+            preserve_unmapped=True,
+            require_mapped_groups=True,
+            reuse_alignment=use_shared_paf,
+        )
+        guidance.run()
+    finally:
+        os.chdir(start_dir)
+
+    validated = _validate_agp(output)
+    _write_manifest(
+        manifest,
+        {
+            "config": config,
+            "source": source_signature,
+            "output": _file_signature(output),
+        },
+    )
+    return validated
 
 
 def run(fasta,
@@ -110,6 +485,14 @@ def run(fasta,
         init_resolution1=1,
         init_resolution2=1,
         first_cluster=None,
+        mono_ref=None,
+        mono_aligner="minigraph",
+        mono_min_mapq=1,
+        mono_min_identity=0.90,
+        mono_force=False,
+        disable_mono_prepartition=False,
+        disable_mono_guided_scaffolding=False,
+        disable_mono_rename=False,
         normalize=False,
         allelic_factor=-1,
         disable_merge_in_first=False,
@@ -146,12 +529,43 @@ def run(fasta,
         output_hg=False,
         outdir="cphasing_output",
         threads=4):
-    
+
     is_pairs2pqs = False
     start_time = time.time()
     logger.info(f"C-Phasing version: {__version__}")
     today = date.today().strftime("%Y-%m-%d")
     logger.info(f"Pipeline is started on {today}.")
+
+    if mono_ref:
+        mono_ref = Path(mono_ref).absolute()
+        if not mono_ref.is_file():
+            raise FileNotFoundError(
+                f"Monoploid reference FASTA does not exist or is not a file: {mono_ref}"
+            )
+        if not os.access(mono_ref, os.R_OK):
+            raise PermissionError(f"Monoploid reference FASTA is not readable: {mono_ref}")
+        if (disable_mono_prepartition
+                and disable_mono_guided_scaffolding
+                and disable_mono_rename):
+            raise ValueError(
+                "--mono-ref is unused because all mono-reference stages are disabled"
+            )
+        if first_cluster and not disable_mono_prepartition:
+            raise ValueError(
+                "--mono-ref automatic prepartition conflicts with --first-cluster"
+            )
+        if (not disable_mono_prepartition
+                and ("3" not in steps or "3" in skip_steps)):
+            logger.warning(
+                "Skipping mono-reference prepartition because pipeline step 3 "
+                "is not selected."
+            )
+        if ((not disable_mono_guided_scaffolding or not disable_mono_rename)
+                and ("4" not in steps or "4" in skip_steps)):
+            logger.warning(
+                "Skipping mono-reference scaffolding guidance and rename because "
+                "pipeline step 4 is not selected."
+            )
     
     outdir = Path(outdir)
     if outdir.exists():
@@ -582,7 +996,7 @@ def run(fasta,
                     hic1_args.extend(["-1", h])
                 hic2_args = []
                 for h in hic2:
-                    hic1_args.extend(["-2", h])
+                    hic2_args.extend(["-2", h])
                 try:
                     hic_mapper.main(args=[
                                     "-r",
@@ -1344,6 +1758,7 @@ def run(fasta,
 
     hyperpartition_dir = str("3.hyperpartition")
     collapsed_rescued_contigs = None
+    mono_shared_paf = None
     if "3" not in skip_steps and "3" in steps:
         logger.info("""
 #----------------------------------#
@@ -1354,6 +1769,27 @@ def run(fasta,
         _output_cluster = "output.clusters.txt"
         _mode = mode
         _mode = "phasing" if _mode in {"hapaware", "phasing2"} else _mode
+
+        if mono_ref and not disable_mono_prepartition:
+            logger.info("Running monoploid-reference prepartition before hyperpartition.")
+            first_cluster = _run_mono_prepartition(
+                ref=mono_ref,
+                query=fasta_path,
+                workdir=Path.cwd(),
+                aligner=mono_aligner,
+                min_mapq=mono_min_mapq,
+                min_identity=mono_min_identity,
+                force=mono_force,
+                threads=threads,
+            )
+            mono_shared_paf = _find_compatible_mono_paf(
+                workdir=Path.cwd(),
+                ref=mono_ref,
+                query=fasta_path,
+                aligner=mono_aligner,
+                min_mapq=mono_min_mapq,
+                min_identity=mono_min_identity,
+            )
 
         hyperpartition_args = [
                                 f"../{hg_input}",
@@ -1574,14 +2010,48 @@ def run(fasta,
 
         os.chdir("../")
 
+    scaffolding_agp = "groups.scaffolding.agp"
+    out_agp = scaffolding_agp
+    generated_corrected_agp = out_agp.replace(".agp", ".corrected.agp")
+    corrected_agp = "groups.corrected.agp"
+    reassemble_agp = "groups.reassemble.agp"
+    dup_agp = "groups.dup.agp"
+    current_agp = None
 
-    out_agp = "groups.agp"
-    if corrected:
-        corrected_agp = out_agp.replace("agp", "corrected.agp")
-    
     scaffolding_dir = str("4.scaffolding")
+    step4_active = "4" not in skip_steps and "4" in steps
 
-    if "4" not in skip_steps and "4" in steps:
+    if mono_ref and step4_active and not disable_mono_guided_scaffolding:
+        if scaffolding_method == "cphasing":
+            raise ValueError(
+                "Mono-reference guided scaffolding currently supports the "
+                "precision, allhic, and fast scaffolding methods."
+            )
+        if mono_shared_paf is None and not mono_force:
+            mono_shared_paf = _find_compatible_mono_paf(
+                workdir=hyperpartition_dir,
+                ref=mono_ref,
+                query=fasta_path,
+                aligner=mono_aligner,
+                min_mapq=mono_min_mapq,
+                min_identity=mono_min_identity,
+            )
+        if mono_shared_paf is None:
+            logger.info(
+                "Generating mono-reference alignment for scaffold tour initialization."
+            )
+            mono_shared_paf = _run_mono_alignment(
+                ref=mono_ref,
+                query=fasta_path,
+                workdir=hyperpartition_dir,
+                aligner=mono_aligner,
+                min_mapq=mono_min_mapq,
+                min_identity=mono_min_identity,
+                force=mono_force,
+                threads=threads,
+            )
+
+    if step4_active:
         logger.info("""
 #----------------------------------#
 #    Running step 4. scaffolding   #
@@ -1631,6 +2101,13 @@ def run(fasta,
         if allele_table:
             args.extend(["-at",
                         f"../{allele_table}"])
+
+        if mono_shared_paf and not disable_mono_guided_scaffolding:
+            args.extend([
+                "--ref-guided-paf", str(Path(mono_shared_paf).absolute()),
+                "--ref-guided-min-mapq", str(mono_min_mapq),
+                "--ref-guided-min-identity", str(mono_min_identity),
+            ])
             
         if enable_haplotype_cluster:
             args.append("--enable-haplotype-cluster")
@@ -1667,12 +2144,19 @@ def run(fasta,
             if exit_code != 0:
                 raise e
 
+        _validate_agp(scaffolding_agp)
+        current_agp = scaffolding_agp
+        if corrected:
+            _validate_agp(generated_corrected_agp)
+            os.replace(generated_corrected_agp, corrected_agp)
+            _validate_agp(corrected_agp)
+            current_agp = corrected_agp
+
         if gfa:
             from ..gfa_cli import reassemble
-            input_agp = corrected_agp if corrected else out_agp
             logger.info("Reassembling scaffolds based on GFA ...")
 
-            input_args = [input_agp, gfa, "-o", input_agp.replace(".agp", ".reassemble.agp")]
+            input_args = [current_agp, gfa, "-o", reassemble_agp]
             if corrected:
                 try:
                     input_args.extend(["--chimeric-bed", f"../0.2.correct/{break_bed}"])
@@ -1697,15 +2181,16 @@ def run(fasta,
                 if exit_code != 0:
                     raise e
             
-            out_agp = input_agp.replace(".agp", ".reassemble.agp")
+            _validate_agp(reassemble_agp)
+            current_agp = reassemble_agp
 
 
             with open("scaffolding.cmd.sh", 'a') as _out_sh:
                 _out_sh.write("\n")
-                _out_sh.write(f"cphasing agp2fasta {out_agp} ../{fasta} -o {out_agp.replace('.agp', '.asm.fasta')}\n")
+                _out_sh.write(f"cphasing agp2fasta {current_agp} ../{fasta} -o {current_agp.replace('.agp', '.asm.fasta')}\n")
             try:
-                agp2fasta.main(args=[out_agp, f"../{fasta}", 
-                                     "-o", f"{out_agp.replace('.agp', '.asm.fasta')}"],
+                agp2fasta.main(args=[current_agp, f"../{fasta}",
+                                     "-o", f"{current_agp.replace('.agp', '.asm.fasta')}"],
                                 prog_name='scaffolding')
             except SystemExit as e:
                 exc_info = sys.exc_info()
@@ -1721,15 +2206,15 @@ def run(fasta,
                 _out_sh.write("\n")
                 _out_sh.write("cphasing collapse agp-dup \\\n    ")
                 _out_sh.write(" ".join(pretty_cmd(map(str, [
-                    out_agp,
+                    current_agp,
                     "-o",
-                    out_agp.replace(".agp", ".dup.agp"),
+                    dup_agp,
                 ]), n=2)))
                 _out_sh.write("\n")
             try:
-                agp_dup.main(args=[out_agp,
+                agp_dup.main(args=[current_agp,
                                    "-o",
-                                   out_agp.replace(".agp", ".dup.agp"),],
+                                   dup_agp,],
                                 prog_name='scaffolding')
             except SystemExit as e:
                 exc_info = sys.exc_info()
@@ -1742,11 +2227,9 @@ def run(fasta,
                 pass
 
             logger.info("Renamed rescued collapsed contigs to AGP ...")
+            _validate_agp(dup_agp)
+            current_agp = dup_agp
 
-
-        generate_to_hic_cmd(out_agp, f"../{fasta}", f"../{pairs}", n=n )
-      
-        
         os.chdir("..")
 
     if binsize == "auto" or binsize is None:
@@ -1757,21 +2240,80 @@ def run(fasta,
         init_binsize = 10000
         binsize = '500k'
 
-    
-    
-    if corrected:
-        if Path(f"{scaffolding_dir}/{corrected_agp}").exists():
-            input_agp = corrected_agp
-        else:
-            input_agp = out_agp
-    else:
-        input_agp = out_agp
+    input_agp = "groups.final.agp"
+    needs_final_agp = step4_active or any(
+        step in steps and step not in skip_steps for step in ("5", "6")
+    )
+    if not step4_active and needs_final_agp:
+        current_agp = _resolve_resume_agp(
+            scaffolding_dir,
+            corrected=corrected,
+            reassembled=bool(gfa),
+            duplicated=bool(collapsed_contigs),
+        )
 
-    if collapsed_contigs and Path(f"{scaffolding_dir}/{out_agp.replace('.agp', '.dup.agp')}").exists():
-        input_agp = out_agp.replace('.agp', '.dup.agp')
+    if mono_ref and step4_active and not disable_mono_rename:
+        logger.info(
+            "Renaming final scaffold groups from the monoploid reference."
+        )
+        if mono_shared_paf is None and not mono_force:
+            mono_shared_paf = _find_compatible_mono_paf(
+                workdir=hyperpartition_dir,
+                ref=mono_ref,
+                query=fasta_path,
+                aligner=mono_aligner,
+                min_mapq=mono_min_mapq,
+                min_identity=mono_min_identity,
+            )
+        renamed_agp = _run_mono_agp_rename(
+            ref=mono_ref,
+            fasta=Path(fasta).absolute(),
+            input_agp=Path(scaffolding_dir) / current_agp,
+            workdir=scaffolding_dir,
+            aligner=mono_aligner,
+            force=mono_force,
+            threads=threads,
+            shared_paf=mono_shared_paf,
+        )
+        current_agp = Path(renamed_agp).name
+
+    if needs_final_agp:
+        final_agp = _publish_agp(
+            Path(scaffolding_dir) / current_agp,
+            Path(scaffolding_dir) / "groups.final.agp",
+        )
+        input_agp = Path(final_agp).name
+
+    if step4_active:
+        start_dir = Path.cwd()
+        try:
+            os.chdir(scaffolding_dir)
+            generate_to_hic_cmd(
+                input_agp,
+                f"../{fasta}",
+                f"../{pairs}",
+                n=n,
+            )
+        finally:
+            os.chdir(start_dir)
 
     plot_mapq = min_quality2
     plot_dir = str("5.plot")
+    mono_dotplot_paf = None
+    if mono_ref:
+        paf_candidates = [
+            mono_shared_paf,
+            Path(hyperpartition_dir) / "mono-reference.paf",
+            Path(scaffolding_dir) / "mono_reference_workdir" / f"ref.{mono_aligner}.paf",
+        ]
+        for candidate in paf_candidates:
+            if not candidate:
+                continue
+            candidate = Path(candidate).absolute()
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                mono_dotplot_paf = candidate
+                break
+
     if "5" not in skip_steps and "5" in steps:
         logger.info("""
 #----------------------------------#
@@ -1866,6 +2408,41 @@ def run(fasta,
             if exit_code != 0:
                 raise e
 
+        if mono_ref and mono_dotplot_paf:
+            final_agp_path = Path(f"../{scaffolding_dir}/{input_agp}").absolute()
+            dotplot_outputs = [
+                "mono-reference.dotplot.png",
+                "mono-reference.dotplot.pdf",
+            ]
+            dotplot_args = [
+                str(mono_dotplot_paf),
+                str(final_agp_path),
+                "--min-mapq", str(mono_min_mapq),
+                "--min-identity", str(mono_min_identity),
+                "--hap-pattern", r"^(Chr\d+)(?:g\d+)?$",
+            ]
+            for output in dotplot_outputs:
+                dotplot_args.extend(["-o", output])
+
+            with open("plot.cmd.sh", "a") as stream:
+                stream.write("\n# Monoploid-reference dotplot\n")
+                stream.write(
+                    shlex.join(["cphasing", "dotplot", *map(str, dotplot_args)])
+                )
+                stream.write("\n")
+            os.chmod("plot.cmd.sh", 0o755)
+
+            try:
+                dotplot.main(args=dotplot_args, prog_name="dotplot")
+            except SystemExit as e:
+                exit_code = 0 if e.code is None else e.code
+                if exit_code != 0:
+                    raise
+        elif mono_ref:
+            logger.warning(
+                "No reusable mono-reference PAF was found; skipping the reference dotplot."
+            )
+
         os.chdir("../")
 
     if "6" not in skip_steps and "6" in steps:
@@ -1888,6 +2465,7 @@ def run(fasta,
                         scaffolding_dir,
                         plot_dir,
                         n,
+                        skip_chromosome_sort=bool(mono_ref),
                     )
         
         logger.info("Output curation command script.")
@@ -1915,12 +2493,14 @@ def run(fasta,
     if ("4" in steps or "5" in steps) and ("4" not in skip_steps or "5" not in skip_steps):
         logger.info("Please check these results:")
     if "4" in steps and "4" not in skip_steps:
-        logger.info(f"    {outdir}/4.scaffolding/{out_agp}")
+        logger.info(f"    {outdir}/4.scaffolding/{input_agp}")
     if "5" in steps and "5" not in skip_steps:
         if corrected:
             logger.info(f"    {outdir}/5.plot/groups.q{plot_mapq}.{to_humanized2(binsize)}.wg.png")
         else:
             logger.info(f"    {outdir}/5.plot/groups.q{plot_mapq}.{to_humanized2(binsize)}.wg.png")
+        if mono_dotplot_paf:
+            logger.info(f"    {outdir}/5.plot/mono-reference.dotplot.png")
 
 
     if "6" in steps and "6" not in skip_steps:
@@ -1928,4 +2508,3 @@ def run(fasta,
         logger.info("-" * (columns // 2))
         logger.info("If you want to curate the assembly, please check:")
         logger.info(f"    {outdir}/6.curation/curation.cmd.sh")
-    

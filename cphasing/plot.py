@@ -98,6 +98,398 @@ whitered_cmap = LinearSegmentedColormap.from_list('whitered', ['#FFFFFF', '#FF00
 
 lock = Lock()
 
+
+def plot_reference_dotplot(
+    paf,
+    agp,
+    output,
+    min_mapq=1,
+    min_identity=0.90,
+    max_alignments=0,
+    dpi=600,
+    hap_pattern=r"^(Chr\d+)(?:g\d+)?$",
+):
+    """Project contig-reference PAF alignments through a final AGP.
+
+    The x axis is the final scaffold assembly and the y axis is the reference.
+    AGP component orientation is combined with PAF strand so the plotted slope
+    describes the orientation users see in the final assembly.
+    Recommended publication bundle: editable ``.pdf`` and 600-dpi ``.png``.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+
+    paf = Path(paf)
+    agp = Path(agp)
+    outputs = [output] if isinstance(output, (str, Path)) else list(output)
+    if not paf.is_file() or paf.stat().st_size == 0:
+        raise ValueError(f"Reference PAF is missing or empty: {paf}")
+    if not agp.is_file() or agp.stat().st_size == 0:
+        raise ValueError(f"Final AGP is missing or empty: {agp}")
+    if not outputs:
+        raise ValueError("At least one dotplot output path is required.")
+
+    scaffold_lengths = OrderedDict()
+    component_placements = defaultdict(list)
+    scaffold_part_counts = defaultdict(int)
+    scaffold_components = defaultdict(list)
+    with open(agp) as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) != 9:
+                raise ValueError(
+                    f"Malformed AGP `{agp}` at line {line_number}: expected 9 columns"
+                )
+            scaffold = fields[0]
+            scaffold_part_counts[scaffold] += 1
+            try:
+                object_start = int(fields[1]) - 1
+                object_end = int(fields[2])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Malformed AGP `{agp}` at line {line_number}: invalid coordinates"
+                ) from exc
+            scaffold_lengths[scaffold] = max(
+                scaffold_lengths.get(scaffold, 0), object_end
+            )
+            if fields[4] in {"N", "U"}:
+                continue
+            try:
+                component_start = int(fields[6]) - 1
+                component_end = int(fields[7])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Malformed AGP `{agp}` at line {line_number}: invalid component coordinates"
+                ) from exc
+            component = fields[5]
+            scaffold_components[scaffold].append(component)
+            placement = (
+                scaffold,
+                object_start,
+                object_end,
+                component_start,
+                component_end,
+                fields[8],
+            )
+            component_placements[component].append(placement)
+            duplicate_source = re.sub(r"_d\d+$", "", component)
+            if duplicate_source != component:
+                component_placements[duplicate_source].append(placement)
+
+    agp_object_count = len(scaffold_lengths)
+    unanchored_contigs = {
+        scaffold
+        for scaffold, components in scaffold_components.items()
+        if scaffold_part_counts[scaffold] == 1
+        and components == [scaffold]
+    }
+    if unanchored_contigs:
+        scaffold_lengths = OrderedDict(
+            (scaffold, length)
+            for scaffold, length in scaffold_lengths.items()
+            if scaffold not in unanchored_contigs
+        )
+        for component in list(component_placements):
+            placements = [
+                placement
+                for placement in component_placements[component]
+                if placement[0] not in unanchored_contigs
+            ]
+            if placements:
+                component_placements[component] = placements
+            else:
+                del component_placements[component]
+        logger.info(
+            "Excluded %d unanchored AGP contigs from the reference dotplot.",
+            len(unanchored_contigs),
+        )
+    if not scaffold_lengths:
+        raise ValueError("Final AGP contains no anchored scaffolds to plot.")
+
+    candidates = []
+    reference_lengths = OrderedDict()
+    with open(paf) as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            fields = line.split()
+            if len(fields) < 12:
+                logger.warning(
+                    "Skipping malformed PAF line %d in `%s`.", line_number, paf
+                )
+                continue
+            try:
+                query_start = int(fields[2])
+                query_end = int(fields[3])
+                target_length = int(fields[6])
+                target_start = int(fields[7])
+                target_end = int(fields[8])
+                matches = int(fields[9])
+                block_length = int(fields[10])
+                mapq = int(fields[11])
+            except ValueError:
+                logger.warning(
+                    "Skipping PAF line %d with invalid numeric fields in `%s`.",
+                    line_number,
+                    paf,
+                )
+                continue
+            if block_length <= 0:
+                continue
+            identity = matches / block_length
+            if mapq < min_mapq or identity < min_identity:
+                continue
+            query = fields[0]
+            target = fields[5]
+            strand = fields[4]
+            if strand not in {"+", "-"} or query not in component_placements:
+                continue
+            reference_lengths[target] = max(
+                reference_lengths.get(target, 0), target_length
+            )
+            candidates.append(
+                (
+                    matches,
+                    query,
+                    query_start,
+                    query_end,
+                    strand,
+                    target,
+                    target_start,
+                    target_end,
+                )
+            )
+
+    if not candidates:
+        raise ValueError(
+            "No PAF alignments passed the dotplot filters and matched AGP components."
+        )
+    eligible_alignment_count = len(candidates)
+    if max_alignments and len(candidates) > max_alignments:
+        logger.warning(
+            "Dotplot contains %d candidate alignments; retaining the %d strongest.",
+            len(candidates),
+            max_alignments,
+        )
+        candidates = sorted(candidates, reverse=True)[:max_alignments]
+
+    def natural_key(value):
+        return [
+            (1, int(part)) if part.isdigit() else (0, part.lower())
+            for part in re.split(r"(\d+)", str(value))
+        ]
+
+    reference_order = sorted(reference_lengths, key=natural_key)
+    reference_offsets = {}
+    offset = 0
+    for target in reference_order:
+        reference_offsets[target] = offset
+        offset += reference_lengths[target]
+    total_reference_length = offset
+
+    scaffold_offsets = {}
+    offset = 0
+    for scaffold, length in scaffold_lengths.items():
+        scaffold_offsets[scaffold] = offset
+        offset += length
+    total_scaffold_length = offset
+
+    forward_segments = []
+    reverse_segments = []
+    used_queries = set()
+    for (
+        _, query, query_start, query_end, strand, target, target_start, target_end
+    ) in candidates:
+        query_span = query_end - query_start
+        if query_span <= 0:
+            continue
+
+        def reference_position(query_position):
+            fraction = (query_position - query_start) / query_span
+            if strand == "+":
+                return target_start + fraction * (target_end - target_start)
+            return target_end - fraction * (target_end - target_start)
+
+        for (
+            scaffold,
+            object_start,
+            object_end,
+            component_start,
+            component_end,
+            component_orientation,
+        ) in component_placements[query]:
+            overlap_start = max(query_start, component_start)
+            overlap_end = min(query_end, component_end)
+            if overlap_end <= overlap_start:
+                continue
+
+            def scaffold_position(query_position):
+                if component_orientation == "-":
+                    return object_start + (component_end - query_position)
+                return object_start + (query_position - component_start)
+
+            x1 = scaffold_offsets[scaffold] + scaffold_position(overlap_start)
+            x2 = scaffold_offsets[scaffold] + scaffold_position(overlap_end)
+            y1 = reference_offsets[target] + reference_position(overlap_start)
+            y2 = reference_offsets[target] + reference_position(overlap_end)
+            segment = [(x1, y1), (x2, y2)]
+            if (x2 - x1) * (y2 - y1) >= 0:
+                forward_segments.append(segment)
+            else:
+                reverse_segments.append(segment)
+            used_queries.add(query)
+
+    if not forward_segments and not reverse_segments:
+        raise ValueError("No PAF alignment intervals overlap final AGP components.")
+
+    try:
+        homolog_regex = re.compile(hap_pattern)
+    except re.error as exc:
+        raise ValueError(
+            f"Invalid homologous chromosome pattern `{hap_pattern}`: {exc}"
+        ) from exc
+
+    def homolog_name(scaffold):
+        match = homolog_regex.match(scaffold)
+        if match and match.groups():
+            return match.group(1)
+        return scaffold
+
+    homolog_ranges = []
+    for scaffold, length in scaffold_lengths.items():
+        label = homolog_name(scaffold)
+        start = scaffold_offsets[scaffold]
+        end = start + length
+        if homolog_ranges and homolog_ranges[-1][0] == label:
+            homolog_ranges[-1] = (label, homolog_ranges[-1][1], end)
+        else:
+            homolog_ranges.append((label, start, end))
+
+    import matplotlib as mpl
+
+    category_count = max(len(homolog_ranges), len(reference_order))
+    longest_x_label = max(map(len, (label for label, _, _ in homolog_ranges)))
+    longest_y_label = max(map(len, reference_order))
+    longest_label = max(longest_x_label, longest_y_label)
+    figure_side = min(
+        3.6,
+        max(2.4, 2.325 + 0.0375 * category_count + 0.006 * longest_label),
+    )
+    base_fontsize = max(
+        5.5,
+        min(
+            8.0,
+            8.2
+            - 0.045 * max(0, category_count - 10)
+            - 0.015 * max(0, longest_label - 10),
+        ),
+    )
+    tick_fontsize = max(5.0, base_fontsize - 0.5)
+    axis_fontsize = base_fontsize + 0.5
+    x_rotation = 45 if len(homolog_ranges) > 8 or longest_x_label > 6 else 0
+    segment_count = len(forward_segments) + len(reverse_segments)
+    segment_linewidth = max(0.18, min(0.55, 1.4 / np.log10(segment_count + 10)))
+    segment_alpha = max(0.28, min(0.62, 2.0 / np.log10(segment_count + 100)))
+
+    nature_style = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans", "sans-serif"],
+        "font.size": base_fontsize,
+        "axes.linewidth": 0.8,
+        "axes.spines.right": True,
+        "axes.spines.top": True,
+        "legend.frameon": False,
+        "pdf.fonttype": 42,
+    }
+    previous_style = {key: mpl.rcParams[key] for key in nature_style}
+    mpl.rcParams.update(nature_style)
+
+    fig, ax = plt.subplots(figsize=(figure_side, figure_side))
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+        spine.set_linewidth(0.8)
+    if forward_segments:
+        ax.add_collection(
+            LineCollection(
+                forward_segments,
+                colors="#0F4D92",
+                linewidths=segment_linewidth,
+                alpha=segment_alpha,
+                rasterized=True,
+            )
+        )
+    if reverse_segments:
+        ax.add_collection(
+            LineCollection(
+                reverse_segments,
+                colors="#B64342",
+                linewidths=segment_linewidth,
+                alpha=segment_alpha,
+                rasterized=True,
+            )
+        )
+
+    for scaffold in list(scaffold_lengths)[1:]:
+        ax.axvline(scaffold_offsets[scaffold], color="#CFCECE", linewidth=0.35)
+    for _, start, _ in homolog_ranges[1:]:
+        ax.axvline(start, color="#767676", linewidth=0.65)
+    for target in reference_order[1:]:
+        ax.axhline(reference_offsets[target], color="#CFCECE", linewidth=0.4)
+
+    ax.set_xlim(0, total_scaffold_length)
+    ax.set_ylim(0, total_reference_length)
+    ax.set_box_aspect(1)
+    ax.set_xticks([
+        (start + end) / 2 for _, start, end in homolog_ranges
+    ])
+    ax.set_xticklabels(
+        [label for label, _, _ in homolog_ranges],
+        rotation=x_rotation,
+        ha="right" if x_rotation else "center",
+        fontsize=tick_fontsize,
+    )
+    ax.set_yticks([
+        reference_offsets[target] + reference_lengths[target] / 2
+        for target in reference_order
+    ])
+    ax.set_yticklabels(reference_order, fontsize=tick_fontsize)
+    ax.set_xlabel("Final scaffolds", fontsize=axis_fontsize)
+    ax.set_ylabel("Reference", fontsize=axis_fontsize)
+    ax.tick_params(axis="both", width=0.7, length=2.5, pad=2)
+    ax.grid(False)
+    left_margin = min(0.30, max(0.22, 0.18 + 0.005 * longest_y_label))
+    bottom_margin = min(0.30, max(0.22, 0.18 + 0.006 * longest_x_label))
+    fig.subplots_adjust(
+        left=left_margin,
+        right=0.975,
+        bottom=bottom_margin,
+        top=0.94,
+    )
+
+    for output_path in outputs:
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_path, dpi=dpi)
+        logger.info("Reference dotplot output: `%s`", output_path)
+    plt.close(fig)
+    mpl.rcParams.update(previous_style)
+    return {
+        "components": len(used_queries),
+        "alignments": len(forward_segments) + len(reverse_segments),
+        "forward": len(forward_segments),
+        "reverse": len(reverse_segments),
+        "homologs": [label for label, _, _ in homolog_ranges],
+        "figure_side_inches": figure_side,
+        "font_size_pt": base_fontsize,
+        "eligible_paf_records": eligible_alignment_count,
+        "excluded_by_explicit_limit": eligible_alignment_count - len(candidates),
+        "agp_objects_before_filter": agp_object_count,
+        "plotted_scaffolds": len(scaffold_lengths),
+        "excluded_unanchored_contigs": len(unanchored_contigs),
+    }
+
 def half_colormaps(cmap):
     """
     Create a half colormap from the given colormap name.

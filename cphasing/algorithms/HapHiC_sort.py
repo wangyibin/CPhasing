@@ -721,7 +721,9 @@ def run_allhic_optimization(args, group, prefix, clm, allhic):
     if args.logDist:
         cmd_list.append('--logDist')
 
-    if not args.skip_fast_sort:
+    # Resume whenever an initializer has provided a tour.  The initializer may
+    # be HapHiC fast sorting or external reference guidance.
+    if os.path.exists(f"{prefix}.tour"):
         cmd_list.append('--resume')
 
     if args.skipGA:
@@ -1159,4 +1161,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-

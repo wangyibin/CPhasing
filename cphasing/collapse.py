@@ -314,6 +314,7 @@ class CollapseFromGfa:
     """
     def __init__(self, gfa, peak_value=None):
         self.gfa = gfa
+        self.depth_file = Path(self.gfa.name).with_suffix(".depth") 
         self.peak_value = peak_value
 
     def parse_gfa(self):

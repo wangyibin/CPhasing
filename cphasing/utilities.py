@@ -1250,6 +1250,10 @@ def generate_to_hic_cmd(agp, fasta, pairs, mapq=1, n=0, _3ddna_path="~/software/
     cmd = f"""#!/usr/bin/bash
 ## Please submit the following command in yourself
 
+export LC_ALL=C
+export LANG=C
+unset LANGUAGE
+
 _3ddna_path={_3ddna_path}
 min_quality={mapq}
 
@@ -1276,22 +1280,23 @@ def generate_curation_cmd(agp, fasta,
                         mapq=1, scaffolding_dir="4.scaffolding", 
                         plot_dir="5.plot",
                         n=0, _3ddna_path="~/software/3d-dna", 
-                        output="curation.cmd.sh"):
+                        output="curation.cmd.sh",
+                        skip_chromosome_sort=False):
 
     pairs_prefix = str(Path(pairs).name).replace(".gz", "").replace(".pairs", "").replace(".pqs", "")
     agp_prefix = str(Path(agp).name).replace(".agp", "")
     binsize_str = to_humanized2(binsize)
     cool_binsize_str = to_humanized2(cool_binsize)
-    cmd = f"""#!/usr/bin/bash
-## Please submit the following command in yourself
-
-_3ddna_path={_3ddna_path}
-min_quality={mapq}
-skip_sort=false # Set to true to skip sort-chromosomes
-
-agp_prefix={agp_prefix}
-
-## Step 1 [Optional]: sort chromosomes based on interaction map, which may help the curation
+    if skip_chromosome_sort:
+        skip_sort_setting = ""
+        sort_block = f"""## Step 1: keep mono-reference chromosome order
+active_prefix="${{agp_prefix}}"
+active_agp="${{active_prefix}}.agp"
+cp ../{str(scaffolding_dir)}/{agp} ${{active_agp}}
+"""
+    else:
+        skip_sort_setting = "skip_sort=false # Set to true to skip sort-chromosomes\n"
+        sort_block = f"""## Step 1 [Optional]: sort chromosomes based on interaction map, which may help the curation
 if [ "$skip_sort" = "true" ]; then
     active_prefix="${{agp_prefix}}"
     active_agp="${{active_prefix}}.agp"
@@ -1304,6 +1309,17 @@ else
     cphasing sort-chromosomes -a ../{str(scaffolding_dir)}/{agp} -m ../{str(plot_dir)}/${{agp_prefix}}.{pairs_prefix}.q${{min_quality}}.{binsize_str}.chrom.cool -o ${{active_agp}} --rename
     cphasing plot -a ${{active_agp}} -m ../{str(plot_dir)}/{pairs_prefix}.q${{min_quality}}.{cool_binsize_str}.cool -o ${{active_prefix}}.{pairs_prefix}.q${{min_quality}}.{binsize_str}.wg.png -bs {binsize_str} --add-hap-border --no-lines --disable-natural-sort -oc 
 fi
+"""
+    cmd = f"""#!/usr/bin/bash
+## Please submit the following command in yourself
+
+_3ddna_path={_3ddna_path}
+min_quality={mapq}
+{skip_sort_setting}
+
+agp_prefix={agp_prefix}
+
+{sort_block}
 
 ## Step 2: visualize the interaction map and curate the assembly
 cphasing-rs pairs2mnd -q ${{min_quality}} {pairs} -o {pairs_prefix}.mnd.txt
@@ -1313,15 +1329,19 @@ cphasing utils agp2assembly ${{active_agp}} -o ${{active_prefix}}.assembly
 cphasing utils split-agp ${{active_agp}} -o separate_groups
 
 cd separate_groups
+printf '%s\n' '#!/usr/bin/bash' 'export LC_ALL=C' 'export LANG=C' 'unset LANGUAGE' > to_hic_separate.cmd.sh
 for group_agp in `ls *.agp | sort -V`; do
     cphasing utils agp2assembly $group_agp -o $(basename $group_agp .agp).assembly
     echo "bash $_3ddna_path/visualize/run-assembly-visualizer.sh -p true -q ${{min_quality}} -c -r 2500000,1000000,500000,250000,100000,50000,25000,10000,5000 $(basename $group_agp .agp).assembly ../{pairs_prefix}.mnd.txt" 
-done > to_hic_separate.cmd.sh
+done >> to_hic_separate.cmd.sh
+chmod 755 to_hic_separate.cmd.sh
 cd ..
 
 ### Step2.2: or directly curate the whole assembly
 
-echo "bash $_3ddna_path/visualize/run-assembly-visualizer.sh -p true -q ${{min_quality}} -c -r 2500000,1000000,500000,250000,100000,50000,25000,10000,5000 ${{active_prefix}}.assembly {pairs_prefix}.mnd.txt" > to_hic.cmd.sh
+printf '%s\n' '#!/usr/bin/bash' 'export LC_ALL=C' 'export LANG=C' 'unset LANGUAGE' > to_hic.cmd.sh
+echo "bash $_3ddna_path/visualize/run-assembly-visualizer.sh -p true -q ${{min_quality}} -c -r 2500000,1000000,500000,250000,100000,50000,25000,10000,5000 ${{active_prefix}}.assembly {pairs_prefix}.mnd.txt" >> to_hic.cmd.sh
+chmod 755 to_hic.cmd.sh
 echo
 echo -e "\\e[1mPlease submit the command 'to_hic.cmd.sh' or 'seperate_groups/to_hic_separate.cmd.sh' for manually adjust assembly in Juicbox\\e[0m"
 

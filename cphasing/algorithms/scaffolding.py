@@ -14,6 +14,8 @@ import sys
 import tempfile
 import warnings
 
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+
 warnings.simplefilter("ignore")
 
 import cooler
@@ -44,6 +46,7 @@ from ..agp import agp2fasta, agp2tour, import_agp
 from ..algorithms.hypergraph import IRMM
 from .._config import *
 from ..core import AlleleTable, CountRE, ClusterTable, Tour
+from ..paf import read_paf_identities
 from ..utilities import (
     decompress_cmd,
     cmd_exists,
@@ -51,10 +54,18 @@ from ..utilities import (
     run_cmd,
     read_fasta,
     read_fasta_yield,
+    command_script_preamble,
+    ensure_plain_clm,
 )
 
 
 logger = logging.getLogger(__name__)
+
+
+def _corrected_agp_path(path):
+    path = Path(path)
+    return path.with_name(f"{path.stem}.corrected.agp")
+
 
 # from line_profiler import profile
 
@@ -721,14 +732,21 @@ class RefGuidedScaffolding:
                 f"Failed to parse reference-guided PAF `{self.paf}`: {exc}"
             ) from exc
 
+        identities = read_paf_identities(self.paf)
+        if len(identities) != len(df):
+            raise ValueError(
+                "PAF identity records do not match parsed PAF rows: "
+                f"{self.paf}"
+            )
+
         numeric_columns = [
             "target_start", "target_end", "query_start", "query_end",
             "matches", "block_length", "mapq",
         ]
         for column in numeric_columns:
             df[column] = pd.to_numeric(df[column], errors="coerce")
+        df["identity"] = pd.to_numeric(identities, errors="coerce")
         df = df.dropna(subset=numeric_columns + ["target", "query", "strand"])
-        df["identity"] = df["matches"] / df["block_length"].replace(0, np.nan)
         df = df[
             (df["mapq"] >= self.min_mapq)
             & (df["identity"] >= self.min_identity)
@@ -738,6 +756,7 @@ class RefGuidedScaffolding:
             return df
 
         # Merge split alignments before resolving the best reference placement.
+        df["identity_weighted"] = df["identity"] * df["block_length"]
         df = (
             df.groupby(["target", "query", "strand"], sort=False, as_index=False)
             .agg(
@@ -746,9 +765,13 @@ class RefGuidedScaffolding:
                 matches=("matches", "sum"),
                 block_length=("block_length", "sum"),
                 mapq=("mapq", "max"),
+                identity_weighted=("identity_weighted", "sum"),
             )
         )
-        df["identity"] = df["matches"] / df["block_length"].replace(0, np.nan)
+        df["identity"] = (
+            df["identity_weighted"] / df["block_length"].replace(0, np.nan)
+        )
+        df = df.drop(columns="identity_weighted")
         df["reference_position"] = (
             df["target_start"] + df["target_end"]
         ) / 2.0
@@ -866,6 +889,9 @@ class Rename:
         preserve_unmapped=False,
         require_mapped_groups=False,
         reuse_alignment=False,
+        min_mapq=0,
+        min_identity=0.0,
+        disable_output_fasta=False,
     ):
         if reuse_alignment:
             aligner = (aligner or "").lower().strip()
@@ -898,6 +924,9 @@ class Rename:
         self.order_groups = order_groups
         self.preserve_unmapped = preserve_unmapped
         self.require_mapped_groups = require_mapped_groups
+        self.min_mapq = int(min_mapq)
+        self.min_identity = float(min_identity)
+        self.disable_output_fasta = disable_output_fasta
        
 
 
@@ -984,6 +1013,16 @@ class Rename:
             t_cov = self._merge_intervals_1d(
                 list(zip(g["start1"].tolist(), g["end1"].tolist()))
             )
+            identity_data = g.loc[
+                g["identity"].notna() & (g["aln_len"] > 0),
+                ["identity", "aln_len"],
+            ]
+            if identity_data.empty:
+                identity = np.nan
+            else:
+                identity = np.average(
+                    identity_data["identity"], weights=identity_data["aln_len"]
+                )
             groups.append(
                 {
                     "contig1": t,
@@ -994,6 +1033,7 @@ class Rename:
                     "mapq": int(g["mapq"].max()),
                     "q_cov": int(q_cov),
                     "t_cov": int(t_cov),
+                    "identity": identity,
                 }
             )
         out = pd.DataFrame(groups)
@@ -1117,42 +1157,37 @@ class Rename:
             for contig in contigs
         }
 
-        if self.aligner == "wfmash":
-            df = pd.read_csv(
-                self.paf,
-                sep="\t",
-                header=None,
-                usecols=range(13),
-                names=self.PAF_HEADER,
-                index_col=None,
+        df = pd.read_csv(
+            self.paf,
+            sep="\t",
+            header=None,
+            usecols=range(12),
+            names=self.PAF_HEADER2,
+            index_col=None,
+        )
+        identities = read_paf_identities(self.paf)
+        if len(identities) != len(df):
+            raise ValueError(
+                "PAF identity records do not match parsed PAF rows: "
+                f"{self.paf}"
             )
-            df["identity"] = df["identity"].map(lambda x: x.replace("id:f:", ""))
+        for c in ("matches", "aln_len", "mapq", "start1", "end1", "start2", "end2"):
+            if c in df.columns:
+                df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
+        df["identity"] = pd.to_numeric(identities, errors="coerce")
 
-            df = df.sort_values(["contig2", "start2"])
+        if self.aligner in ("minigraph", "minimap2"):
+            df = self._merge_paf_segments(df)
 
-            df["group"] = df["contig1"].map(contig_to_chrom_db.get)
-
-        else:
-            df = pd.read_csv(
-                self.paf,
-                sep="\t",
-                header=None,
-                usecols=range(12),
-                names=self.PAF_HEADER2,
-                index_col=None,
-            )
-            for c in ("matches", "aln_len", "mapq", "start1", "end1", "start2", "end2"):
-                if c in df.columns:
-                    df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
-
-            df["identity"] = np.nan
-
-            if self.aligner in ("minigraph", "minimap2"):
-                df = self._merge_paf_segments(df)
-
-            df = df.sort_values(["contig2"])
-
-            df["group"] = df["contig1"].map(contig_to_chrom_db.get)
+        df = df[
+            (df["mapq"] >= self.min_mapq)
+            & (df["identity"] >= self.min_identity)
+        ]
+        sort_columns = ["contig2"]
+        if "start2" in df.columns:
+            sort_columns.append("start2")
+        df = df.sort_values(sort_columns)
+        df["group"] = df["contig1"].map(contig_to_chrom_db.get)
 
         df["strand"] = df["strand"].map(lambda x: 1 if x == "+" else -1)
         self.paf_df = df
@@ -1285,7 +1320,7 @@ class Rename:
         elif self.aligner == "minigraph":
             cmd = [
                 "minigraph",
-                "-cx",
+                "-x",
                 "asm",
                 "-t",
                 str(self.threads),
@@ -1295,7 +1330,7 @@ class Rename:
         else:
             cmd = [
                 "minimap2",
-                "-cx",
+                "-x",
                 "asm5",
                 "-t",
                 str(self.threads),
@@ -1710,7 +1745,12 @@ class Rename:
                 raise ValueError(
                     f"Reference-guided AGP output is missing or empty: {self.output}"
                 )
-            agp2fasta(self.output, str(self.fasta), f"{self.output_prefix}.fasta")
+            if not self.disable_output_fasta:
+                agp2fasta(
+                    self.output,
+                    str(self.fasta),
+                    f"{self.output_prefix}.fasta",
+                )
 
             if Path(self.first_contig).exists():
                 os.remove(self.first_contig)
@@ -1802,37 +1842,18 @@ class AllhicOptimize:
 
     @staticmethod
     def extract_clm_rust(clm_file, cluster_file, log_dir):
-        cmd = ["cphasing-rs", "splitclm", clm_file, cluster_file]
+        cmd = ["cphasing-rs", "splitclm", clm_file, cluster_file, "--output-format", "clm"]
 
         flag = run_cmd(cmd, log=f"../{log_dir}/splitclm.log", out2err=True)
 
         assert flag == 0, "Failed to execute command, please check log."
 
     @staticmethod
-    def extract_clm(group, contigs, clm):
-        if len(contigs) > 1:
-            contig_pairs = list(permutations(contigs, 2))
-            contig_with_orientation_pairs = set(
-                f"{pair[0]}{strand1} {pair[1]}{strand2}"
-                for pair in contig_pairs
-                for strand1, strand2 in [("+", "+"), ("+", "-"), ("-", "+"), ("-", "-")]
-            )
-
-            tmp_df = clm.filter(
-                pl.col("column_1").is_in(contig_with_orientation_pairs)
-            ).collect()
-            tmp_df.write_csv(f"{group}.clm", separator="\t", include_header=False)
-        else:
-            with open(f"{group}.clm", "w") as out:
-                pass
-
-        return f"{group}.clm"
-
-    @staticmethod
     def run_allhic_optimize(
         allhic_path, count_re, clm, seed, npop, ngen, mutpb, logDist,
         resume=False,
     ):
+        clm = ensure_plain_clm(clm)
         cmd = [
             allhic_path,
             "optimize",
@@ -1851,8 +1872,37 @@ class AllhicOptimize:
             cmd.append("--logDist")
         if resume:
             cmd.append("--resume")
-        run_cmd(cmd, log=os.devnull, out2err=True)
+        flag = run_cmd(cmd, log=os.devnull, out2err=True)
+        if flag != 0:
+            raise RuntimeError(
+                f"ALLHiC optimize failed with exit status {flag} for `{clm}`"
+            )
         return count_re.replace(".txt", ".tour")
+
+    @staticmethod
+    def resolve_group_clm(clm):
+        """Resolve the split CLM/CLMB file produced for one group."""
+        path = Path(clm)
+        if path.is_file():
+            return str(path)
+
+        name = path.name
+        for suffix in (".clm.gz", ".clmb", ".clm"):
+            if name.endswith(suffix):
+                name = name[: -len(suffix)]
+                break
+        candidates = (
+            path.parent / f"{name}.clmb",
+            path.parent / f"{name}.clm.gz",
+            path.parent / f"{name}.clm",
+        )
+        resolved = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if resolved is None:
+            expected = ", ".join(str(candidate) for candidate in candidates)
+            raise FileNotFoundError(
+                f"Missing split CLM/CLMB for group `{name}`; expected one of: {expected}"
+            )
+        return str(resolved)
 
     @staticmethod
     def _run(allhic_path, count_re, clm, workdir, seed, npop, ngen, mutpb,
@@ -1890,6 +1940,7 @@ class AllhicOptimize:
             )
             return out_tour
 
+        clm = AllhicOptimize.resolve_group_clm(clm)
         tmp_res = AllhicOptimize.run_allhic_optimize(
             allhic_path, count_re, clm, seed, npop, ngen, mutpb, logDist,
             resume=resume,
@@ -2015,8 +2066,9 @@ class AllhicOptimize:
             if Path(output_fasta).exists():
                 shutil.copy(output_fasta, "../")
             if self.corrected:
-                if Path(self.output.replace("agp", "corrected.agp")).exists():
-                    shutil.copy(f"{self.output.replace('agp', 'corrected.agp')}", "../")
+                corrected_output = _corrected_agp_path(self.output)
+                if corrected_output.exists():
+                    shutil.copy(corrected_output, "../")
 
         os.chdir("../")
         if self.delete_temp is True:
@@ -2055,6 +2107,7 @@ class HapHiCSort:
         disable_output_fasta=False,
         tmp_dir="scaffolding_tmp",
         allhic_path="allhic",
+        precision_optimizer="allhic",
         enable_haplotype_cluster=False,
         keep_temp=False,
         log_dir="logs",
@@ -2064,6 +2117,7 @@ class HapHiCSort:
         mutpb=0.2,
         logDist=True,
         threads=4,
+        backbone=True,
     ):
         self.clusterfile = str(Path(clustertable).absolute())
         self.clustertable = ClusterTable(clustertable)
@@ -2100,6 +2154,8 @@ class HapHiCSort:
         Path(self.log_dir).mkdir(exist_ok=True)
 
         self.allhic_path = allhic_path
+        self.precision_optimizer = precision_optimizer
+        self.backbone = backbone
 
         os.environ["POLARS_MAX_THREADS"] = str(self.threads)
 
@@ -2127,10 +2183,31 @@ class HapHiCSort:
 
     @staticmethod
     def extract_clm_rust(clm_file, cluster_file, log_dir):
-        cmd = ["cphasing-rs", "splitclm", clm_file, cluster_file]
+        cmd = ["cphasing-rs", "splitclm", clm_file, cluster_file, "--output-format", "clm"]
 
         flag = run_cmd(cmd, log=f"../{log_dir}/splitclm.log", out2err=True)
         assert flag == 0, "Failed to execute command, please check log."
+
+    @staticmethod
+    def stage_pre_split_clm(clm_directory, groups, workdir):
+        clm_directory = Path(clm_directory)
+        workdir = Path(workdir)
+        for group in groups:
+            candidates = (
+                clm_directory / f"{group}.clm",
+                clm_directory / f"{group}.clmb",
+                clm_directory / f"{group}.clm.gz",
+            )
+            source = next((path for path in candidates if path.is_file()), None)
+            if source is None:
+                # Empty legacy placeholder; HapHiC only reaches it when no
+                # CLMB was produced for the group.
+                (workdir / f"{group}.clm").touch()
+            else:
+                if source.name.endswith(".clm"):
+                    shutil.copyfile(source, workdir / source.name)
+                else:
+                    ensure_plain_clm(source, workdir / f"{group}.clm")
 
     @staticmethod
     def extract_clm(group, contigs, clm):
@@ -2167,6 +2244,8 @@ class HapHiCSort:
         skip_fast_sort=False,
         threads=4,
         log_dir="logs",
+        optimizer="allhic",
+        backbone=True,
     ):
         script_realpath = os.path.dirname(os.path.realpath(__file__))
         haphic_sort = f"{script_realpath}/HapHiC_sort.py"
@@ -2193,6 +2272,7 @@ class HapHiCSort:
                 tmp_dir,
             ]
         else:
+            optimizer_path = "cphasing-rs" if optimizer == "cphasing" else allhic_path
             cmd = [
                 "python",
                 haphic_sort,
@@ -2205,7 +2285,9 @@ class HapHiCSort:
                 "--npop",
                 str(npop),
                 "--allhic_path",
-                allhic_path,
+                optimizer_path,
+                "--optimizer",
+                optimizer,
                 "--processes",
                 str(threads),
                 str(total_count_re),
@@ -2217,12 +2299,21 @@ class HapHiCSort:
             cmd.append("--logDist")
         if skip_fast_sort:
             cmd.append("--skip_fast_sort")
+        if optimizer == "cphasing" and not backbone:
+            cmd.append("--no-backbone")
         cmd.extend(txt)
         with open("HapHiC_sort.cmd.sh", "w") as out:
-            print("/usr/bin/bash", file=out)
+            print("#!/usr/bin/bash", file=out)
+            out.write(command_script_preamble())
             print(" ".join(cmd), file=out)
 
-        run_cmd(cmd, log=f"../{log_dir}/HapHiC_sort.log", out2err=True)
+        log_path = f"../{log_dir}/HapHiC_sort.log"
+        flag = run_cmd(cmd, log=log_path, out2err=True)
+        if flag != 0:
+            raise RuntimeError(
+                f"HapHiC sorting failed with exit status {flag}; "
+                f"check {log_path}."
+            )
 
     @staticmethod
     def _run(
@@ -2239,21 +2330,25 @@ class HapHiCSort:
         allhic_path="allhic",
         threads=4,
         log_dir="logs",
+        optimizer="allhic",
+        backbone=True,
     ):
         HapHiCSort.run_haphic_optimize(
             total_count_re,
             split_contacts,
             workdir,
-            seed,
-            npop,
-            ngen,
-            mutpb,
-            logDist,
-            allhic_path,
-            skip_allhic,
-            skip_fast_sort,
-            threads,
-            log_dir,
+            seed=seed,
+            npop=npop,
+            ngen=ngen,
+            mutpb=mutpb,
+            logDist=logDist,
+            allhic_path=allhic_path,
+            skip_allhic=skip_allhic,
+            skip_fast_sort=skip_fast_sort,
+            threads=threads,
+            log_dir=log_dir,
+            optimizer=optimizer,
+            backbone=backbone,
         )
 
     @staticmethod
@@ -2282,6 +2377,17 @@ class HapHiCSort:
 
         if self.skip_allhic:
             logger.info("The scaffolding method is `fast`. Skipped clm splitting step.")
+        elif self.precision_optimizer == "cphasing":
+            CPhasingOptimize.prepare_clmb(
+                "cphasing-rs",
+                self.clm_file,
+                self.clusterfile,
+                Path("..") / self.log_dir,
+            )
+        elif Path(self.clm_file).is_dir():
+            HapHiCSort.stage_pre_split_clm(
+                self.clm_file, self.clustertable.data, workdir
+            )
         else:
             HapHiCSort.extract_clm_rust(self.clm_file, self.clusterfile, self.log_dir)
 
@@ -2311,10 +2417,12 @@ class HapHiCSort:
                 mutpb=self.mutpb,
                 logDist=self.logDist,
                 allhic_path=self.allhic_path,
+                optimizer=self.precision_optimizer,
                 skip_allhic=self.skip_allhic,
                 skip_fast_sort=bool(self.ref_guided_paf),
                 threads=threads,
                 log_dir=self.log_dir,
+                backbone=self.backbone,
             )
 
         os.chdir(workdir)
@@ -2374,8 +2482,9 @@ class HapHiCSort:
             if Path(output_fasta).exists():
                 shutil.copy(output_fasta, "../")
             if self.corrected:
-                if Path(self.output.replace("agp", "corrected.agp")).exists():
-                    shutil.copy(f"{self.output.replace('agp', 'corrected.agp')}", "../")
+                corrected_output = _corrected_agp_path(self.output)
+                if corrected_output.exists():
+                    shutil.copy(corrected_output, "../")
 
         os.chdir("../")
 
@@ -2387,11 +2496,17 @@ class HapHiCSort:
 
 
 class CPhasingOptimize:
+    MAX_OPTIMIZE_WORKERS = 10
+    PRIORITY_OPTIMIZE_WIDTHS = (4, 2, 2)
+
     def __init__(
         self,
         clustertable,
         count_re,
-        split_contacts,
+        clm,
+        ref_guided_paf=None,
+        ref_guided_min_mapq=1,
+        ref_guided_min_identity=0.90,
         allele_table=None,
         fasta=None,
         corrected=False,
@@ -2401,13 +2516,28 @@ class CPhasingOptimize:
         enable_haplotype_cluster=False,
         keep_temp=False,
         log_dir="logs",
+        cphasing_path="cphasing-rs",
+        seed=42,
+        npop=100,
+        ngen=5000,
+        mutpb=0.2,
+        logDist=False,
         threads=4,
+        backbone=True,
+        split_contacts=None,
+        initializer=None,
+        skip_ga=False,
     ):
         self.clusterfile = str(Path(clustertable).absolute())
         self.clustertable = ClusterTable(clustertable)
 
         self.count_re = CountRE(count_re, minRE=1)
-        self.split_contacts = str(Path(split_contacts).absolute())
+        self.clm_file = Path(clm).absolute()
+        self.ref_guided_paf = (
+            Path(ref_guided_paf).absolute() if ref_guided_paf else None
+        )
+        self.ref_guided_min_mapq = ref_guided_min_mapq
+        self.ref_guided_min_identity = ref_guided_min_identity
         self.allele_table = str(Path(allele_table).absolute()) if allele_table else None
         self.fasta = Path(fasta).absolute() if fasta else None
         self.corrected = corrected
@@ -2416,11 +2546,22 @@ class CPhasingOptimize:
         self.tmp_dir = tmp_dir
         self.enable_haplotype_cluster = enable_haplotype_cluster
         self.delete_temp = False if keep_temp else True
-        self.log_dir = Path(log_dir)
+        self.log_dir = Path(log_dir).absolute()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.threads = threads
+        self.seed = seed
+        self.npop = npop
+        self.ngen = ngen
+        self.mutpb = mutpb
+        self.logDist = logDist
+        self.backbone = backbone
+        self.split_contacts = (
+            Path(split_contacts).absolute() if split_contacts else None
+        )
+        self.initializer = initializer
+        self.skip_ga = skip_ga
 
-        self.cphasing_path = "cphasing-rs"
+        self.cphasing_path = cphasing_path
         os.environ["POLARS_MAX_THREADS"] = str(self.threads)
 
     @staticmethod
@@ -2433,41 +2574,361 @@ class CPhasingOptimize:
         return f"{group}.txt"
 
     @staticmethod
-    def extract_clm_rust(clm_file, cluster_file, log_dir):
-        cmd = ["cphasing-rs", "splitclm", clm_file, cluster_file]
+    def prepare_clmb(cphasing_path, clm_file, cluster_file, log_dir):
+        """Stage per-group CLMB files required by the Rust optimizer."""
+        clm_file = Path(clm_file)
+        if clm_file.is_dir():
+            groups = ClusterTable(cluster_file).data
+            for group in groups:
+                source = clm_file / f"{group}.clmb"
+                if not source.is_file():
+                    raise FileNotFoundError(
+                        f"Missing pre-split CLMB for group `{group}`: {source}"
+                    )
+                shutil.copyfile(source, Path.cwd() / source.name)
+            return
 
-        flag = run_cmd(cmd, log=f"../{log_dir}/splitclm.log", out2err=True)
+        source_clmb = clm_file
+        if clm_file.suffix.lower() != ".clmb":
+            source_clmb = Path.cwd() / "contacts.clmb"
+            cmd = [
+                cphasing_path,
+                "clm",
+                "convert",
+                str(clm_file),
+                "--output",
+                str(source_clmb),
+            ]
+            log_path = Path(log_dir) / "clm-convert.log"
+            flag = run_cmd(cmd, log=log_path, out2err=True)
+            if flag != 0:
+                raise RuntimeError(
+                    f"CLM-to-CLMB conversion failed with exit status {flag}; "
+                    f"check {log_path}."
+                )
 
-        assert flag == 0, "Failed to execute command, please check log."
+        cmd = [cphasing_path, "splitclm", str(source_clmb), str(cluster_file)]
+        log_path = Path(log_dir) / "splitclm.log"
+        flag = run_cmd(cmd, log=log_path, out2err=True)
+        if flag != 0:
+            raise RuntimeError(
+                f"CLMB splitting failed with exit status {flag}; check {log_path}."
+            )
 
     @staticmethod
-    def extract_contacts_rust(split_contacts, cluster_file, log_dir):
-        cmd = ["cphasing-rs", "splitcontacts", split_contacts, cluster_file]
-        flag = run_cmd(cmd, log=f"../{log_dir}/splitcontacts.log", out2err=True)
+    def prepare_split_contacts(
+        cphasing_path, split_contacts, cluster_file, log_dir
+    ):
+        """Stage per-group half-contig contacts for endpoint initializers."""
+        if split_contacts is None:
+            return
+        split_contacts = Path(split_contacts)
+        groups = ClusterTable(cluster_file).data
+        if split_contacts.is_dir():
+            for group in groups:
+                source = split_contacts / f"{group}.split.contacts.gz"
+                if not source.is_file():
+                    raise FileNotFoundError(
+                        f"Missing split contacts for group `{group}`: {source}"
+                    )
+                shutil.copyfile(source, Path.cwd() / source.name)
+            return
 
-        assert flag == 0, "Failed to execute command, please check log."
+        cmd = [
+            cphasing_path,
+            "splitcontacts",
+            str(split_contacts),
+            str(cluster_file),
+        ]
+        log_path = Path(log_dir) / "splitcontacts.log"
+        flag = run_cmd(cmd, log=log_path, out2err=True)
+        if flag != 0:
+            raise RuntimeError(
+                "Split-contact partitioning failed with exit status "
+                f"{flag}; check {log_path}."
+            )
 
     @staticmethod
-    def run_cphasing_optimize(cphasing_path, count_re, split_contacts):
-        cmd = [cphasing_path, "optimize", count_re, split_contacts]
-        run_cmd(cmd, log=os.devnull, out2err=True)
+    def run_cphasing_optimize(
+        cphasing_path,
+        count_re,
+        clmb,
+        seed,
+        npop,
+        ngen,
+        mutpb,
+        logDist,
+        threads,
+        log_dir,
+        resume=False,
+        backbone=True,
+        split_contacts=None,
+        initializer=None,
+        skip_ga=False,
+    ):
+        cmd = [
+            cphasing_path,
+            "optimize",
+            count_re,
+            clmb,
+            "--seed",
+            str(seed),
+            "--npop",
+            str(npop),
+            "--ngen",
+            str(ngen),
+            "--mutapb",
+            str(mutpb),
+            "--threads",
+            str(max(1, threads)),
+        ]
+        if logDist:
+            cmd.append("--logDist")
+        if resume:
+            cmd.append("--resume")
+        if not backbone:
+            cmd.append("--no-backbone")
+        if split_contacts is not None:
+            cmd.extend(["--split-contacts", str(split_contacts)])
+        if initializer is not None:
+            cmd.extend(["--initializer", initializer])
+        if skip_ga:
+            cmd.append("--skipGA")
+        log_path = Path(log_dir) / f"{Path(count_re).stem}.optimize.log"
+        flag = run_cmd(cmd, log=log_path, out2err=True, log_command=False)
+        if flag != 0:
+            raise RuntimeError(
+                f"CPhasing optimize failed with exit status {flag}; check {log_path}."
+            )
         return count_re.replace(".txt", ".tour")
 
     @staticmethod
-    def _run(allhic_path, count_re, split_contacts, workdir):
+    def _run(
+        cphasing_path,
+        count_re,
+        clmb,
+        workdir,
+        seed,
+        npop,
+        ngen,
+        mutpb,
+        logDist,
+        threads,
+        log_dir,
+        resume=False,
+        backbone=True,
+        split_contacts=None,
+        initializer=None,
+        skip_ga=False,
+    ):
         os.chdir(workdir)
+
+        contigs = []
+        with open(count_re) as stream:
+            for line in stream:
+                fields = line.split()
+                if fields:
+                    contigs.append(fields[0])
+
+        out_tour = count_re.replace(".txt", ".tour")
+        if len(contigs) == 1:
+            if resume and Path(out_tour).is_file() and Path(out_tour).stat().st_size:
+                logger.info(
+                    "Keep reference-guided tour for singleton group (%s): %s",
+                    contigs[0],
+                    out_tour,
+                )
+                return out_tour
+            Path(out_tour).write_text(f"{contigs[0]}+\n")
+            return out_tour
+
         tmp_res = CPhasingOptimize.run_cphasing_optimize(
-            allhic_path, count_re, split_contacts
+            cphasing_path,
+            count_re,
+            clmb,
+            seed,
+            npop,
+            ngen,
+            mutpb,
+            logDist,
+            threads,
+            log_dir,
+            resume=resume,
+            backbone=backbone,
+            split_contacts=split_contacts,
+            initializer=initializer,
+            skip_ga=skip_ga,
         )
 
         return tmp_res
 
     @staticmethod
     def _process_group(args):
-        group, contigs, count_re, cphasing_path, workdir = args
+        (
+            group,
+            contigs,
+            count_re,
+            cphasing_path,
+            workdir,
+            seed,
+            npop,
+            ngen,
+            mutpb,
+            logDist,
+            threads,
+            log_dir,
+            resume,
+            backbone,
+            split_contacts,
+            initializer,
+            skip_ga,
+        ) = args
         tmp_count_re = CPhasingOptimize.extract_count_re(group, contigs, count_re)
-        tmp_clm = f"{group}.split.contacts.gz"
-        return (cphasing_path, tmp_count_re, tmp_clm, workdir)
+        tmp_clmb = f"{group}.clmb"
+        return (
+            cphasing_path,
+            tmp_count_re,
+            tmp_clmb,
+            workdir,
+            seed,
+            npop,
+            ngen,
+            mutpb,
+            logDist,
+            threads,
+            log_dir,
+            resume,
+            backbone,
+            split_contacts,
+            initializer,
+            skip_ga,
+        )
+
+    @staticmethod
+    def _worker_layout(group_count, thread_budget):
+        """Return optimize worker count and threads assigned to each worker."""
+        if group_count < 1:
+            raise ValueError("group_count must be positive")
+        thread_budget = max(1, thread_budget)
+        worker_count = min(
+            group_count,
+            thread_budget,
+            CPhasingOptimize.MAX_OPTIMIZE_WORKERS,
+        )
+        return worker_count, max(1, thread_budget // worker_count)
+
+    @staticmethod
+    def _group_schedule_order(group_sizes):
+        """Return stable largest-group-first indices for optimize submission."""
+        return sorted(range(len(group_sizes)), key=lambda index: -group_sizes[index])
+
+    @staticmethod
+    def _group_thread_widths(group_sizes, thread_budget):
+        """Assign wider optimize jobs to the largest scaffold groups.
+
+        With a ten-thread budget, the initial preferred layout is 4:2:2:1:1.
+        Larger budgets retain the historical per-worker capacity for the tail,
+        while singleton groups always use one token because they skip optimize.
+        """
+        if not group_sizes:
+            raise ValueError("group_sizes must not be empty")
+        thread_budget = max(1, thread_budget)
+        worker_count, baseline_width = CPhasingOptimize._worker_layout(
+            len(group_sizes), thread_budget
+        )
+        schedule_order = CPhasingOptimize._group_schedule_order(group_sizes)
+        widths = [1] * len(group_sizes)
+
+        for rank, index in enumerate(schedule_order):
+            if group_sizes[index] <= 1:
+                continue
+            if rank < len(CPhasingOptimize.PRIORITY_OPTIMIZE_WIDTHS):
+                preferred_width = CPhasingOptimize.PRIORITY_OPTIMIZE_WIDTHS[rank]
+                if thread_budget > 15:
+                    preferred_width = max(preferred_width, baseline_width)
+                widths[index] = min(thread_budget, preferred_width)
+            elif thread_budget > 15:
+                widths[index] = baseline_width
+
+        active_indices = schedule_order[:worker_count]
+        active_width = sum(widths[index] for index in active_indices)
+        if active_width < thread_budget:
+            expandable = [
+                index for index in active_indices if group_sizes[index] > 1
+            ]
+            for offset in range(thread_budget - active_width):
+                if not expandable:
+                    break
+                widths[expandable[offset % len(expandable)]] += 1
+
+        return widths
+
+    @staticmethod
+    def _take_runnable(pending, task_threads, free_threads, free_workers):
+        """Take fitting jobs in priority order without blocking smaller jobs."""
+        selected = []
+        remaining = []
+        for index in pending:
+            width = max(1, task_threads[index])
+            if len(selected) < free_workers and width <= free_threads:
+                selected.append(index)
+                free_threads -= width
+            else:
+                remaining.append(index)
+        return selected, remaining, free_threads
+
+    @staticmethod
+    def _run_optimize_schedule(
+        args, schedule_order, thread_budget, worker_count
+    ):
+        """Run optimize jobs under a dynamically released thread-token budget."""
+        task_threads = [max(1, int(task_args[9])) for task_args in args]
+        pending = list(schedule_order)
+        running = {}
+        results = {}
+        free_threads = max(1, thread_budget)
+
+        with ProcessPoolExecutor(max_workers=worker_count) as executor:
+            while pending or running:
+                selected, pending, free_threads = (
+                    CPhasingOptimize._take_runnable(
+                        pending,
+                        task_threads,
+                        free_threads,
+                        worker_count - len(running),
+                    )
+                )
+                for index in selected:
+                    width = max(1, task_threads[index])
+                    future = executor.submit(CPhasingOptimize._run, *args[index])
+                    running[future] = (index, width)
+                    logger.debug(
+                        "Started optimize group index %d with %d threads "
+                        "(%d thread tokens free).",
+                        index,
+                        width,
+                        free_threads,
+                    )
+
+                if not running:
+                    raise RuntimeError(
+                        "No optimize group fits the available thread budget."
+                    )
+
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index, width = running.pop(future)
+                    results[index] = future.result()
+                    free_threads += width
+                    logger.debug(
+                        "Finished optimize group index %d; released %d thread "
+                        "tokens (%d free).",
+                        index,
+                        width,
+                        free_threads,
+                    )
+
+        return [results[index] for index in range(len(args))]
 
     def run(self):
         from ..cli import build
@@ -2476,33 +2937,101 @@ class CPhasingOptimize:
         logger.info("Working on temporary directory: {}".format(tmpDir))
         os.chdir(tmpDir)
         workdir = os.getcwd()
-        args = []
-
         groups = list(self.clustertable.data.keys())
-        args = []
-
-        args = []
-        for group in groups:
-            contigs = self.clustertable.data[group]
-            args.append((group, contigs, self.count_re, self.cphasing_path, workdir))
-
-        with multiprocessing.Pool(processes=min(10, self.threads)) as pool:
-            args = pool.map(CPhasingOptimize._process_group, args)
-
-        CPhasingOptimize.extract_contacts_rust(
-            self.split_contacts, self.clusterfile, self.log_dir
-        )
+        if not groups:
+            raise ValueError("The cluster table contains no scaffold groups.")
 
         total_cpu_of_machine = cpu_count()
         if self.threads * 2 > total_cpu_of_machine:
-            threads = self.threads // 2
+            threads = max(1, self.threads // 2)
             logger.info(f"Use {threads} threads to run optimize.")
         else:
-            threads = self.threads
+            threads = max(1, self.threads)
+        group_sizes = [len(self.clustertable.data[group]) for group in groups]
+        worker_count, _ = self._worker_layout(len(groups), threads)
+        group_threads = self._group_thread_widths(group_sizes, threads)
+        schedule_order = self._group_schedule_order(group_sizes)
+        initial_indices, _, _ = self._take_runnable(
+            schedule_order,
+            group_threads,
+            threads,
+            worker_count,
+        )
+        logger.info(
+            "Run optimize with a %d-thread dynamic budget and up to %d workers; "
+            "initial worker widths: %s.",
+            threads,
+            worker_count,
+            ":".join(str(group_threads[index]) for index in initial_indices),
+        )
+
+        args = []
+        for index, group in enumerate(groups):
+            contigs = self.clustertable.data[group]
+            args.append(
+                (
+                    group,
+                    contigs,
+                    self.count_re,
+                    self.cphasing_path,
+                    workdir,
+                    self.seed,
+                    self.npop,
+                    self.ngen,
+                    self.mutpb,
+                    self.logDist,
+                    group_threads[index],
+                    self.log_dir,
+                    bool(self.ref_guided_paf),
+                    self.backbone,
+                    (
+                        f"{group}.split.contacts.gz"
+                        if self.split_contacts is not None
+                        else None
+                    ),
+                    self.initializer,
+                    self.skip_ga,
+                )
+            )
+
+        with multiprocessing.Pool(processes=worker_count) as pool:
+            args = pool.map(CPhasingOptimize._process_group, args)
+
+        CPhasingOptimize.prepare_clmb(
+            self.cphasing_path,
+            self.clm_file,
+            self.clusterfile,
+            self.log_dir,
+        )
+        CPhasingOptimize.prepare_split_contacts(
+            self.cphasing_path,
+            self.split_contacts,
+            self.clusterfile,
+            self.log_dir,
+        )
+
+        if self.ref_guided_paf:
+            RefGuidedScaffolding(
+                self.clustertable,
+                self.ref_guided_paf,
+                output_dir=workdir,
+                min_mapq=self.ref_guided_min_mapq,
+                min_identity=self.ref_guided_min_identity,
+            ).run()
 
         logger.info("Running scaffolding in each group ...")
-        tour_res = Parallel(n_jobs=min(len(args), threads))(
-            delayed(self._run)(i, j, k, l) for i, j, k, l in args
+        logger.debug(
+            "Schedule optimize groups by descending contig count: %s",
+            ", ".join(
+                f"{groups[index]}={group_sizes[index]}(t{group_threads[index]})"
+                for index in schedule_order
+            ),
+        )
+        tour_res = self._run_optimize_schedule(
+            args,
+            schedule_order,
+            threads,
+            worker_count,
         )
 
         os.chdir(workdir)
@@ -2553,8 +3082,9 @@ class CPhasingOptimize:
             if Path(output_fasta).exists():
                 shutil.copy(output_fasta, "../")
             if self.corrected:
-                if Path(self.output.replace("agp", "corrected.agp")).exists():
-                    shutil.copy(f"{self.output.replace('agp', 'corrected.agp')}", "../")
+                corrected_output = _corrected_agp_path(self.output)
+                if corrected_output.exists():
+                    shutil.copy(corrected_output, "../")
 
         os.chdir("../")
         if self.delete_temp is True:

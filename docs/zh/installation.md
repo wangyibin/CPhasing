@@ -29,7 +29,6 @@ tags:
 ## 安装指南 (Installation Instructions)
 
 === "推荐方式 (Pixi)" 
-    下载预编译的 CPhasing 组件并使用 `activate_cphasing` 脚本激活环境：
     下载预编译的 CPhasing 组件并使用 `activate_cphasing` 脚本激活环境。请选择与您系统架构对应的命令：
 
     === "x86-64 (标准 Linux)"
@@ -93,31 +92,27 @@ tags:
         3. ++ctrl+x+y++ : 按`ctrl + X`，然后再按`Y`, 保存退出
         
     !!! note
-        如果你想运行在arm(**aarch64**)平台上，请从[github release](https://github.com/wangyibin/CPhasing/releases)页面下载，git仓库里默认存放x86-64版本
+        ARM (**aarch64**) 用户可使用对应架构的 Release 包，或使用下面的 Pixi 源码安装方式。
     
-     !!! tip "版本升级与环境迁移 (Upgrading & Environment Migration)"
-        如果您是从旧版本的 CPhasing 进行版本升级，可以使用内置的自动迁移工具来安全、迅速地复用之前已下载的本地包缓存。这能够避免重新下载数 GB 的依赖软件，并在无需联网的情况下在本地实现秒级快速重构与对齐。
+    !!! tip "版本升级与环境迁移"
+        在新版本目录运行 `bash bin/migrate_cphasing_env /path/to/old/CPhasing`，复用旧环境缓存；新增依赖仍可能需要联网下载。完成后运行 `source bin/activate_cphasing`。
 
-        请在您的**新版本** CPhasing 目录下执行以下迁移指令：
+=== "Pixi 源码安装"
+    从仓库安装时，激活脚本会根据 `pixi.toml` 准备依赖，并检查、下载或构建所需的原生组件。支持 `linux-64` 和 `linux-aarch64`；首次运行需要网络，必要时还会编译组件。
 
-        ```bash
-        # 用法: bash bin/migrate_cphasing_env <旧版本 CPhasing 目录路径>
-        bash bin/migrate_cphasing_env /path/to/old/CPhasing
-        ```
+    ```bash
+    git clone https://github.com/wangyibin/CPhasing.git
+    cd CPhasing
+    source bin/activate_cphasing
+    cphasing --help
+    cphasing-rs --version
+    ```
 
-        迁移程序会为您自动对齐可能更新的依赖包。处理完成后，您可以直接像往常一样在终端中运行 `source bin/activate_cphasing` 激活并开始使用新环境。 !!! tip "版本升级与环境迁移 (Upgrading & Environment Migration)"
-        如果您是从旧版本的 CPhasing 进行版本升级，可以使用内置的自动迁移工具来安全、迅速地复用之前已下载的本地包缓存。这能够避免重新下载数 GB 的依赖软件，并在无需联网的情况下在本地实现秒级快速重构与对齐。
-
-        请在您的**新版本** CPhasing 目录下执行以下迁移指令：
-
-        ```bash
-        # 用法: bash bin/migrate_cphasing_env <旧版本 CPhasing 目录路径>
-        bash bin/migrate_cphasing_env /path/to/old/CPhasing
-        ```
-
-        迁移程序会为您自动对齐可能更新的依赖包。处理完成后，您可以直接像往常一样在终端中运行 `source bin/activate_cphasing` 激活并开始使用新环境。
+    甲基化流程使用 `source bin/activate_cphasing methalign`。`pbmm2` 和 `pb-cpg-tools` 仅在 `linux-64` 安装；`sparse_dot_mkl` 同样仅用于 `linux-64`。
 
 === "Conda"
+    `environment.yml` 与 `pixi.toml` 的默认 `linux-64` 环境一致；ARM64 请使用 Pixi，避免安装仅支持 x86-64 的 `sparse_dot_mkl`。此环境不包含 `methalign`、`docs` 或评估环境的可选依赖。Conda 不会运行原生组件安装器：请使用匹配架构的 Release 包提供原生程序，或使用上面的 Pixi 源码安装方式。
+
     从 GitHub 仓库下载 C-Phasing 代码，并使用 Anaconda 或 Miniconda 导入环境依赖：
     ```shell
     git clone https://github.com/wangyibin/CPhasing.git
@@ -125,6 +120,7 @@ tags:
     cd CPhasing
     conda env create -f environment.yml
     conda activate cphasing
+    python -m pip install --no-deps --no-build-isolation .
 
     ```
     接着配置以下命令道环境变量 `.bash_profile`或者`.bashrc`
@@ -139,30 +135,43 @@ tags:
         ```
 
 === "自定义安装 (Custom)"
-    如果你希望手动管理环境和路径，可以通过 pip 直接从源码构建：
+    如果你希望自行管理依赖，请先激活准备使用的 Python 环境，再从源码安装。项目使用 `pyproject.toml` 配置构建，版本读取自 `cphasing/__init__.py`，Python 依赖读取自 `requirements.txt`：
     ```bash
-    ## Download C-Phasing and install python dependencies
     git clone https://github.com/wangyibin/CPhasing.git
     cd CPhasing
-    pip install .
+    # Python 3.12.0 (matching pixi.toml)
+    python -m pip install .
+    ```
 
-    ```
-    接着配置以下命令道环境变量 `~/.bash_profile` 或者`~/.bashrc`
+    安装会在当前 Python 环境中提供 `cphasing` 和 `cphasing-cli` 命令，无需设置 `PYTHONPATH`。开发时可使用 `python -m pip install -e .`，让源码修改直接生效。
+
+    !!! note "依赖与外部工具"
+        `pip` 安装 Python 包时不会编译或安装 `cphasing-rs`、`_chromap`、`allhic` 等外部程序。请单独准备与平台匹配的工具，并将其所在目录加入 `PATH`。`graph-tool` 等依赖需要预先通过 Conda 等方式安装；仅当 `requirements.txt` 中的所有依赖均已满足时，才使用 `python -m pip install --no-deps .`。
+
+    如果使用源码目录 `bin/` 中附带的工具，在 `~/.bash_profile` 或 `~/.bashrc` 中添加以下配置，将示例路径替换为实际路径；附带的二进制必须与系统架构兼容：
     ```bash title="~/.bash_profile" 
-    export PATH=/path/to/CPhasing/bin:$PATH
+    export PATH="$PATH:/path/to/CPhasing/bin"
     ```
+
+    在加载上述路径配置后，检查命令入口：
+    ```bash
+    cphasing --help
+    cphasing-rs --version
+    ```
+    `cphasing-cli` 启动时还会检查 ALLHiC，请先准备兼容的 `allhic`。
+
     #### 第三方依赖包
     1. 核心功能依赖：  
         - [bedtools](https://bedtools.readthedocs.io/en/latest/)  
         - [seqkit](https://bioinf.shenwei.me/seqkit/)  
         - [pigz](https://github.com/madler/pigz)  
     2. Pore-C流程依赖：   
-        - [minimap2](https://github.com/lh3/minimap2)(>= v2.24)  
+        - [minimap2](https://github.com/lh3/minimap2)(>= v2.28, < v3)
     
 
 ## 软件具体依赖包明细列表 (Detailed Software & Library Dependencies)
 ??? info "软件具体依赖包明细列表 (Detailed Software & Library Dependencies) (点击展开)"
-    CPhasing 会自动解析并配置好全部底层依赖。以下是其所需的完整外置软件与程序包清单列表：
+    CPhasing 会自动解析并配置好全部底层依赖。以下列出主要依赖；完整版本与平台约束以 `pixi.toml` 为准。
 
     ### 1. 核心生物信息学工具
     ```plaintext
@@ -242,7 +251,7 @@ tags:
 
 ## 验证安装与运行示例 (Verifying Installation)
 
-为了验证 CPhasing 及其所需的所有外部三方软件是否正确配置，我们提供了一套预包装的轻量化示例数据集和一键式自动测试脚本。详情亦可参阅完整的 [examples/README.md](../../examples/README.md) 说明文档。
+为了验证 CPhasing 及其所需的所有外部三方软件是否正确配置，我们提供了一套预包装的轻量化示例数据集和一键式自动测试脚本。详情亦可参阅完整的 [examples/README.md](https://github.com/wangyibin/CPhasing/blob/main/examples/README.md) 说明文档。
 
 ### 第一步：下载测试数据集 (Example Dataset)
 导航到 CPhasing 的 `examples`（示例代码）目录，进行下载和解压：

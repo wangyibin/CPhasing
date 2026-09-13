@@ -33,6 +33,7 @@ from subprocess import check_call, Popen, PIPE
 from ._config import *
 from .expection import *
 from .utilities import (
+    adaptive_cooler_storage,
     binnify,
     decompress_cmd,
     list_flatten, 
@@ -2869,8 +2870,14 @@ class Pairs2:
     
         iterator = self.process_chunk_to_cool(bin_offset_db, binsize)
         
-        create(output, bins, iterator, 
-                triucheck=False, dupcheck=False, boundscheck=False,)
+        with adaptive_cooler_storage(bins) as storage_dtypes:
+            logger.info(
+                "Cooler storage dtypes: bin IDs=%s, coordinates=%s",
+                storage_dtypes["bin_id"].name,
+                storage_dtypes["coordinate"].name,
+            )
+            create(str(output), bins, iterator,
+                   triucheck=False, dupcheck=False, boundscheck=False,)
         
         logger.info(f"Successful output cooler file into `{output}`.")
 
@@ -3500,7 +3507,7 @@ class PoreCTable:
 
     def to_pairs(self, chromsize, output):
         """
-        Deprecated, Please use cphasing-rs porec2pairs.
+        Deprecated, Please use cphasing-rs concat2pairs.
         """
         def _to_pairs_per_concatemer(df):
             rows = list(

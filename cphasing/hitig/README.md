@@ -44,8 +44,7 @@ cphasing mapper corrected.fasta sample.fastq.gz
 ```
 2. use hcr.bed to filter the mapping results 
 ```bash
-cphasing alignments porec-intersection sample.porec.gz output.hcr_all.bed sample_hcr.porec.gz
-cphasing-rs porec2pairs sample_hcr.porec.gz corrected.contigsizes -o sample_hcr.pairs.gz 
+cphasing-rs concat-intersect sample.porec.gz output.hcr_all.bed -o sample_hcr.porec.gz
+cphasing-rs concat2pairs sample_hcr.porec.gz corrected.contigsizes -o sample_hcr.pairs.gz 
 ```
 And then, use `sample_hcr.porec.gz` and `sample_hcr.pairs.gz` to run subsequence steps.
-

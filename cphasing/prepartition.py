@@ -13,11 +13,13 @@ import subprocess
 import pandas as pd
 import polars as pl 
 import numpy as np
+from pytools import natsorted
 
 from collections import defaultdict
 from pathlib import Path
 from subprocess import PIPE, Popen
 
+from .paf import read_paf_identities
 from .utilities import cmd_exists, run_cmd
 
 logger = logging.getLogger(__name__)
@@ -58,6 +60,7 @@ class PrePartition:
         "matches": int,
         "mapq": int,
     }
+    PAF_ID_DTYPES = {"contig1": str, "contig2": str}
     def __init__(self, ref, query, aligner='minigraph',
                  min_mapq=1, min_identity=0.90,
                  force=False, 
@@ -160,6 +163,16 @@ class PrePartition:
             t_cov = self._merge_intervals_1d(
                 list(zip(g["start1"].tolist(), g["end1"].tolist()))
             )
+            identity_data = g.loc[
+                g["identity"].notna() & (g["aln_len"] > 0),
+                ["identity", "aln_len"],
+            ]
+            if identity_data.empty:
+                identity = np.nan
+            else:
+                identity = np.average(
+                    identity_data["identity"], weights=identity_data["aln_len"]
+                )
             groups.append(
                 {
                     "contig1": t,
@@ -172,6 +185,7 @@ class PrePartition:
                     "mapq": int(g["mapq"].max()),
                     "q_cov": int(q_cov),
                     "t_cov": int(t_cov),
+                    "identity": identity,
                 }
             )
         out = pd.DataFrame(groups)
@@ -237,7 +251,8 @@ class PrePartition:
         if self.aligner == "wfmash":
             try:
                 df = pd.read_csv(self.paf, sep=r'\s+', header=None, usecols=list(range(13)),
-                                 index_col=None, names=self.PAF_HADER[:13])
+                                 index_col=None, names=self.PAF_HADER[:13],
+                                 dtype=self.PAF_ID_DTYPES)
 
                 df['identity'] = df['identity'].map(lambda x: x.replace("id:f:", "") if isinstance(x, str) and x.startswith("id:f:") else x)
                 df['identity'] = pd.to_numeric(df['identity'], errors='coerce')
@@ -247,22 +262,30 @@ class PrePartition:
 
             except pd.errors.ParserError:
                 df = pd.read_csv(self.paf, sep=r'\s+', header=None, usecols=list(range(13)),
-                                 index_col=None, names=self.PAF_HADER[:13])
+                                 index_col=None, names=self.PAF_HADER[:13],
+                                 dtype=self.PAF_ID_DTYPES)
 
                 df['identity'] = pd.to_numeric(df['identity'], errors='coerce')
                 meta = {k: v for k, v in self.META.items() if k in df.columns}
                 df = df.dropna().astype(meta)
         else:
             df = pd.read_csv(self.paf, sep=r'\s+', header=None, usecols=list(range(12)),
-                             index_col=None, names=self.PAF_HEADER2[:12])
+                             index_col=None, names=self.PAF_HEADER2[:12],
+                             dtype=self.PAF_ID_DTYPES)
+            identities = read_paf_identities(self.paf)
+            if len(identities) != len(df):
+                raise ValueError(
+                    "PAF identity records do not match parsed PAF rows: "
+                    f"{self.paf}"
+                )
             for c in ("matches", "aln_len", "mapq", "start1", "end1", "start2", "end2"):
                 if c in df.columns:
                     df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
 
+            df["identity"] = pd.to_numeric(identities, errors="coerce")
+
             if self.aligner in ("minigraph", "minimap2"):
                 df = self._merge_paf_segments(df)
-
-            df['identity'] = df['matches'] / df['aln_len'].replace(0, np.nan)
             
             meta2 = {k: v for k, v in self.META2.items() if k in df.columns}
             df = df.dropna().astype(meta2)
@@ -285,10 +308,9 @@ class PrePartition:
         best_df = self.paf_df.loc[best_idx]
         
         cluster_dict = {}
-        idx = 1
-        for group, df_group in best_df.groupby("contig2"):
+        for idx, group in enumerate(natsorted(best_df["contig2"].unique()), 1):
+            df_group = best_df[best_df["contig2"] == group]
             cluster_dict[idx] = df_group['contig1'].tolist()
-            idx += 1
         from .core import ClusterTable
         clustertable = ClusterTable.from_dict(cluster_dict, self.output)
 

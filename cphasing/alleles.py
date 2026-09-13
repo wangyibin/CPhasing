@@ -16,16 +16,19 @@ from collections import defaultdict, OrderedDict
 from joblib import Parallel, delayed
 from itertools import combinations, permutations
 from io import StringIO
-from subprocess import Popen
+from subprocess import PIPE, Popen
 from shutil import which
 from pathlib import Path
 from pyfaidx import Fasta
 
 from .core import AlleleTable
 from .utilities import (
-    xopen, list_flatten, 
-    read_fasta, read_fasta_yield
-    )
+    list_flatten,
+    parse_split_contigs,
+    read_fasta,
+    read_fasta_yield,
+    xopen,
+)
 
 
 from .utilities import (
@@ -391,7 +394,298 @@ class PartigAllele:
                 os.remove(f"tmp.{self.prefix}.slide.fasta")
             if Path(f"tmp.{self.prefix}.slide.fasta.fai").exists():
                 os.remove(f"tmp.{self.prefix}.slide.fasta.fai")
-    
+
+
+class CPhasingRsAllele:
+    """Run the native ``cphasing-rs alleles`` backend.
+
+    The constructor mirrors :class:`PartigAllele` so callers can select either
+    backend without changing the surrounding trim, split, or merge workflow.
+    The Rust backend already writes the CPhasing allele-table format directly,
+    so no intermediate partig table or Python conversion is required.
+    """
+
+    def __init__(self,
+                    fasta,
+                    k=19,
+                    w=19,
+                    c=100,
+                    n=5,
+                    m=0.8,
+                    d=0.2,
+                    filter_value=1000,
+                    output='Allele.ctg.table',
+                    threads=4,
+                    log_dir='logs',
+                    trim_length=0,
+                    log_prefix=None,
+                    split_regions=None):
+        self.fasta = fasta
+        self.k = k
+        self.w = w
+        self.c = c
+        self.n = n
+        self.m = m
+        self.d = d
+        self.filter_value = filter_value
+        self.output = output
+        self.threads = threads
+        self.trim_length = trim_length
+        self.split_regions = split_regions
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        fasta_prefix = Path(Path(fasta).name).with_suffix("")
+        while fasta_prefix.suffix in {".fasta", "gz", "fa", ".fa", ".gz"}:
+            fasta_prefix = fasta_prefix.with_suffix("")
+        self.prefix = Path(log_prefix) if log_prefix is not None else fasta_prefix
+
+        self.path = choose_software_by_platform('cphasing-rs')
+        if not cmd_exists(self.path):
+            raise FileNotFoundError(
+                f"Required command `{self.path}` was not found. "
+                "Install cphasing-rs and ensure it is available on PATH."
+            )
+
+    def run(self, stdin_writer=None):
+        cmd = [
+            self.path,
+            'alleles',
+            '-k', str(self.k),
+            '-w', str(self.w),
+            '-c', str(self.c),
+            '-n', str(self.n),
+            '-m', str(self.m),
+            '-d', str(self.d),
+            '--trim-length', str(self.trim_length),
+            '-t', str(self.threads),
+            '-o', str(self.output),
+        ]
+        if self.split_regions is not None:
+            cmd.extend(['--split-regions', str(self.split_regions)])
+        cmd.append(str(self.fasta))
+        logger.info('Calculating sequence similarity ...')
+        log = self.log_dir / f"{self.prefix}.alleles.core.log"
+        if stdin_writer is None:
+            flag = run_cmd(cmd, log=str(log), log_command=False)
+        else:
+            # logger.info('Running command:')
+            # logger.info('\t' + ' '.join(cmd))
+            with open(log, 'w') as errout:
+                process = Popen(
+                    cmd,
+                    stdin=PIPE,
+                    stderr=errout,
+                    bufsize=1024 * 1024,
+                )
+                try:
+                    stdin_writer(process.stdin)
+                    process.stdin.close()
+                    flag = process.wait()
+                except Exception:
+                    if process.stdin is not None and not process.stdin.closed:
+                        try:
+                            process.stdin.close()
+                        except (BrokenPipeError, OSError):
+                            pass
+                    if process.poll() is None:
+                        process.terminate()
+                    process.wait()
+                    raise
+        if flag != 0:
+            raise RuntimeError(
+                "Failed to execute command: "
+                f"`{' '.join(cmd)}`. Check `{log}` for details."
+            )
+        logger.info(f'Successful output allele table in `{self.output}`.')
+
+
+def merge_split_allele_table(output_split, output):
+    """Merge a split-contig allele table back to original contig names."""
+    allele_df = AlleleTable(output_split, sort=False, fmt="allele2").data
+    if allele_df.empty:
+        logger.error(f"Couldn't load any allelic information from `{output_split}`")
+        return False
+
+    contig_totals = {}
+    with open(output_split) as fp:
+        for line in fp:
+            if not line.startswith("#"):
+                continue
+            fields = line[1:].strip().split(" ")
+            split_contig, split_length, minimizers, unique_minimizers = fields
+            contig, _, _ = parse_split_contigs(split_contig)
+            totals = contig_totals.setdefault(contig, [0, 0, 0])
+            totals[0] += int(split_length)
+            totals[1] += int(minimizers)
+            totals[2] += int(unique_minimizers)
+
+    logger.info("Merging allele table from split contigs ...")
+    with open(output, 'w') as out:
+        for contig, totals in contig_totals.items():
+            print(f"#{contig} {totals[0]} {totals[1]} {totals[2]}", file=out)
+
+        allele_df[1] = allele_df[1].str.split("|", n=1).str[0]
+        allele_df[2] = allele_df[2].str.split("|", n=1).str[0]
+        grouped = allele_df.groupby([1, 2, 'strand'], as_index=False).agg({
+            'mz1': 'sum',
+            'mz2': 'sum',
+            'mzShared': 'sum',
+            'similarity': 'max',
+        })
+        max_strand = (
+            grouped.sort_values('mzShared')
+            .drop_duplicates(subset=[1, 2], keep='last')
+            .set_index([1, 2])['strand']
+        )
+        allele_df = grouped.groupby([1, 2]).agg({
+            'mz1': 'sum',
+            'mz2': 'sum',
+            'mzShared': 'sum',
+            'similarity': 'max',
+        })
+        allele_df['strand'] = max_strand
+        allele_df.reset_index().reset_index().reset_index().to_csv(
+            out,
+            sep='\t',
+            header=None,
+            index=None,
+        )
+
+    logger.info(f"Merged allele table saved to `{output}`.")
+    return True
+
+
+def run_split_alleles_regions(
+        fasta,
+        contigsizes,
+        k=19,
+        w=19,
+        c=60,
+        n=5,
+        m=0.5,
+        d=0.2,
+        trim_length=0,
+        output='Allele.ctg.table',
+        threads=4,
+        log_dir='logs'):
+    """Let Rust split the original FASTA from a four-column regions table."""
+    import hashlib
+    import json
+
+    source_path = Path(fasta)
+    output_path = Path(output)
+    output_split = Path(str(output_path).replace(
+        ".allele.table",
+        ".split.allele.table",
+    ))
+    region_lines = []
+    for split_name in contigsizes.index:
+        source_contig, start, end = parse_split_contigs(split_name)
+        if start != end:
+            region_lines.append(
+                f"{split_name}\t{source_contig}\t{start}\t{end}\n"
+            )
+    region_payload = ''.join(region_lines)
+    regions_path = Path(str(output_path).replace(
+        ".allele.table",
+        ".split.regions.tsv",
+    ))
+    if regions_path == output_path:
+        regions_path = Path(f"{output_path}.split.regions.tsv")
+    existing_regions = None
+    try:
+        existing_regions = regions_path.read_text()
+    except OSError:
+        pass
+    if existing_regions != region_payload:
+        regions_path.write_text(region_payload)
+    try:
+        source_stat = source_path.stat()
+        source_identity = {
+            'path': str(source_path.absolute()),
+            'size': source_stat.st_size,
+            'mtime_ns': source_stat.st_mtime_ns,
+        }
+    except OSError:
+        source_identity = {'path': str(source_path.absolute())}
+    backend_path = Path(choose_software_by_platform('cphasing-rs'))
+    try:
+        backend_stat = backend_path.stat()
+        backend_identity = {
+            'path': str(backend_path.absolute()),
+            'size': backend_stat.st_size,
+            'mtime_ns': backend_stat.st_mtime_ns,
+        }
+    except OSError:
+        backend_identity = {'path': str(backend_path)}
+    current_params = {
+        'fasta': source_identity,
+        'regions_sha256': hashlib.sha256(region_payload.encode()).hexdigest(),
+        'k': k,
+        'w': w,
+        'c': c,
+        'n': n,
+        'm': m,
+        'd': d,
+        'trim_length': trim_length,
+        'backend': backend_identity,
+        'transport': 'rust-split-regions-v1',
+    }
+    param_hash = hashlib.md5(
+        json.dumps(current_params, sort_keys=True).encode()
+    ).hexdigest()
+    cache_info = output_split.with_name(f".{output_split.name}.regions.params")
+
+    if (output_split.exists() and output_path.exists()
+            and regions_path.exists() and cache_info.exists()):
+        try:
+            with open(cache_info) as fp:
+                cached_data = json.load(fp)
+            if cached_data.get('param_hash') == param_hash:
+                logger.info(
+                    f"Found existing split-regions allele table `{output_split}` "
+                    "with the same input regions and parameters, skipping."
+                )
+                return str(output_split)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    fasta_prefix = source_path.name
+    for suffix in ('.gz', '.fasta', '.fa'):
+        if fasta_prefix.endswith(suffix):
+            fasta_prefix = fasta_prefix[:-len(suffix)]
+
+    logger.info(
+        "Passing split regions to cphasing-rs for native FASTA slicing ..."
+    )
+    runner = CPhasingRsAllele(
+        fasta,
+        k=k,
+        w=w,
+        c=c,
+        n=n,
+        m=m,
+        d=d,
+        output=output_split,
+        threads=threads,
+        log_dir=log_dir,
+        trim_length=trim_length,
+        log_prefix=f"{fasta_prefix}.split",
+        split_regions=regions_path,
+    )
+    runner.run()
+    logger.info(f"Processed {len(region_lines):,} split FASTA regions.")
+
+    if merge_split_allele_table(output_split, output_path):
+        with open(cache_info, 'w') as fp:
+            json.dump(
+                {'param_hash': param_hash, 'params': current_params},
+                fp,
+                indent=4,
+            )
+    return str(output_split)
+
 class GmapAllele:
     def __init__(self, 
                     fasta,

@@ -59,19 +59,19 @@ contig 移动到其他 cluster。使用 `precision` 或 `allhic` 时，这个 re
 通过 `--resume` 交给 ALLHiC 继续优化；使用 `fast` 时，它直接替代 HapHiC
 fastsort。`cphasing` scaffolding method 目前不支持 reference tour 初始化。
 
-pipeline 的最终 AGP 始终为 `4.scaffolding/groups.final.agp`。启用
-mono-reference rename 时，染色体重命名前的 AGP 保存为
-`4.scaffolding/groups.unrename.agp`，重命名后的结果写入
-`4.scaffolding/groups.final.agp`。
+pipeline 的最终结果始终包括 `4.scaffolding/groups.final.agp` 和
+`4.scaffolding/groups.final.asm.fasta`。顶层目录只保留最终结果、统计、日志和
+复现脚本；各阶段 AGP、rename/reverse list、manifest 及阶段 FASTA 统一保存到
+`4.scaffolding/intermediate/`。这套目录结构不会影响断点续跑。
 
 step 4 使用单一、顺序推进的 AGP 数据流，不再在末尾独立选择多个结果：
 
 ```text
-groups.scaffolding.agp
-  -> groups.corrected.agp    （启用嵌合纠正时）
-  -> groups.reassemble.agp   （启用 GFA reassemble 时）
-  -> groups.dup.agp          （处理重复的 collapsed contig ID 时）
-  -> groups.unrename.agp     （启用 mono-reference rename 时）
+intermediate/groups.scaffolding.agp
+  -> intermediate/groups.corrected.agp  （启用嵌合纠正时）
+  -> intermediate/groups.reassemble.agp （启用 GFA reassemble 时）
+  -> intermediate/groups.dup.agp        （处理重复的 collapsed contig ID 时）
+  -> intermediate/groups.unrename.agp （启用 mono-reference rename 时）
   -> groups.final.agp        （唯一的下游/公开 AGP）
 ```
 
@@ -119,7 +119,7 @@ dotplot 不绘制未挂载 contig：如果一个 AGP object 仅包含一条 sequ
 并且 object 名称等于 component ID，则判定为未挂载。排除数量会记录在 dotplot
 统计和日志中。
 
-启用 `--mono-ref` 时，生成的 `6.curation/curation.cmd.sh` 会保留参考引导得到的
+启用 `--mono-ref` 时，生成的 `6.curation/curation.JBAT.cmd.sh` 会保留参考引导得到的
 染色体顺序，不再写入基于 contact map 的 `sort-chromosomes --rename` 阶段，而是
 直接使用 `4.scaffolding/groups.final.agp`。未指定 `--mono-ref` 的 pipeline 仍保留
 原有的可选 chromosome sorting 逻辑。

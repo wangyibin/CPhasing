@@ -148,6 +148,7 @@ def hic(ctx):
     show_default=True,
 
 )
+@click.option("--force", is_flag=True, help="Re-run mapping and rebuild aligner indexes and contact outputs.")
 def mapper(
     reference,
     read1, 
@@ -157,7 +158,8 @@ def mapper(
     window_size,
     mapq,
     aligner,
-    threads
+    threads,
+    force=False
 
 ):
     """
@@ -171,12 +173,12 @@ def mapper(
         mapq = max(mapq, 1)
 
     if kmer_size is None:
-        if aligner == 'chromap' or '_chromap':
+        if aligner in ('chromap', '_chromap'):
             kmer_size = 17
         else:
             kmer_size = 21
     if window_size is None:
-        if aligner == 'chromap' or '_chromap':
+        if aligner in ('chromap', '_chromap'):
             window_size = 7
         else:
             window_size = 11
@@ -208,34 +210,32 @@ def mapper(
                             window_size=window_size,
                             min_quality=mapq, 
                             threads=threads,
-                            path=aligner)
+                            path=aligner, force=force)
         cm.run()
 
     elif aligner == 'minimap2':
         from ..mapper import MinimapMapper
         cm = MinimapMapper(reference, read1, read2, 
-                            # kmer_size=kmer_size,
-                            # window_size=window_size,
-                            # min_quality=mapq, 
+                            kmer_size=kmer_size,
+                            window_size=window_size,
+                            min_quality=mapq,
                             threads=threads,
-                            path=aligner)
+                            path=aligner, force=force)
         cm.run()
 
     elif aligner == 'bwa-mem2':
         from ..mapper import BwaMapper
         cm = BwaMapper(reference, read1, read2,
-                            # kmer_size=kmer_size,
-                            # window_size=window_size,
-                            # min_quality=mapq, 
+                            min_quality=mapq,
                             threads=threads,
-                            path=aligner)
+                            path=aligner, force=force)
         cm.run()
 
     elif aligner == 'minibwa':
         from ..mapper import MinibwaMapper
         cm = MinibwaMapper(reference, read1, read2,
-                           threads=threads,
-                           path=aligner)
+                           min_quality=mapq, threads=threads,
+                           path=aligner, force=force)
         cm.run()
 
 @hic.command(cls=RichCommand, hidden=True)

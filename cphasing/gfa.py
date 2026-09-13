@@ -6,7 +6,11 @@ parse gfa
 """
 
 import argparse
+import io
 import logging
+import itertools
+import json
+import math
 import os
 import os.path as op
 import sys
@@ -15,9 +19,12 @@ import re
 
 import networkx as nx
 import pandas as pd
+import polars as pl
 import numpy as np
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from pyranges import PyRanges
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,7 +33,100 @@ from .utilities import xopen
 
 logger = logging.getLogger(__name__)
 
-_overlap_re = re.compile(r"^(\d+)M$")
+_cigar_re = re.compile(r"(\d+)([MIDNSHPX=])")
+
+
+@dataclass(frozen=True, order=True)
+class SegmentEnd:
+    """A physical end of a GFA segment."""
+
+    segment: str
+    side: str
+
+    def __post_init__(self):
+        if self.side not in ("L", "R"):
+            raise ValueError(f"Invalid segment end {self.side!r}; expected 'L' or 'R'")
+
+
+@dataclass(frozen=True)
+class PhysicalLink:
+    """A reverse-complement-deduplicated physical GFA link."""
+
+    end1: SegmentEnd
+    end2: SegmentEnd
+    overlap1: int
+    overlap2: int
+    overlap1_range: tuple
+    overlap2_range: tuple
+    record_indices: tuple
+    overlap_disagreement: bool = False
+
+    @property
+    def key(self):
+        return self.end1, self.end2
+
+    def overlap_for(self, segment_end):
+        if segment_end == self.end1:
+            return self.overlap1
+        if segment_end == self.end2:
+            return self.overlap2
+        raise ValueError(f"Segment end {segment_end!r} is not incident on this link")
+
+
+@dataclass(frozen=True)
+class GfaBlock:
+    """A deterministic orientation of a safe linear GFA chain."""
+
+    segments: tuple
+    links: tuple
+    length: int
+
+
+@dataclass(frozen=True)
+class GfaPath:
+    """An oriented path through canonical physical links."""
+
+    segments: tuple
+    links: tuple
+    internal_added_bp: int
+
+
+@dataclass(frozen=True)
+class GfaPathSearchResult:
+    paths: tuple
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class EndContact:
+    """Observed and length-normalized contact evidence between segment ends."""
+
+    end1: SegmentEnd
+    end2: SegmentEnd
+    count: float
+    score: float
+
+    @property
+    def key(self):
+        return self.end1, self.end2
+
+
+@dataclass(frozen=True)
+class GfaMatchingResult:
+    """Selected GFA links, resulting blocks, and per-edge audit evidence."""
+
+    selected_links: tuple
+    blocks: tuple
+    evidence: object
+
+
+@dataclass(frozen=True)
+class GfaRescueResult:
+    """Conservatively accepted blocks containing previously unplaced segments."""
+
+    blocks: tuple
+    rescued_segments: tuple
+    evidence: object
 
 
 class Gfa:
@@ -36,7 +136,16 @@ class Gfa:
         self.segments = {}  # name -> length
         self.links = []  # list of dict(from, to, from_orient, to_orient, overlap_len, raw_overlap)
         self._graph = None
+        self._physical_links = None
+        self._end_graph = None
+        self._oriented_adjacency = None
         self.parse()
+
+    def _invalidate_graph_cache(self):
+        self._graph = None
+        self._physical_links = None
+        self._end_graph = None
+        self._oriented_adjacency = None
 
     def parse(self):
         segments = {}
@@ -74,7 +183,7 @@ class Gfa:
                     if len(parts) < 6:
                         continue
                     frm, fo, to, to_o, ov = parts[1:6]
-                    ov_len = self._parse_overlap(ov)
+                    from_overlap, to_overlap = self._parse_overlap_lengths(ov)
                     links.append(
                         {
                             "from": frm,
@@ -82,7 +191,13 @@ class Gfa:
                             "to": to,
                             "to_orient": to_o,
                             "overlap": ov,
-                            "ov_len": ov_len,
+                            # Retained for compatibility with callers which expect
+                            # one overlap length. New graph code uses the two
+                            # endpoint-specific values below.
+                            "ov_len": min(from_overlap, to_overlap),
+                            "from_overlap": from_overlap,
+                            "to_overlap": to_overlap,
+                            "tags": parts[6:],
                         }
                     )
                 else:
@@ -94,20 +209,732 @@ class Gfa:
             logger.warning("There is no segment sequences in the GFA file.")
 
         self.links = links
-        self._graph = None
+        self._invalidate_graph_cache()
+
+    @staticmethod
+    def _parse_overlap_lengths(cigar):
+        """Return reference/from and query/to consumption for a GFA1 CIGAR."""
+        if cigar == "*":
+            return 0, 0
+
+        tokens = _cigar_re.findall(cigar)
+        if not tokens or "".join(f"{n}{op}" for n, op in tokens) != cigar:
+            raise ValueError(f"Malformed GFA overlap CIGAR: {cigar!r}")
+
+        from_overlap = 0
+        to_overlap = 0
+        for raw_length, operation in tokens:
+            length = int(raw_length)
+            if operation in ("M", "D", "N", "=", "X"):
+                from_overlap += length
+            if operation in ("M", "I", "S", "=", "X"):
+                to_overlap += length
+        return from_overlap, to_overlap
 
     @staticmethod
     def _parse_overlap(ov):
-        m = _overlap_re.match(ov)
-        if m:
-            return int(m.group(1))
-        num = ""
-        for ch in ov:
-            if ch.isdigit():
-                num += ch
+        """Compatibility helper returning the shared aligned span."""
+        return min(Gfa._parse_overlap_lengths(ov))
+
+    @staticmethod
+    def _from_end(segment, orientation):
+        return SegmentEnd(segment, "R" if orientation == "+" else "L")
+
+    @staticmethod
+    def _to_end(segment, orientation):
+        return SegmentEnd(segment, "L" if orientation == "+" else "R")
+
+    def iter_physical_links(self):
+        """Iterate links after merging reverse-complement duplicate records."""
+        if self._physical_links is None:
+            grouped = defaultdict(list)
+            for index, link in enumerate(self.links):
+                from_end = self._from_end(link["from"], link["from_orient"])
+                to_end = self._to_end(link["to"], link["to_orient"])
+                if from_end <= to_end:
+                    key = (from_end, to_end)
+                    overlaps = (link["from_overlap"], link["to_overlap"])
+                else:
+                    key = (to_end, from_end)
+                    overlaps = (link["to_overlap"], link["from_overlap"])
+                grouped[key].append((index, overlaps))
+
+            physical_links = []
+            for (end1, end2), records in sorted(grouped.items()):
+                overlap_pairs = {overlaps for _, overlaps in records}
+                overlap1_values = tuple(sorted(x[0] for x in overlap_pairs))
+                overlap2_values = tuple(sorted(x[1] for x in overlap_pairs))
+                # A reverse-complement pair may differ by a few bases in
+                # assembler output. Use the smaller endpoint consumption to
+                # avoid over-trimming, and retain the range for auditing.
+                overlap1 = overlap1_values[0]
+                overlap2 = overlap2_values[0]
+                physical_links.append(
+                    PhysicalLink(
+                        end1=end1,
+                        end2=end2,
+                        overlap1=overlap1,
+                        overlap2=overlap2,
+                        overlap1_range=(overlap1_values[0], overlap1_values[-1]),
+                        overlap2_range=(overlap2_values[0], overlap2_values[-1]),
+                        record_indices=tuple(index for index, _ in records),
+                        overlap_disagreement=len(overlap_pairs) > 1,
+                    )
+                )
+            self._physical_links = tuple(physical_links)
+
+        yield from self._physical_links
+
+    def to_end_graph(self):
+        """Return an undirected graph whose nodes are physical segment ends."""
+        if self._end_graph is None:
+            graph = nx.Graph()
+            for segment in self.segments:
+                graph.add_node(SegmentEnd(segment, "L"))
+                graph.add_node(SegmentEnd(segment, "R"))
+            for link in self.iter_physical_links():
+                graph.add_edge(link.end1, link.end2, link=link)
+            self._end_graph = graph
+        return self._end_graph
+
+    def end_neighbors(self, segment, side):
+        """Return canonical links incident on one physical segment end."""
+        query = SegmentEnd(segment, side)
+        links = []
+        for link in self.iter_physical_links():
+            if link.end1 == query or link.end2 == query:
+                links.append(link)
+        return tuple(links)
+
+    def _effective_end_degrees(self, allowed_segments=None):
+        """Count physical-end degrees after removing out-of-scope segments."""
+        allowed = set(allowed_segments) if allowed_segments is not None else None
+        degrees = Counter()
+        for link in self.iter_physical_links():
+            if allowed is not None and (
+                link.end1.segment not in allowed
+                or link.end2.segment not in allowed
+            ):
+                continue
+            degrees[link.end1] += 1
+            degrees[link.end2] += 1
+        return degrees
+
+    def _build_oriented_adjacency(self):
+        adjacency = defaultdict(list)
+        for link in self.iter_physical_links():
+            for source_end, target_end, source_overlap, target_overlap in (
+                (link.end1, link.end2, link.overlap1, link.overlap2),
+                (link.end2, link.end1, link.overlap2, link.overlap1),
+            ):
+                source_orient = "+" if source_end.side == "R" else "-"
+                target_orient = "+" if target_end.side == "L" else "-"
+                adjacency[(source_end.segment, source_orient)].append(
+                    (
+                        target_end.segment,
+                        target_orient,
+                        source_overlap,
+                        target_overlap,
+                        link,
+                    )
+                )
+        for key in adjacency:
+            adjacency[key].sort(key=lambda x: (x[0], x[1], -x[3]))
+        self._oriented_adjacency = adjacency
+
+    def oriented_successors(self, segment, orientation):
+        """Return outgoing oriented links from an oriented segment."""
+        if orientation not in ("+", "-"):
+            raise ValueError(
+                f"Invalid segment orientation {orientation!r}; expected '+' or '-'"
+            )
+        if self._oriented_adjacency is None:
+            self._build_oriented_adjacency()
+        successors = self._oriented_adjacency.get((segment, orientation), ())
+        return tuple(successors)
+
+    def physical_links_to_dataframe(self, allowed_segments=None):
+        """Return an audit table for canonical physical links."""
+        allowed = set(allowed_segments) if allowed_segments is not None else None
+        end_graph = self.to_end_graph()
+        rows = []
+        for link in self.iter_physical_links():
+            in_scope = allowed is None or (
+                link.end1.segment in allowed and link.end2.segment in allowed
+            )
+            degree1 = end_graph.degree(link.end1)
+            degree2 = end_graph.degree(link.end2)
+            rows.append(
+                {
+                    "Segment1": link.end1.segment,
+                    "End1": link.end1.side,
+                    "Segment2": link.end2.segment,
+                    "End2": link.end2.side,
+                    "Overlap1": link.overlap1,
+                    "Overlap2": link.overlap2,
+                    "Degree1": degree1,
+                    "Degree2": degree2,
+                    "Record_Count": len(link.record_indices),
+                    "Overlap1_Range": link.overlap1_range,
+                    "Overlap2_Range": link.overlap2_range,
+                    "Overlap_Disagreement": link.overlap_disagreement,
+                    "In_Scope": in_scope,
+                    "Safe_Nonbranching": (
+                        in_scope
+                        and degree1 == 1
+                        and degree2 == 1
+                    ),
+                }
+            )
+        return pd.DataFrame(rows)
+
+    def find_unambiguous_chains(self, allowed_segments=None, min_segments=2):
+        """Extract maximal chains made only from degree-1 physical-end links."""
+        if min_segments < 2:
+            raise ValueError("min_segments must be at least 2")
+
+        allowed = set(allowed_segments) if allowed_segments is not None else None
+        effective_degrees = self._effective_end_degrees(allowed)
+        selected_links = []
+
+        for link in self.iter_physical_links():
+            if allowed is not None and (
+                link.end1.segment not in allowed or link.end2.segment not in allowed
+            ):
+                continue
+            if (
+                effective_degrees[link.end1] != 1
+                or effective_degrees[link.end2] != 1
+            ):
+                continue
+            selected_links.append(link)
+
+        return self.build_blocks_from_links(selected_links, min_segments=min_segments)
+
+    def build_blocks_from_links(self, selected_links, min_segments=2):
+        """Build deterministic linear blocks from endpoint-disjoint links."""
+        if min_segments < 2:
+            raise ValueError("min_segments must be at least 2")
+
+        selected_by_end = {}
+        segment_graph = nx.MultiGraph()
+        for link in selected_links:
+            if link.end1 in selected_by_end or link.end2 in selected_by_end:
+                raise ValueError("Selected links reuse a physical segment end")
+            selected_by_end[link.end1] = (link.end2, link)
+            selected_by_end[link.end2] = (link.end1, link)
+            segment_graph.add_edge(link.end1.segment, link.end2.segment, link=link)
+
+        blocks = []
+        for component in nx.connected_components(segment_graph):
+            if len(component) < min_segments:
+                continue
+
+            free_ends = sorted(
+                SegmentEnd(segment, side)
+                for segment in component
+                for side in ("L", "R")
+                if SegmentEnd(segment, side) not in selected_by_end
+            )
+            # A component without two free ends is a cycle or otherwise not a
+            # simple linear block and must not be fixed for scaffolding.
+            if len(free_ends) != 2:
+                continue
+
+            start_end = free_ends[0]
+            orientation = "+" if start_end.side == "L" else "-"
+            current_segment = start_end.segment
+            path = [(current_segment, orientation)]
+            path_links = []
+            block_length = self.segments.get(current_segment, 0)
+            visited = {current_segment}
+
+            while True:
+                exit_side = "R" if orientation == "+" else "L"
+                exit_end = SegmentEnd(current_segment, exit_side)
+                next_item = selected_by_end.get(exit_end)
+                if next_item is None:
+                    break
+
+                entry_end, link = next_item
+                next_segment = entry_end.segment
+                if next_segment in visited:
+                    path = []
+                    break
+                next_orientation = "+" if entry_end.side == "L" else "-"
+                path_links.append(link)
+                path.append((next_segment, next_orientation))
+                block_length += max(
+                    0,
+                    self.segments.get(next_segment, 0)
+                    - link.overlap_for(entry_end),
+                )
+                visited.add(next_segment)
+                current_segment = next_segment
+                orientation = next_orientation
+
+            if path and visited == component and len(path) >= min_segments:
+                blocks.append(
+                    GfaBlock(
+                        segments=tuple(path),
+                        links=tuple(path_links),
+                        length=block_length,
+                    )
+                )
+
+        blocks.sort(key=lambda block: block.segments)
+        return tuple(blocks)
+
+    @staticmethod
+    def _half_label_to_end(label):
+        try:
+            segment, suffix = label.rsplit("_", 1)
+        except ValueError as error:
+            raise ValueError(f"Invalid split-contact end label: {label!r}") from error
+        if not segment or suffix not in ("0", "1"):
+            raise ValueError(
+                f"Invalid split-contact end label {label!r}; expected '<segment>_0' or '<segment>_1'"
+            )
+        return SegmentEnd(segment, "L" if suffix == "0" else "R")
+
+    def load_end_contacts(
+        self,
+        contacts_path,
+        allowed_segments=None,
+        normalization="multiplication",
+    ):
+        """Load CPhasing split contacts as canonical physical-end evidence."""
+        if normalization not in ("none", "sum", "multiplication", "geometric_mean"):
+            raise ValueError(
+                "normalization must be one of: none, sum, multiplication, geometric_mean"
+            )
+
+        allowed = set(allowed_segments) if allowed_segments is not None else None
+        counts = defaultdict(float)
+        with xopen(contacts_path) as stream:
+            for line_number, line in enumerate(stream, 1):
+                if not line.strip() or line.startswith("#"):
+                    continue
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) < 3:
+                    raise ValueError(
+                        f"Malformed split-contact line {line_number}: expected 3 fields"
+                    )
+                end1 = self._half_label_to_end(fields[0])
+                end2 = self._half_label_to_end(fields[1])
+                if end1.segment == end2.segment:
+                    continue
+                if end1.segment not in self.segments or end2.segment not in self.segments:
+                    continue
+                if allowed is not None and (
+                    end1.segment not in allowed or end2.segment not in allowed
+                ):
+                    continue
+                try:
+                    count = float(fields[2])
+                except ValueError as error:
+                    raise ValueError(
+                        f"Malformed contact count on line {line_number}: {fields[2]!r}"
+                    ) from error
+                if count < 0:
+                    raise ValueError(
+                        f"Negative contact count on line {line_number}: {count}"
+                    )
+                key = tuple(sorted((end1, end2)))
+                counts[key] += count
+
+        contacts = {}
+        for (end1, end2), count in sorted(counts.items()):
+            half_length1 = max(self.segments[end1.segment] / 2.0, 1.0)
+            half_length2 = max(self.segments[end2.segment] / 2.0, 1.0)
+            if normalization == "none":
+                denominator = 1.0
+            elif normalization == "sum":
+                denominator = half_length1 + half_length2
+            elif normalization == "geometric_mean":
+                denominator = np.sqrt(half_length1 * half_length2)
             else:
+                denominator = half_length1 * half_length2
+            contacts[(end1, end2)] = EndContact(
+                end1=end1,
+                end2=end2,
+                count=count,
+                score=count / denominator,
+            )
+        return contacts
+
+    def match_contact_supported_links(
+        self,
+        contacts,
+        allowed_segments=None,
+        min_contact_count=1,
+        min_best_buddy=1.0,
+        include_safe_nonbranching=True,
+        competitor_scores=None,
+    ):
+        """Select endpoint-disjoint GFA links using SALSA-style best buddy."""
+        if min_contact_count < 0:
+            raise ValueError("min_contact_count must be non-negative")
+        if min_best_buddy < 0:
+            raise ValueError("min_best_buddy must be non-negative")
+
+        allowed = set(allowed_segments) if allowed_segments is not None else None
+        end_graph = self.to_end_graph()
+        effective_degrees = self._effective_end_degrees(allowed)
+        incident_contacts = None
+        if competitor_scores is None:
+            incident_contacts = defaultdict(list)
+            for key, contact in contacts.items():
+                incident_contacts[contact.end1].append((key, contact.score))
+                incident_contacts[contact.end2].append((key, contact.score))
+
+        rows = []
+        candidates = []
+        for link in self.iter_physical_links():
+            key = link.key
+            contact = contacts.get(key)
+            count = contact.count if contact is not None else 0.0
+            score = contact.score if contact is not None else 0.0
+            if competitor_scores is None:
+                competitor1 = max(
+                    (
+                        value
+                        for other_key, value in incident_contacts[link.end1]
+                        if other_key != key
+                    ),
+                    default=0.0,
+                )
+                competitor2 = max(
+                    (
+                        value
+                        for other_key, value in incident_contacts[link.end2]
+                        if other_key != key
+                    ),
+                    default=0.0,
+                )
+            else:
+                competitor1, competitor2 = competitor_scores.get(key, (0.0, 0.0))
+            competitor = max(competitor1, competitor2)
+            best_buddy = score / competitor if competitor > 0 else (
+                float("inf") if score > 0 else 0.0
+            )
+            in_scope = allowed is None or (
+                link.end1.segment in allowed and link.end2.segment in allowed
+            )
+            safe = (
+                effective_degrees[link.end1] == 1
+                and effective_degrees[link.end2] == 1
+            )
+
+            if not in_scope:
+                reason = "out_of_scope"
+                eligible = False
+            elif include_safe_nonbranching and safe:
+                reason = "candidate_safe_nonbranching"
+                eligible = True
+            elif count < min_contact_count:
+                reason = "insufficient_contacts"
+                eligible = False
+            elif best_buddy <= min_best_buddy:
+                reason = "best_buddy_not_above_threshold"
+                eligible = False
+            else:
+                reason = "candidate_contact_best_buddy"
+                eligible = True
+
+            row = {
+                "Segment1": link.end1.segment,
+                "End1": link.end1.side,
+                "Segment2": link.end2.segment,
+                "End2": link.end2.side,
+                "Overlap1": link.overlap1,
+                "Overlap2": link.overlap2,
+                "Gfa_Degree1": end_graph.degree(link.end1),
+                "Gfa_Degree2": end_graph.degree(link.end2),
+                "Effective_Gfa_Degree1": effective_degrees[link.end1],
+                "Effective_Gfa_Degree2": effective_degrees[link.end2],
+                "Safe_Nonbranching": safe,
+                "Contact_Count": count,
+                "Contact_Score": score,
+                "Competitor1_Score": competitor1,
+                "Competitor2_Score": competitor2,
+                "Best_Buddy": best_buddy,
+                "Selected": False,
+                "Reason": reason,
+                "_Link": link,
+            }
+            rows.append(row)
+            if eligible:
+                candidates.append(row)
+
+        def candidate_sort_key(row):
+            link = row["_Link"]
+            return (
+                -int(row["Safe_Nonbranching"]),
+                -row["Best_Buddy"],
+                -row["Contact_Score"],
+                -row["Contact_Count"],
+                link.key,
+            )
+
+        parent = {segment: segment for segment in self.segments}
+
+        def find(segment):
+            while parent[segment] != segment:
+                parent[segment] = parent[parent[segment]]
+                segment = parent[segment]
+            return segment
+
+        def union(segment1, segment2):
+            root1 = find(segment1)
+            root2 = find(segment2)
+            if root1 == root2:
+                return False
+            if root1 < root2:
+                parent[root2] = root1
+            else:
+                parent[root1] = root2
+            return True
+
+        used_ends = set()
+        selected_links = []
+        for row in sorted(candidates, key=candidate_sort_key):
+            link = row["_Link"]
+            if link.end1 in used_ends or link.end2 in used_ends:
+                row["Reason"] = "endpoint_already_matched"
+                continue
+            if find(link.end1.segment) == find(link.end2.segment):
+                row["Reason"] = "would_form_cycle"
+                continue
+            union(link.end1.segment, link.end2.segment)
+            used_ends.update((link.end1, link.end2))
+            selected_links.append(link)
+            row["Selected"] = True
+            row["Reason"] = (
+                "selected_safe_nonbranching"
+                if row["Safe_Nonbranching"]
+                else "selected_contact_best_buddy"
+            )
+
+        blocks = self.build_blocks_from_links(selected_links)
+        for row in rows:
+            row.pop("_Link")
+        evidence = pd.DataFrame(rows)
+        return GfaMatchingResult(tuple(selected_links), blocks, evidence)
+
+    def match_reciprocal_best_overlap_links(self, allowed_segments=None):
+        """Select stable GFA links by reciprocal strict-best overlap.
+
+        Unbranched links are always eligible.  At a branched physical end, a
+        link is eligible only when its overlap is strictly larger than every
+        competing link at both ends.  The resulting blocks therefore depend
+        only on GFA topology and overlap lengths, never on contact counts.
+        """
+        overlap_evidence = {}
+        for link in self.iter_physical_links():
+            overlap = min(link.overlap1, link.overlap2)
+            overlap_evidence[link.key] = EndContact(
+                end1=link.end1,
+                end2=link.end2,
+                count=overlap,
+                score=overlap,
+            )
+        return self.match_contact_supported_links(
+            overlap_evidence,
+            allowed_segments=allowed_segments,
+            min_contact_count=0,
+            min_best_buddy=1.0,
+            include_safe_nonbranching=True,
+        )
+
+    def classify_rescue_blocks(
+        self,
+        matching_result,
+        anchor_segments,
+        rescue_candidates,
+        allow_single_anchor=False,
+    ):
+        """Keep matched blocks which safely place candidate segments by anchors."""
+        anchors = set(anchor_segments)
+        candidates = set(rescue_candidates)
+        overlap = anchors & candidates
+        if overlap:
+            examples = ", ".join(sorted(overlap)[:5])
+            raise ValueError(
+                f"anchor_segments and rescue_candidates overlap: {examples}"
+            )
+
+        accepted_blocks = []
+        rescued_segments = []
+        rows = []
+        for index, block in enumerate(matching_result.blocks, 1):
+            block_segments = tuple(segment for segment, _ in block.segments)
+            block_anchors = tuple(segment for segment in block_segments if segment in anchors)
+            rescued = tuple(segment for segment in block_segments if segment in candidates)
+            forbidden = tuple(
+                segment
+                for segment in block_segments
+                if segment not in anchors and segment not in candidates
+            )
+
+            if forbidden:
+                accepted = False
+                reason = "contains_forbidden_segment"
+            elif not rescued:
+                accepted = False
+                reason = "anchor_only"
+            elif len(block_anchors) >= 2:
+                accepted = True
+                reason = "accepted_anchored_bridge"
+            elif len(block_anchors) == 1 and allow_single_anchor:
+                accepted = True
+                reason = "accepted_single_anchor_extension"
+            elif len(block_anchors) == 1:
+                accepted = False
+                reason = "single_anchor_extension_disabled"
+            else:
+                accepted = False
+                reason = "no_anchor"
+
+            if accepted:
+                accepted_blocks.append(block)
+                rescued_segments.extend(rescued)
+            rows.append(
+                {
+                    "Block": index,
+                    "Segments": block.segments,
+                    "Length": block.length,
+                    "Anchors": block_anchors,
+                    "Rescued": rescued,
+                    "Forbidden": forbidden,
+                    "Accepted": accepted,
+                    "Reason": reason,
+                }
+            )
+
+        evidence_columns = (
+            "Block",
+            "Segments",
+            "Length",
+            "Anchors",
+            "Rescued",
+            "Forbidden",
+            "Accepted",
+            "Reason",
+        )
+        return GfaRescueResult(
+            blocks=tuple(accepted_blocks),
+            rescued_segments=tuple(rescued_segments),
+            evidence=pd.DataFrame(rows, columns=evidence_columns),
+        )
+
+    def find_paths_between_handles(
+        self,
+        source,
+        target,
+        allowed_internal=None,
+        max_hops=5,
+        max_internal_bp=5_000_000,
+        max_paths=100,
+        max_states=None,
+    ):
+        """Enumerate bounded simple oriented paths between two anchor handles.
+
+        ``source`` and ``target`` are ``(segment, orientation)`` tuples as they
+        would appear in a scaffold tour. Only non-anchor nodes are restricted
+        by ``allowed_internal``.
+        """
+        if max_hops < 1:
+            raise ValueError("max_hops must be at least 1")
+        if max_internal_bp < 0:
+            raise ValueError("max_internal_bp must be non-negative")
+        if max_paths < 1:
+            raise ValueError("max_paths must be at least 1")
+        if max_states is not None and max_states < 1:
+            raise ValueError("max_states must be at least 1")
+
+        source = tuple(source)
+        target = tuple(target)
+        if len(source) != 2 or len(target) != 2:
+            raise ValueError("source and target must be (segment, orientation) pairs")
+        if source[1] not in ("+", "-") or target[1] not in ("+", "-"):
+            raise ValueError("source and target orientations must be '+' or '-'")
+
+        allowed = set(allowed_internal) if allowed_internal is not None else None
+        queue = deque(
+            [
+                (
+                    source[0],
+                    source[1],
+                    (source,),
+                    (),
+                    0,
+                    frozenset((source[0],)),
+                )
+            ]
+        )
+        paths = []
+        truncated = False
+        states = 1
+
+        while queue:
+            segment, orientation, path, path_links, internal_bp, visited = queue.popleft()
+            if len(path_links) >= max_hops:
+                continue
+
+            for next_segment, next_orient, _, target_overlap, link in (
+                self.oriented_successors(segment, orientation)
+            ):
+                next_handle = (next_segment, next_orient)
+                if next_handle == target:
+                    paths.append(
+                        GfaPath(
+                            segments=path + (next_handle,),
+                            links=path_links + (link,),
+                            internal_added_bp=internal_bp,
+                        )
+                    )
+                    if len(paths) >= max_paths:
+                        truncated = True
+                        break
+                    continue
+
+                if next_segment in visited:
+                    continue
+                if allowed is not None and next_segment not in allowed:
+                    continue
+
+                added_bp = max(
+                    0,
+                    self.segments.get(next_segment, 0) - target_overlap,
+                )
+                next_internal_bp = internal_bp + added_bp
+                if next_internal_bp > max_internal_bp:
+                    continue
+                if max_states is not None and states >= max_states:
+                    return GfaPathSearchResult(tuple(paths), truncated=True)
+                states += 1
+                queue.append(
+                    (
+                        next_segment,
+                        next_orient,
+                        path + (next_handle,),
+                        path_links + (link,),
+                        next_internal_bp,
+                        visited | {next_segment},
+                    )
+                )
+            if len(paths) >= max_paths:
                 break
-        return int(num) if num else 0
+
+        paths.sort(
+            key=lambda path: (
+                len(path.links),
+                path.internal_added_bp,
+                path.segments,
+            )
+        )
+        return GfaPathSearchResult(tuple(paths), truncated=truncated)
 
     def to_graph(self):
         if self._graph is not None:
@@ -132,7 +959,7 @@ class Gfa:
         if min_overlap <= 0:
             return
         self.links = [e for e in self.links if e["ov_len"] >= min_overlap]
-        self._graph = None
+        self._invalidate_graph_cache()
 
     def find_bubbles(
         self,
@@ -361,26 +1188,27 @@ class Gfa:
         for e in self.links:
             c1, s1 = e["from"], e["from_orient"]
             c2, s2 = e["to"], e["to_orient"]
-            ov = e["ov_len"]
-            
+
             l1 = segments[c1]
             l2 = segments[c2]
+            ov1 = min(e["from_overlap"], l1)
+            ov2 = min(e["to_overlap"], l2)
             
             chroms.extend((c1, c2))
             
             if s1 == "+":
-                starts.append(l1 - ov)
+                starts.append(l1 - ov1)
                 ends.append(l1)
             else:
                 starts.append(0)
-                ends.append(ov)
+                ends.append(ov1)
 
             if s2 == "-":
-                starts.append(l2 - ov)
+                starts.append(l2 - ov2)
                 ends.append(l2)
             else:
                 starts.append(0)
-                ends.append(ov)
+                ends.append(ov2)
         df = pd.DataFrame({"Chromosome": chroms, "Start": starts, "End": ends})
         df = PyRanges(df).merge().df
 
@@ -430,6 +1258,52 @@ class Gfa:
         )
 
         return result_df
+
+    def _fully_overlapped_segments(self):
+        """Return segments whose union of GFA-link overlaps covers all bases.
+
+        A GFA link overlap always touches one end of each incident segment.
+        Consequently, the interval union for a segment is fully described by
+        the furthest covered position from the left and the earliest covered
+        position from the right.  Scanning the links once avoids constructing
+        pandas/PyRanges objects for the common 100% redundancy check.
+        """
+        left_covered_to = defaultdict(int)
+        right_covered_from = dict(self.segments)
+
+        for link in self.links:
+            from_segment = link["from"]
+            from_length = self.segments[from_segment]
+            from_overlap = min(max(link["from_overlap"], 0), from_length)
+            if link["from_orient"] == "+":
+                right_covered_from[from_segment] = min(
+                    right_covered_from[from_segment],
+                    from_length - from_overlap,
+                )
+            else:
+                left_covered_to[from_segment] = max(
+                    left_covered_to[from_segment], from_overlap
+                )
+
+            to_segment = link["to"]
+            to_length = self.segments[to_segment]
+            to_overlap = min(max(link["to_overlap"], 0), to_length)
+            if link["to_orient"] == "+":
+                left_covered_to[to_segment] = max(
+                    left_covered_to[to_segment], to_overlap
+                )
+            else:
+                right_covered_from[to_segment] = min(
+                    right_covered_from[to_segment],
+                    to_length - to_overlap,
+                )
+
+        return {
+            segment
+            for segment, length in self.segments.items()
+            if length > 0
+            and left_covered_to[segment] >= right_covered_from[segment]
+        }
 
     def summary(self):
         lengths = list(self.segments.values())
@@ -560,10 +1434,10 @@ class Gfa:
         e1, dir1 = self._find_link_between(source, internal)
         if e1:
             if dir1 == 1:
-                left_ov = e1["ov_len"]
+                left_ov = e1["to_overlap"]
                 internal_orient = e1["to_orient"]
             else:
-                left_ov = e1["ov_len"]
+                left_ov = e1["from_overlap"]
                 internal_orient = e1["from_orient"]
             if internal_orient == "-" and not oriented:
                 seq_oriented = self._revcomp(seq_oriented)
@@ -574,10 +1448,10 @@ class Gfa:
         if e2:
             if dir2 == 1:
                 internal_orient2 = e2["from_orient"]
-                right_ov = e2["ov_len"]
+                right_ov = e2["from_overlap"]
             else:
                 internal_orient2 = e2["to_orient"]
-                right_ov = e2["ov_len"]
+                right_ov = e2["to_overlap"]
 
             if internal_orient2 == "-" and not oriented:
                 seq_oriented = self._revcomp(seq_oriented)
@@ -1298,21 +2172,17 @@ class Gfa:
             new_links.append(link)
 
         self.links = new_links
-        self._graph = None  # Invalidate cached graph
+        self._invalidate_graph_cache()
         logger.info(f"Applied chimeric breaks for {len(breaks)} contigs.")
 
 
     def _get_directed_outgoing_links(self, u, u_strand):
-        res = set()
-        for e in self.links:
-            if e["from"] == u and e["from_orient"] == u_strand:
-                res.add((e["to"], e["to_orient"], e["ov_len"]))
-            elif e["to"] == u:
-                rev_to = "-" if e["to_orient"] == "+" else "+"
-                if rev_to == u_strand:
-                    rev_from = "-" if e["from_orient"] == "+" else "+"
-                    res.add((e["from"], rev_from, e["ov_len"]))
-        return res
+        return {
+            (target, target_orient, target_overlap)
+            for target, target_orient, _, target_overlap, _ in self.oriented_successors(
+                u, u_strand
+            )
+        }
 
     def rescue_agp_with_gfa(
         self,
@@ -1322,19 +2192,66 @@ class Gfa:
         rescue=True,
         remove_redundant=True,
         redundant_perc=100.0,
+        max_path_hops=None,
+        max_path_bp=5_000_000,
+        split_contacts=None,
+        restore_missing=None,
+        contig_sizes=None,
+        local_reorder=None,
+        extend_ends=None,
+        min_contact_count=5,
+        min_score_ratio=1.2,
+        max_search_states=10000,
+        audit=None,
+        legacy_first=True,
+        _gap_only=False,
+        _events=None,
     ):
         from collections import defaultdict
+
+        evidence = split_contacts is not None
+        if restore_missing is None:
+            restore_missing = evidence and contig_sizes is not None
+        if local_reorder is None:
+            local_reorder = evidence
+        if extend_ends is None:
+            extend_ends = evidence
+        if max_path_hops is None:
+            max_path_hops = 20 if evidence else 5
+
+        if split_contacts is not None or restore_missing or local_reorder or extend_ends:
+            if not rescue:
+                raise ValueError("Evidence-guided options cannot be used with disable-reassemble")
+            return _GfaReassembly(
+                self, split_contacts, restore_missing, contig_sizes,
+                local_reorder, extend_ends, min_contact_count, min_score_ratio,
+                max_path_hops, max_path_bp, max_search_states,
+                remove_redundant, redundant_perc, audit,
+                legacy_first,
+            ).run(in_agp, out_agp)
+        if contig_sizes is not None or audit is not None:
+            raise ValueError("contig-sizes and audit require split-contacts")
+
+        if max_path_hops < 1:
+            raise ValueError("max_path_hops must be at least 1")
+        if max_path_bp < 0:
+            raise ValueError("max_path_bp must be non-negative")
 
         redundant_set = set()
         if remove_redundant:
             logger.info(
                 f"Scanning for redundant contigs (Overlap >= {redundant_perc}%)..."
             )
-            res_df = self.calculate_overlap_percentage()
-            if not res_df.empty:
-                redundant_set = set(
-                    res_df[res_df["Overlap_Percentage"] >= redundant_perc]["Chromosome"]
-                )
+            if redundant_perc == 100.0:
+                redundant_set = self._fully_overlapped_segments()
+            else:
+                res_df = self.calculate_overlap_percentage()
+                if not res_df.empty:
+                    redundant_set = set(
+                        res_df[
+                            res_df["Overlap_Percentage"] >= redundant_perc
+                        ]["Chromosome"]
+                    )
             logger.info(
                 f"Identified {len(redundant_set)} redundant contigs to be removed."
             )
@@ -1383,25 +2300,43 @@ class Gfa:
 
 
         out_edges = defaultdict(set)
-        for e in self.links:
-            frm, d_from = e["from"], e["from_orient"]
-            to, d_to = e["to"], e["to_orient"]
-            ov = e["ov_len"]
-
-            out_edges[(frm, d_from)].add((to, d_to, ov))
-
-            rev_from = "-" if d_from == "+" else "+"
-            rev_to = "-" if d_to == "+" else "+"
-            out_edges[(to, rev_to)].add((frm, rev_from, ov))
+        for segment in self.segments:
+            for orientation in ("+", "-"):
+                for target, target_orient, _, target_overlap, _ in (
+                    self.oriented_successors(segment, orientation)
+                ):
+                    out_edges[(segment, orientation)].add(
+                        (target, target_orient, target_overlap)
+                    )
 
         scaffolds = defaultdict(list)
+        unplaced_scaffolds = {}
         corrections, overlap_trims = 0, 0
         rescued_internal = 0
+        rescued_internal_segments = 0
+        closed_direct = 0
         rescued_count = 0
 
         for chr_name, cseq in raw_scaffolds.items():
             w_nodes = [x for x in cseq if x["type"] == "W" and not x.get("deleted")]
             has_gap = any(x["type"] == "GAP" for x in cseq)
+            is_unplaced_singleton = (
+                len(cseq) == 1
+                and len(w_nodes) == 1
+                and w_nodes[0]["id"] == chr_name
+            )
+            if is_unplaced_singleton:
+                if _gap_only and (chr_name not in unplaced or w_nodes[0]["tig_s"] != 1
+                                  or w_nodes[0]["tig_e"] != self.segments[chr_name]):
+                    # Preserve partial or already-placed source instances;
+                    # neither is an available full-length rescue copy.
+                    scaffolds[chr_name] = cseq
+                    unplaced.discard(chr_name)
+                    continue
+                # Keep singleton objects available for rescue. They are added
+                # back unchanged only if no main scaffold consumes them.
+                unplaced_scaffolds[chr_name] = cseq
+                continue
             if len(w_nodes) >= 1 or has_gap:
                 scaffolds[chr_name] = cseq
                 for x in w_nodes:
@@ -1412,6 +2347,15 @@ class Gfa:
         logger.info(
             f"Loaded {len(scaffolds)} main scaffolds and identified {len(unplaced)} available unplaced contigs."
         )
+
+        def remaining_incoming_overlap(node, required_overlap):
+            """Return overlap not already represented by an AGP component trim."""
+            segment_length = self.segments.get(node["id"], node["tig_e"])
+            if node["strand"] == "+":
+                already_trimmed = max(0, node["tig_s"] - 1)
+            else:
+                already_trimmed = max(0, segment_length - node["tig_e"])
+            return max(0, required_overlap - already_trimmed)
     
         if rescue:
 
@@ -1422,132 +2366,122 @@ class Gfa:
                     if x["type"] == "W" and not x.get("deleted")
                 ]
                 insertions = {}
+                pending_incoming = {}
                 for k in range(len(w_idx) - 1):
                     i1, i2 = w_idx[k], w_idx[k + 1]
+                    # The compatibility pass must not revisit existing gapless
+                    # joins (their overlap has already been trimmed).
+                    if _gap_only and not any(
+                        x["type"] == "GAP" and not x.get("deleted")
+                        for x in cseq[i1 + 1:i2]
+                    ):
+                        continue
                     u, u_str = cseq[i1]["id"], cseq[i1]["strand"]
                     v, v_str = cseq[i2]["id"], cseq[i2]["strand"]
 
-                    links = list(out_edges.get((u, u_str), set()))
+                    candidate_paths = []
+                    search_truncated = False
+                    for v_expected_str in ("+", "-"):
+                        result = self.find_paths_between_handles(
+                            (u, u_str),
+                            (v, v_expected_str),
+                            allowed_internal=unplaced,
+                            max_hops=max_path_hops,
+                            max_internal_bp=max_path_bp,
+                            # Two paths are sufficient to establish ambiguity.
+                            max_paths=2,
+                        )
+                        candidate_paths.extend(result.paths)
+                        search_truncated = search_truncated or result.truncated
 
-                    candidate_matches = [l for l in links if l[0] == v]
-                    if candidate_matches:
-                        candidate_matches.sort(key=lambda x: x[2], reverse=True)
-                        match = candidate_matches[0]
-                    else:
-                        match = None
+                    if search_truncated or len(candidate_paths) != 1:
+                        reason = (
+                            "bounded search was truncated"
+                            if search_truncated
+                            else f"found {len(candidate_paths)} candidate paths"
+                        )
+                        logger.debug(
+                            f"[Ambiguous] Kept gap {chr_name}:{u}-{v}; {reason}."
+                        )
+                        continue
 
+                    path = candidate_paths[0]
+                    internal_handles = path.segments[1:-1]
+                    v_expected_str = path.segments[-1][1]
 
-                
-                    if match:
-                        v_expected_str, ov = match[1], match[2]
+                    if _gap_only:
+                        left_node = cseq[i1]
+                        exit_exposed = (left_node["tig_e"] == self.segments[u] if u_str == "+"
+                                        else left_node["tig_s"] == 1)
+                        previous_trim = pending_incoming.get(i1, 0)
+                        retained_length = left_node["tig_e"] - left_node["tig_s"] + 1 - previous_trim
+                        required = path.links[0].overlap_for(SegmentEnd(u, "R" if u_str == "+" else "L"))
+                        if not exit_exposed or retained_length < required:
+                            continue
 
-                        if v_str != v_expected_str:
-                            logger.debug(
-                                f"[Correction] Adjusted orientation {chr_name}:{v} to {v_expected_str}"
-                            )
-                            cseq[i2]["strand"] = v_expected_str
-                            corrections += 1
+                    if v_str != v_expected_str:
+                        if _gap_only and i2 + 1 < len(cseq) and cseq[i2 + 1]["type"] == "W":
+                            # Flipping just the first component breaks an
+                            # existing gapless block. Leave this to block-level
+                            # refinement instead.
+                            continue
+                        logger.debug(
+                            f"[Correction] Adjusted orientation {chr_name}:{v} "
+                            f"to {v_expected_str}"
+                        )
+                        cseq[i2]["strand"] = v_expected_str
+                        corrections += 1
 
-                        cseq[i1]["ov_after"] = ov
-                        if ov > 0:
-                            overlap_trims += 1
-                        for g_i in range(i1 + 1, i2):
-                            cseq[g_i]["deleted"] = True
-                    else:
-                        best_bridge = None
-                        best_score = -1
+                    transition_overlaps = []
+                    for target_handle, link in zip(path.segments[1:], path.links):
+                        target_id, target_strand = target_handle
+                        incoming_end = SegmentEnd(
+                            target_id,
+                            "L" if target_strand == "+" else "R",
+                        )
+                        overlap = link.overlap_for(incoming_end)
+                        if target_id == v:
+                            overlap = remaining_incoming_overlap(cseq[i2], overlap)
+                        transition_overlaps.append(overlap)
 
-                        for l_u in links:
-                            u_node, u_in_strand, ov_a_u = l_u
-                            if u_node in unplaced:
-                                u_links = out_edges.get((u_node, u_in_strand), set())
-                                # match_u = next((l for l in u_links if l[0] == v), None)
+                    cseq[i1]["ov_after"] = transition_overlaps[0]
+                    pending_incoming[i2] = transition_overlaps[-1]
+                    overlap_trims += sum(
+                        overlap > 0 for overlap in transition_overlaps
+                    )
 
-                                # if match_u:
-                                #     v_expected_str, ov_u_b = match_u[1], match_u[2]
-
-                                #     logger.info(
-                                #         f"[Rescue] Filled internal GAP in {chr_name} between {u} and {v} with {u_node}"
-                                #     )
-                                #     rescued_internal += 1
-                                #     unplaced.remove(u_node)
-
-                                #     if v_str != v_expected_str:
-                                #         logger.info(
-                                #             f"[Correction] Adjusted orientation {chr_name}:{v} to {v_expected_str}"
-                                #         )
-                                #         cseq[i2]["strand"] = v_expected_str
-                                #         corrections += 1
-
-                                #     cseq[i1]["ov_after"] = ov_a_u
-                                #     if ov_a_u > 0:
-                                #         overlap_trims += 1
-
-                                #     new_u = {
-                                #         "type": "W",
-                                #         "id": u_node,
-                                #         "tig_s": 1,
-                                #         "tig_e": self.segments[u_node],
-                                #         "strand": u_in_strand,
-                                #         "ov_after": ov_u_b,
-                                #         "deleted": False,
-                                #     }
-                                #     insertions[i1] = [new_u]
-                                #     if ov_u_b > 0:
-                                #         overlap_trims += 1
-
-                                #     for g_i in range(i1 + 1, i2):
-                                #         cseq[g_i]["deleted"] = True
-                                #     break
-                                cands_u = [l for l in u_links if l[0] == v]
-                                if cands_u:
-                                    cands_u.sort(key=lambda x: x[2], reverse=True)
-                                    match_u = cands_u[0]
-                                    v_expected_str, ov_u_b = match_u[1], match_u[2]
-                                    
-                                    score = ov_a_u + ov_u_b
-                                    if score > best_score:
-                                        best_score = score
-                                        best_bridge = (u_node, u_in_strand, ov_a_u, v_expected_str, ov_u_b)
-
-
-                        if best_bridge:
-                            u_node, u_in_strand, ov_a_u, v_expected_str, ov_u_b = best_bridge
-
-                            logger.debug(
-                                f"[Rescue] Filled internal GAP in {chr_name} between {u} and {v} with {u_node}"
-                            )
-                            rescued_internal += 1
-                            # unplaced.remove(u_node)
-                            if u_node not in redundant_set:
-                                unplaced.discard(u_node)
-
-                            if v_str != v_expected_str:
-                                logger.debug(
-                                    f"[Correction] Adjusted orientation {chr_name}:{v} to {v_expected_str}"
-                                )
-                                cseq[i2]["strand"] = v_expected_str
-                                corrections += 1
-
-                            cseq[i1]["ov_after"] = ov_a_u
-                            if ov_a_u > 0:
-                                overlap_trims += 1
-
-                            new_u = {
+                    if internal_handles:
+                        insertions[i1] = [
+                            {
                                 "type": "W",
-                                "id": u_node,
+                                "id": segment,
                                 "tig_s": 1,
-                                "tig_e": self.segments[u_node],
-                                "strand": u_in_strand,
-                                "ov_after": ov_u_b,
+                                "tig_e": self.segments[segment],
+                                "strand": orientation,
+                                "ov_after": transition_overlaps[index + 1],
                                 "deleted": False,
                             }
-                            insertions[i1] = [new_u]
-                            if ov_u_b > 0:
-                                overlap_trims += 1
+                            for index, (segment, orientation) in enumerate(
+                                internal_handles
+                            )
+                        ]
+                        for segment, _ in internal_handles:
+                            unplaced.discard(segment)
+                        rescued_internal += 1
+                        rescued_internal_segments += len(internal_handles)
+                        logger.debug(
+                            f"[Rescue] Filled internal GAP in {chr_name} between "
+                            f"{u} and {v} with {path.segments[1:-1]}"
+                        )
+                    else:
+                        closed_direct += 1
 
-                            for g_i in range(i1 + 1, i2):
-                                cseq[g_i]["deleted"] = True     
+                    for g_i in range(i1 + 1, i2):
+                        cseq[g_i]["deleted"] = True
+                    if _events is not None:
+                        _events.append(dict(operation="legacy", reason="accepted", scaffold=chr_name,
+                                            path=path.segments, previous_target_orientation=v_str,
+                                            overlap_trim_bp=sum(transition_overlaps)))
 
                 if insertions:
                     new_cseq = []
@@ -1557,7 +2491,10 @@ class Gfa:
                             new_cseq.extend(insertions[i])
                     scaffolds[chr_name] = new_cseq
             logger.info(
-                f"Finished internal bridge rescue round! Bridged {rescued_internal} internal gaps."
+                "Finished internal bridge rescue round! "
+                f"Closed {closed_direct} direct gaps and bridged "
+                f"{rescued_internal} internal gaps with "
+                f"{rescued_internal_segments} unplaced GFA segments."
             )
 
             for chr_name, cseq in scaffolds.items():
@@ -1656,20 +2593,21 @@ class Gfa:
                 ):
                     cseq[0]["deleted"] = True
 
-        u_idx = 1
-        for u_tig in sorted(list(unplaced)):
-            scaffolds[f"{u_tig}"] = [
-                {
-                    "type": "W",
-                    "id": u_tig,
-                    "tig_s": 1,
-                    "tig_e": self.segments[u_tig],
-                    "strand": "+",
-                    "ov_after": 0,
-                    "deleted": False,
-                }
-            ]
-            u_idx += 1
+        for u_tig in sorted(unplaced):
+            if u_tig in unplaced_scaffolds:
+                scaffolds[u_tig] = unplaced_scaffolds[u_tig]
+            else:
+                scaffolds[u_tig] = [
+                    {
+                        "type": "W",
+                        "id": u_tig,
+                        "tig_s": 1,
+                        "tig_e": self.segments[u_tig],
+                        "strand": "+",
+                        "ov_after": 0,
+                        "deleted": False,
+                    }
+                ]
 
         logger.info(
             f"Done graph traversing. Outputting AGP: Rescued={rescued_count}, Corrected={corrections}, OverlapsTrimmed={overlap_trims}."
@@ -1719,7 +2657,13 @@ class Gfa:
                                     tig_e -= O
 
                         if tig_s > tig_e:
-                            tig_s, tig_e = 1, 1
+                            raise ValueError(
+                                "GFA overlap trimming exhausts AGP component "
+                                f"{item['id']!r} in object {chr_name!r}: "
+                                f"trimmed component range would be {tig_s}-{tig_e}. "
+                                "Check that the GFA overlap and AGP component "
+                                "coordinates describe the same assembly."
+                            )
 
                         c_len = tig_e - tig_s + 1
                         obj_e = obj_s + c_len - 1
@@ -1817,3 +2761,630 @@ class Gfa:
                 visited.add(node)
 
         return all_paths
+
+
+class _GfaReassembly:
+    """Opt-in, contact-supported AGP refinement using the canonical GFA graph.
+
+    Existing gapless blocks are indivisible. A source may be moved from a
+    singleton or restored once if absent; placed sources are never copied.
+    All hypotheses are generated before allocating sources, so AGP file order
+    cannot decide which haplotype receives a shared intermediate.
+    """
+
+    def __init__(self, graph, contacts, restore_missing, sizes, local_reorder,
+                 extend_ends, min_count, ratio, hops, bp, states,
+                 remove_redundant, redundant_perc, audit, legacy_first=True):
+        if contacts is None:
+            raise ValueError("Evidence-guided reassembly requires --split-contacts")
+        if restore_missing and sizes is None:
+            raise ValueError("--restore-missing requires --contig-sizes from the output FASTA")
+        if not math.isfinite(min_count) or min_count <= 0:
+            raise ValueError("min-contact-count must be finite and greater than zero")
+        if not math.isfinite(ratio) or ratio <= 1:
+            raise ValueError("min-score-ratio must be finite and greater than one")
+        if hops < 1 or bp < 0 or states < 1:
+            raise ValueError("Path hops/states must be positive and path bp non-negative")
+        if not math.isfinite(redundant_perc) or not 0 <= redundant_perc <= 100:
+            raise ValueError("percent must be between 0 and 100")
+        self.g = graph
+        self.contacts_file, self.sizes_file = contacts, sizes
+        self.restore_missing, self.local_reorder = restore_missing, local_reorder
+        self.extend_ends, self.min_count, self.ratio = extend_ends, min_count, ratio
+        self.hops, self.bp, self.states = hops, bp, states
+        self.remove_redundant, self.redundant_perc = remove_redundant, redundant_perc
+        self.audit_file = audit
+        self.legacy_first = legacy_first
+        self.links = {link.key: link for link in graph.iter_physical_links()}
+        self.counts = defaultdict(float)
+        self.sizes = None
+        self.events = []
+        self.trimmed_bp = 0
+        self.restored = set()
+        self.consumed = set()
+
+    @staticmethod
+    def handle(row):
+        return row[5], row[8]
+
+    @staticmethod
+    def flip(handle):
+        return handle[0], "-" if handle[1] == "+" else "+"
+
+    @staticmethod
+    def key(a, b):
+        return tuple(sorted((SegmentEnd(a[0], "R" if a[1] == "+" else "L"),
+                             SegmentEnd(b[0], "L" if b[1] == "+" else "R"))))
+
+    @staticmethod
+    def span(row):
+        return int(row[7]) - int(row[6]) + 1
+
+    @staticmethod
+    def summary(objects):
+        components = [r for rows in objects.values() for r in rows if r[4] == "W"]
+        return {
+            "gaps": sum(r[4] in ("U", "N") for rows in objects.values() for r in rows),
+            "components": len(components),
+            "component_bp": sum(_GfaReassembly.span(r) for r in components),
+            "anchored_bp": sum(_GfaReassembly.span(r) for r in components if r[0] != r[5]),
+        }
+
+    def event(self, operation, reason, **details):
+        self.events.append(dict(operation=operation, reason=reason, **details))
+
+    def read_agp(self, path):
+        objects = defaultdict(list)
+        positions = {}
+        with (nullcontext(path) if hasattr(path, "read") else open(path)) as stream:
+            for number, line in enumerate(stream, 1):
+                if not line.strip() or line.startswith("#"):
+                    continue
+                r = line.split()
+                try:
+                    if len(r) != 9:
+                        raise ValueError("expected nine columns")
+                    pos, part = positions.get(r[0], (0, 0))
+                    if int(r[1]) != pos + 1 or int(r[3]) != part + 1:
+                        raise ValueError("object coordinates or part numbers are not consecutive")
+                    if r[4] in ("W", "D", "F"):
+                        r[4] = "W"
+                        if r[5] not in self.g.segments:
+                            raise ValueError(f"source {r[5]!r} is absent from GFA; check ID/chimeric mappings")
+                        if r[8] not in ("+", "-"):
+                            raise ValueError("evidence-guided mode requires known component orientations")
+                        if not 1 <= int(r[6]) <= int(r[7]) <= self.g.segments[r[5]]:
+                            raise ValueError("component interval exceeds its GFA segment")
+                        if self.sizes is not None and self.sizes.get(r[5]) != self.g.segments[r[5]]:
+                            raise ValueError(f"FASTA size index disagrees with GFA for {r[5]!r}")
+                        length = self.span(r)
+                    elif r[4] in ("U", "N"):
+                        length = int(r[5])
+                    else:
+                        raise ValueError(f"unsupported component type {r[4]!r}")
+                    if length <= 0 or int(r[2]) - int(r[1]) + 1 != length:
+                        raise ValueError("record length does not match its coordinates")
+                    positions[r[0]] = int(r[2]), int(r[3])
+                except ValueError as error:
+                    raise ValueError(f"Invalid AGP line {number}: {error}") from error
+                objects[r[0]].append(r)
+        if not objects:
+            raise ValueError("AGP contains no records")
+        return dict(objects)
+
+    def safe_overlap(self, link):
+        return not link.overlap_disagreement and all(
+            re.fullmatch(r"\d+[M=]", self.g.links[i]["overlap"])
+            for i in link.record_indices
+        )
+
+    def spell(self, a, b, handles, links):
+        """Spell a path without extending clipped endpoints or double trimming."""
+        if any(not self.safe_overlap(link) for link in links):
+            return None, "unknown_complex_or_conflicting_overlap"
+        if (a[8] == "+" and int(a[7]) != self.g.segments[a[5]]) or (a[8] == "-" and int(a[6]) != 1):
+            return None, "left_endpoint_clipped"
+        if (b[8] == "+" and int(b[6]) != 1) or (b[8] == "-" and int(b[7]) != self.g.segments[b[5]]):
+            return None, "right_endpoint_clipped"
+        exit_end = SegmentEnd(a[5], "R" if a[8] == "+" else "L")
+        if links[0].overlap_for(exit_end) > self.span(a):
+            return None, "left_overlap_exceeds_component"
+        result, trims = [], []
+        for index, (source, strand) in enumerate(handles[1:]):
+            row = list(b) if index == len(handles) - 2 else [
+                a[0], "0", "0", "0", "W", source, "1", str(self.g.segments[source]), strand,
+            ]
+            overlap = links[index].overlap_for(SegmentEnd(source, "L" if strand == "+" else "R"))
+            col = 6 if strand == "+" else 7
+            row[col] = str(int(row[col]) + (overlap if col == 6 else -overlap))
+            if int(row[6]) > int(row[7]):
+                return None, "overlap_exhausts_component"
+            result.append(row)
+            trims.append(overlap)
+        return (result, sum(trims)), None
+
+    def join(self, a, b):
+        key = self.key(self.handle(a), self.handle(b))
+        link = self.links.get(key)
+        if link is None or a[5] == b[5]:
+            return None
+        spelled, _ = self.spell(a, b, (self.handle(a), self.handle(b)), (link,))
+        return spelled
+
+    def score(self, key):
+        a, b = key
+        return self.counts[key] / max(1, self.g.segments[a.segment] / 2) / max(1, self.g.segments[b.segment] / 2)
+
+    @staticmethod
+    def reverse_block(block, reverse):
+        if not reverse:
+            return block
+        result = []
+        for row in reversed(block):
+            row = list(row)
+            row[8] = "-" if row[8] == "+" else "+"
+            result.append(row)
+        return result
+
+    def reorder_options(self, objects):
+        self.blocks, self.gaps = {}, {}
+        options = []
+        for obj, rows in objects.items():
+            if obj in self.singleton_objects:
+                continue
+            blocks, gaps = [[]], []
+            for row in rows:
+                if row[4] == "W":
+                    blocks[-1].append(row)
+                else:
+                    gaps.append(row)
+                    blocks.append([])
+            self.blocks[obj], self.gaps[obj] = blocks, gaps
+            if not self.local_reorder:
+                continue
+            # Candidate scoring only uses the first/last row of each block.
+            # Do not copy whole (potentially long) blocks for every permutation.
+            endpoints = [(block[0], block[-1]) for block in blocks]
+            reversed_endpoints = []
+            for first, last in endpoints:
+                first, last = list(last), list(first)
+                first[8] = "-" if first[8] == "+" else "+"
+                last[8] = "-" if last[8] == "+" else "+"
+                reversed_endpoints.append((first, last))
+            edge_cache = {}
+
+            def edge(a, b):
+                signature = (tuple(a[5:9]), tuple(b[5:9]))
+                if signature not in edge_cache:
+                    edge_cache[signature] = (self.key(self.handle(a), self.handle(b)), bool(self.join(a, b)))
+                return edge_cache[signature]
+
+            for width in (2, 3):
+                for start in range(len(blocks) - width + 1):
+                    stop = start + width
+                    old = endpoints[max(0, start - 1):min(len(blocks), stop + 1)]
+                    oldedges = [edge(a[-1], b[0]) for a, b in zip(old, old[1:])]
+                    oldkeys = [key for key, _ in oldedges]
+                    oldjoins = [key for key, joined in oldedges if joined]
+                    oldset = set(oldkeys)
+                    for perm in itertools.permutations(range(start, stop)):
+                        for revs in itertools.product((False, True), repeat=width):
+                            if tuple(range(start, stop)) == perm and not any(revs):
+                                continue
+                            variant = [reversed_endpoints[k] if rev else endpoints[k] for k, rev in zip(perm, revs)]
+                            around = ([endpoints[start - 1]] if start else []) + variant + ([endpoints[stop]] if stop < len(blocks) else [])
+                            edges = [edge(a[-1], b[0]) for a, b in zip(around, around[1:])]
+                            keys = [key for key, _ in edges]
+                            joins = [key for key, joined in edges if joined]
+                            changed = set(keys) - oldset
+                            if len(joins) > len(oldjoins) and changed:
+                                options.append(dict(obj=obj, start=start, stop=stop, perm=perm, revs=revs,
+                                                    old=oldkeys, new=keys, changed=changed, joins=joins, oldjoins=oldjoins))
+        return options
+
+    def load_contacts(self, wanted):
+        # Parse/filter bounded batches in Polars, then add only selected rows
+        # in file order. This preserves Python float summation and does not
+        # materialize the entire decompressed genome-scale contact matrix.
+        ends = {f"{source}_{index}": SegmentEnd(source, side)
+                for source in self.g.segments for index, side in ((0, "L"), (1, "R"))}
+        keys, pairs = [], []
+        for key in wanted:
+            a, b = key
+            if a.segment == b.segment:
+                continue
+            left = f"{a.segment}_{0 if a.side == 'L' else 1}"
+            right = f"{b.segment}_{0 if b.side == 'L' else 1}"
+            index = len(keys)
+            keys.append(key)
+            pairs.extend(((left, right, index), (right, left, index)))
+        wanted_frame = pl.DataFrame(pairs, schema={"a": pl.String, "b": pl.String, "key": pl.Int64}, orient="row")
+        offset = 0
+        with xopen(self.contacts_file) as stream:
+            while True:
+                chunk = stream.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                if not chunk.endswith("\n"):
+                    chunk += stream.readline()
+                try:
+                    frame = pl.read_csv(
+                        chunk.encode("utf-8"), separator="\t", has_header=False,
+                        schema={"a": pl.String, "b": pl.String, "count": pl.String},
+                        quote_char=None, comment_prefix="#", raise_if_empty=False,
+                        n_threads=min(4, pl.thread_pool_size()),
+                    ).with_columns(pl.col("count").cast(pl.Float64, strict=False))
+                    valid = (pl.col("a").str.contains(r"^[^\s\x1c-\x1f]+_[01]$")
+                             & pl.col("b").str.contains(r"^[^\s\x1c-\x1f]+_[01]$")
+                             & pl.col("count").is_finite() & (pl.col("count") >= 0))
+                    # CSV readers strip a leading BOM, whereas the original
+                    # whitespace parser treats it as part of the first label.
+                    fallback = chunk.startswith("\ufeff") or frame.select((~valid.fill_null(False)).any()).item()
+                except pl.exceptions.PolarsError:
+                    fallback = True
+                if fallback:
+                    # Keep whitespace-separated input and Python numeric
+                    # syntax compatible, and retain precise original line
+                    # errors even for malformed, unwanted pairs. A batch is
+                    # validated before any counts from it are committed.
+                    self._load_contact_lines(io.StringIO(chunk), wanted, ends, offset)
+                elif frame.height:
+                    selected = (frame.with_row_index("row").join(wanted_frame, on=["a", "b"], how="inner")
+                                .sort("row").select("key", "count"))
+                    for index, count in selected.iter_rows():
+                        self.counts[keys[index]] += count
+                offset += chunk.count("\n")
+
+    def _load_contact_lines(self, stream, wanted, ends, offset=0):
+        for number, line in enumerate(stream, offset + 1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            fields = line.split()
+            try:
+                if len(fields) != 3:
+                    raise ValueError("expected two end labels and a count")
+                a, b = (ends[x] if x in ends else self.g._half_label_to_end(x) for x in fields[:2])
+                count = float(fields[2])
+                if not math.isfinite(count) or count < 0:
+                    raise ValueError("count must be finite and non-negative")
+            except ValueError as error:
+                raise ValueError(f"Invalid split-contact line {number}: {error}") from error
+            key = tuple(sorted((a, b)))
+            if a.segment != b.segment and key in wanted:
+                self.counts[key] += count
+
+    def reorder(self, objects, options):
+        windows = defaultdict(list)
+        for option in options:
+            option["old_score"] = sum(map(self.score, option["old"]))
+            option["score"] = sum(map(self.score, option["new"]))
+            option["gain"] = sum(self.counts[k] >= self.min_count for k in option["joins"]) - sum(self.counts[k] >= self.min_count for k in option["oldjoins"])
+            windows[option["obj"], option["start"], option["stop"]].append(option)
+        winners = []
+        for candidates in windows.values():
+            candidates.sort(key=lambda o: (-o["score"], o["perm"], o["revs"]))
+            best = candidates[0]
+            reason = None
+            if any(self.counts[k] < self.min_count for k in best["changed"]):
+                reason = "insufficient_contacts"
+            elif best["gain"] <= 0 or best["score"] <= self.ratio * best["old_score"]:
+                reason = "insufficient_improvement"
+            elif len(candidates) > 1 and best["score"] <= self.ratio * candidates[1]["score"]:
+                reason = "competing_local_order"
+            if reason:
+                self.event("reorder", reason, scaffold=best["obj"], start_block=best["start"])
+            else:
+                winners.append(best)
+        used = defaultdict(set)
+        for option in sorted(winners, key=lambda o: (-o["gain"], -o["score"], o["obj"], o["start"])):
+            obj, start, stop = option["obj"], option["start"], option["stop"]
+            touched = set(range(max(0, start - 1), min(len(self.blocks[obj]), stop + 1)))
+            if used[obj] & touched:
+                self.event("reorder", "overlapping_window", scaffold=obj, start_block=start)
+                continue
+            used[obj].update(touched)
+            self.blocks[obj][start:stop] = [self.reverse_block(self.blocks[obj][k], rev) for k, rev in zip(option["perm"], option["revs"])]
+            self.event("reorder", "accepted", scaffold=obj, start_block=start, stop_block=stop,
+                       permutation=option["perm"], reversed=option["revs"],
+                       old_score=option["old_score"], new_score=option["score"], potential_gap_gain=option["gain"])
+        for obj, blocks in self.blocks.items():
+            assembled = []
+            for i, block in enumerate(blocks):
+                if i:
+                    assembled.append(list(self.gaps[obj][i - 1]))
+                assembled.extend(list(r) for r in block)
+            objects[obj] = assembled
+
+    def bridge(self, objects):
+        candidates = []
+        for obj, rows in objects.items():
+            if obj in self.singleton_objects:
+                continue
+            for i, row in enumerate(rows):
+                if row[4] == "W":
+                    continue
+                a, b = rows[i - 1], rows[i + 1]
+                paths, truncated = [], False
+                for strand in ("+", "-"):
+                    result = self.g.find_paths_between_handles(
+                        self.handle(a), (b[5], strand), allowed_internal=self.available,
+                        max_hops=self.hops, max_internal_bp=self.bp, max_paths=2, max_states=self.states,
+                    )
+                    paths.extend(result.paths)
+                    truncated |= result.truncated
+                reason = None
+                if len(paths) > 1:
+                    reason = "multiple_paths"
+                elif truncated:
+                    reason = "search_state_limit"
+                elif not paths:
+                    reason = "no_path_within_budget"
+                elif paths[0].segments[-1] != self.handle(b):
+                    reason = "different_target_orientation"
+                if reason:
+                    self.event("bridge", reason, scaffold=obj, part=int(row[3]), left=self.handle(a), right=self.handle(b))
+                    continue
+                path = paths[0]
+                sources = {h[0] for h in path.segments[1:-1]}
+                support = min(self.counts[link.key] for link in path.links)
+                if support < self.min_count:
+                    reason = "insufficient_contacts"
+                elif any(s in self.singleton_rows and (int(self.singleton_rows[s][6]) != 1 or int(self.singleton_rows[s][7]) != self.g.segments[s]) for s in sources):
+                    reason = "partial_singleton"
+                elif any(s not in self.original_sources and (self.sizes is None or self.sizes.get(s) != self.g.segments[s]) for s in sources):
+                    reason = "missing_or_mismatched_fasta_size"
+                spelled, geometry_reason = self.spell(a, b, path.segments, path.links)
+                reason = reason or geometry_reason
+                if reason:
+                    self.event("bridge", reason, scaffold=obj, part=int(row[3]), min_contacts=support)
+                    continue
+                candidates.append(dict(obj=obj, i=i, sources=sources, support=support, path=path, spelled=spelled))
+        demand = defaultdict(list)
+        for c in candidates:
+            for source in c["sources"]:
+                demand[source].append(c)
+        accepted = defaultdict(dict)
+        anchor_rows, outgoing_required, claimed_ends = {}, {}, set()
+        for c in sorted(candidates, key=lambda c: (-c["support"], c["obj"], c["i"])):
+            competitors = [other for s in c["sources"] for other in demand[s] if other is not c]
+            left, right = (c["obj"], c["i"] - 1), (c["obj"], c["i"] + 1)
+            a = anchor_rows.get(left, objects[left[0]][left[1]])
+            b = anchor_rows.get(right, objects[right[0]][right[1]])
+            left_end = SegmentEnd(a[5], "R" if a[8] == "+" else "L")
+            right_end = SegmentEnd(b[5], "L" if b[8] == "+" else "R")
+            touched = {(left, left_end), (right, right_end)}
+            spelled, geometry_reason = self.spell(a, b, c["path"].segments, c["path"].links)
+            # A previous outgoing join may rely on sequence that this incoming
+            # join proposes to trim. Check the combined retained interval in
+            # either processing order, not just whether the node is shared.
+            if spelled is not None and self.span(spelled[0][-1]) < outgoing_required.get(right, 0):
+                geometry_reason = "outgoing_overlap_exceeds_retained_interval"
+            if competitors and c["support"] <= self.ratio * max(o["support"] for o in competitors):
+                reason = "shared_source_without_margin"
+            elif c["sources"] & self.consumed:
+                reason = "source_already_allocated"
+            elif touched & claimed_ends:
+                reason = "anchor_endpoint_conflict"
+            elif geometry_reason:
+                reason = "anchor_interval_conflict"
+            else:
+                reason = "accepted"
+                c["spelled"] = spelled
+                accepted[c["obj"]][c["i"]] = c
+                claimed_ends.update(touched)
+                anchor_rows[right] = spelled[0][-1]
+                outgoing_required[left] = c["path"].links[0].overlap_for(left_end)
+                self.consumed.update(c["sources"])
+                self.restored.update(c["sources"] - self.original_sources)
+                self.trimmed_bp += c["spelled"][1]
+            self.event("bridge", reason, scaffold=c["obj"], row_index=c["i"],
+                       path=c["path"].segments, min_contacts=c["support"],
+                       overlap_trim_bp=c["spelled"][1], interval_conflict=geometry_reason)
+        for obj, edits in accepted.items():
+            assembled, right_rows = [], {}
+            for i, row in enumerate(objects[obj]):
+                if i in edits:
+                    spelled = edits[i]["spelled"][0]
+                    assembled.extend(spelled[:-1])
+                    right_rows[i + 1] = spelled[-1]
+                else:
+                    assembled.append(list(right_rows.get(i, row)))
+            objects[obj] = assembled
+        for source in self.consumed:
+            if source in self.singleton_objects:
+                objects.pop(source, None)
+
+    def extend(self, objects):
+        candidates = []
+        for obj, rows in objects.items():
+            if obj in self.singleton_objects:
+                continue
+            for side, anchor in (("head", rows[0]), ("tail", rows[-1])):
+                handle = self.flip(self.handle(anchor)) if side == "head" else self.handle(anchor)
+                edges = self.g.oriented_successors(*handle)
+                eligible = [e for e in edges if e[0] in self.singleton_rows and e[0] not in self.consumed]
+                if not eligible:
+                    continue
+                if len(edges) != 1:
+                    self.event("extend", "branching_exit", scaffold=obj, side=side)
+                    continue
+                source, strand, _, _, link = eligible[0]
+                node = list(self.singleton_rows[source])
+                if int(node[6]) != 1 or int(node[7]) != self.g.segments[source]:
+                    self.event("extend", "partial_singleton", scaffold=obj, side=side)
+                    continue
+                node[0], node[8] = obj, self.flip((source, strand))[1] if side == "head" else strand
+                a, b = (node, anchor) if side == "head" else (anchor, node)
+                spelled = self.join(a, b)
+                if spelled is None or self.counts[link.key] < self.min_count:
+                    self.event("extend", "geometry_or_contacts", scaffold=obj, side=side)
+                    continue
+                candidates.append(dict(obj=obj, side=side, source=source, node=node, support=self.counts[link.key]))
+        demand = Counter(c["source"] for c in candidates)
+        for c in sorted(candidates, key=lambda c: (c["obj"], c["side"])):
+            if demand[c["source"]] != 1:
+                self.event("extend", "shared_source", scaffold=c["obj"], source=c["source"])
+                continue
+            rows = objects[c["obj"]]
+            a, b = (c["node"], rows[0]) if c["side"] == "head" else (rows[-1], c["node"])
+            spelled = self.join(a, b)
+            if spelled is None:
+                self.event("extend", "changed_endpoint", scaffold=c["obj"], side=c["side"])
+                continue
+            if c["side"] == "head":
+                rows[0] = spelled[0][0]
+                rows.insert(0, c["node"])
+            else:
+                rows.append(spelled[0][0])
+            self.trimmed_bp += spelled[1]
+            self.consumed.add(c["source"])
+            objects.pop(c["source"], None)
+            self.event("extend", "accepted", scaffold=c["obj"], side=c["side"],
+                       source=c["source"], min_contacts=c["support"], overlap_trim_bp=spelled[1])
+
+    def run(self, in_agp, out_agp):
+        output_name = getattr(out_agp, "name", None) if hasattr(out_agp, "write") else str(out_agp)
+        output_path = Path(output_name) if output_name and not str(output_name).startswith("<") else None
+        report_path = Path(self.audit_file) if self.audit_file else (Path(str(output_path) + ".audit.json") if output_path else None)
+        inputs = [Path(p).resolve() for p in (in_agp, self.g.file, self.contacts_file, self.sizes_file) if p is not None]
+        destinations = [p.resolve() for p in (output_path, report_path, Path(str(output_path) + ".stat") if output_path else None) if p is not None]
+        aliases = any(a.exists() and b.exists() and os.path.samefile(a, b)
+                      for a in destinations for b in inputs)
+        aliases |= any(a.exists() and b.exists() and os.path.samefile(a, b)
+                       for a, b in itertools.combinations(destinations, 2))
+        if aliases or len(set(destinations)) != len(destinations) or set(destinations) & set(inputs):
+            raise ValueError("AGP output, audit and stat paths must be distinct from each other and all inputs")
+        if self.sizes_file is not None:
+            self.sizes = {}
+            with open(self.sizes_file) as stream:
+                for number, line in enumerate(stream, 1):
+                    if not line.strip() or line.startswith("#"):
+                        continue
+                    p = line.split()
+                    if len(p) != 2 or not p[1].isdigit() or int(p[1]) <= 0 or p[0] in self.sizes:
+                        raise ValueError(f"Invalid or duplicate contig-size record at line {number}")
+                    self.sizes[p[0]] = int(p[1])
+        objects = self.read_agp(in_agp)
+        before = self.summary(objects)
+        original_counts = Counter(r[5] for rows in objects.values() for r in rows if r[4] == "W")
+        self.original_sources = set(original_counts)
+        original_placed = {r[5] for rows in objects.values() for r in rows if r[4] == "W" and r[0] != r[5]}
+        redundant = set()
+        if self.remove_redundant:
+            if self.redundant_perc == 100:
+                redundant = self.g._fully_overlapped_segments()
+            else:
+                frame = self.g.calculate_overlap_percentage()
+                if not frame.empty:
+                    redundant = set(frame.loc[frame["Overlap_Percentage"] >= self.redundant_perc, "Chromosome"])
+        removed = Counter()
+        for obj, rows in list(objects.items()):
+            cleaned = []
+            for row in rows:
+                if row[4] == "W" and row[5] in redundant:
+                    removed[row[5]] += 1
+                    continue
+                if row[4] != "W" and (not cleaned or cleaned[-1][4] != "W"):
+                    continue
+                cleaned.append(row)
+            if cleaned and cleaned[-1][4] != "W":
+                cleaned.pop()
+            if cleaned:
+                objects[obj] = cleaned
+            else:
+                del objects[obj]
+        retained = self.summary(objects)
+        legacy_trimmed_bp = 0
+        if self.legacy_first:
+            # Reuse the old connection algorithm, then refine its result.
+            # Keep this in memory: no temporary AGP/stat files or recursive
+            # evidence-mode invocation, and validate before writing outputs.
+            with io.StringIO() as baseline:
+                baseline.name = "<stdout>"
+                self.g.rescue_agp_with_gfa(
+                    in_agp, baseline, remove_redundant=self.remove_redundant,
+                    redundant_perc=self.redundant_perc,
+                    max_path_hops=min(5, self.hops), max_path_bp=self.bp,
+                    _gap_only=True, _events=self.events,
+                )
+                baseline.seek(0)
+                objects = self.read_agp(baseline)
+            counts = Counter(r[5] for rows in objects.values() for r in rows if r[4] == "W")
+            baseline_summary = self.summary(objects)
+            legacy_trimmed_bp = retained["component_bp"] - baseline_summary["component_bp"]
+            if counts != original_counts - removed or legacy_trimmed_bp < 0 or baseline_summary["gaps"] > retained["gaps"]:
+                raise ValueError("Legacy baseline component/overlap accounting failed; no AGP was written")
+            self.trimmed_bp += legacy_trimmed_bp
+            self.event("legacy", "completed", gaps_before=retained["gaps"],
+                       gaps_after=baseline_summary["gaps"], overlap_trim_bp=legacy_trimmed_bp)
+        baseline_summary = self.summary(objects)
+        logger.debug("Reassembly baseline: gaps %s -> %s; starting incremental refinement",
+                    retained["gaps"], baseline_summary["gaps"])
+        self.singleton_rows = {obj: rows[0] for obj, rows in objects.items()
+                               if len(rows) == 1 and rows[0][4] == "W" and rows[0][5] == obj
+                               and obj not in original_placed and original_counts[obj] == 1}
+        self.singleton_objects = set(self.singleton_rows)
+        self.available = set(self.singleton_rows)
+        if self.restore_missing:
+            self.available.update(set(self.g.segments) - self.original_sources)
+        options = self.reorder_options(objects)
+        wanted = set(self.links)
+        for option in options:
+            wanted.update(option["old"])
+            wanted.update(option["new"])
+        self.load_contacts(wanted)
+        if self.local_reorder:
+            self.reorder(objects, options)
+        self.bridge(objects)
+        if self.extend_ends:
+            self.extend(objects)
+        after = self.summary(objects)
+        if after["gaps"] > baseline_summary["gaps"]:
+            raise ValueError("Incremental reassembly increased baseline gaps; no AGP was written")
+        expected = original_counts - removed
+        expected.update(self.restored)
+        actual = Counter(r[5] for rows in objects.values() for r in rows if r[4] == "W")
+        added_bp = sum(self.g.segments[s] for s in self.restored)
+        if expected != actual or after["component_bp"] != retained["component_bp"] + added_bp - self.trimmed_bp:
+            raise ValueError("Reassembly component/overlap accounting failed; no AGP was written")
+        report = dict(
+            mode="evidence_guided", input_agp=str(in_agp), input_gfa=str(self.g.file),
+            split_contacts=str(self.contacts_file), before=before, after_redundancy=retained,
+            after_legacy=baseline_summary, after=after,
+            legacy_overlap_trim_bp=legacy_trimmed_bp,
+            incremental_overlap_trim_bp=self.trimmed_bp - legacy_trimmed_bp,
+            removed_sources=dict(removed), restored_sources=sorted(self.restored), overlap_trim_bp=self.trimmed_bp,
+            component_accounting_passed=True,
+            parameters=dict(legacy_first=self.legacy_first, legacy_max_path_hops=min(5, self.hops),
+                            restore_missing=self.restore_missing, local_reorder=self.local_reorder,
+                            extend_ends=self.extend_ends, min_contact_count=self.min_count, min_score_ratio=self.ratio,
+                            max_path_hops=self.hops, max_path_bp=self.bp, max_search_states=self.states),
+            reason_counts=dict(Counter(e["operation"] + ":" + e["reason"] for e in self.events)), events=self.events,
+            limitations=["Path uniqueness is bounded by hops, bp and search states",
+                         "Source-level contacts do not establish haplotype-specific phase",
+                         "No new biological copy number is inferred; missing sources are restored at most once"],
+        )
+        out = out_agp if hasattr(out_agp, "write") else open(out_agp, "w")
+        try:
+            for obj, rows in objects.items():
+                pos = 0
+                for part, row in enumerate(rows, 1):
+                    row = list(row)
+                    size = self.span(row) if row[4] == "W" else int(row[5])
+                    row[1:4] = str(pos + 1), str(pos + size), str(part)
+                    out.write("\t".join(row) + "\n")
+                    pos += size
+            out.flush()
+        finally:
+            if out is not out_agp:
+                out.close()
+        if report_path:
+            with open(report_path, "w") as stream:
+                json.dump(report, stream, indent=2)
+                stream.write("\n")
+        logger.info("Evidence-guided reassembly: gaps %s -> %s; restored %s sources; trimmed %s overlap bp",
+                    before["gaps"], after["gaps"], len(self.restored), self.trimmed_bp)
+        if output_path:
+            from .cli import statagp
+            statagp.main(args=[str(output_path), "-o", str(output_path) + ".stat"], prog_name="statagp", standalone_mode=False)
+        return out_agp

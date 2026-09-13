@@ -1,0 +1,160 @@
+name: Build CPhasing Release (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_mode:
+        description: What to do after both builds succeed
+        type: choice
+        default: artifacts
+        options:
+          - artifacts
+          - draft
+          - publish
+      release_tag:
+        description: Release tag (e.g. v0.3.3); required for draft or publish
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cphasing-release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read source version and validate requested tag
+        id: metadata
+        env:
+          RELEASE_MODE: ${{ inputs.release_mode }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py --plan > "$RUNNER_TEMP/release-plan.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'release-plan.json').read_text())
+          if plan['dirty']:
+              raise SystemExit('Release source must be clean.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('version=' + plan['version'] + '\n')
+          print(json.dumps(plan, indent=2))
+          PY
+          if [[ "$RELEASE_MODE" != artifacts ]]; then
+            [[ "$RELEASE_TAG" == v* ]] || { echo 'Provide a release tag beginning with v.' >&2; exit 1; }
+            git check-ref-format "refs/tags/$RELEASE_TAG"
+            if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+              [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$GITHUB_SHA" ]] || {
+                echo 'Existing tag points to another commit; select that tag or use a new tag.' >&2
+                exit 1
+              }
+            fi
+          fi
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y make patchelf
+      - uses: prefix-dev/setup-pixi@v0.10.0
+        with:
+          run-install: false
+          cache: false
+      - name: Check packaging and activation contracts
+        run: |
+          python3 tests/test_release_packaging.py
+          python3 tests/test_native_activation.py
+          bash -n bin/activate_cphasing
+      - name: Build native components and package
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: python3 scripts/release.py --version "$RELEASE_VERSION" --jobs 2
+      - name: Verify checksum
+        working-directory: release-artifacts
+        run: sha256sum --check -- *.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cphasing-${{ matrix.platform }}
+          path: |
+            release-artifacts/*.tar.gz
+            release-artifacts/*.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    if: ${{ inputs.release_mode != 'artifacts' }}
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cphasing-linux-*
+          merge-multiple: true
+          path: release-artifacts
+      - name: Verify both archives and create Release
+        env:
+          RELEASE_MODE: ${{ inputs.release_mode }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Recheck the tag after the long builds; never move an existing tag.
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$GITHUB_SHA" ]]
+          fi
+          assets=()
+          for platform in linux-64 linux-aarch64; do
+            archive="CPhasing.v${RELEASE_VERSION}.${platform}.tar.gz"
+            test -s "release-artifacts/$archive"
+            test -s "release-artifacts/$archive.sha256"
+            assets+=("release-artifacts/$archive" "release-artifacts/$archive.sha256")
+          done
+          (cd release-artifacts && sha256sum --check -- *.sha256)
+          mode_args=()
+          if [[ "$RELEASE_MODE" == draft ]]; then mode_args+=(--draft); fi
+          gh release create "$RELEASE_TAG" "${assets[@]}" \
+            --target "$GITHUB_SHA" "${mode_args[@]}" --generate-notes \
+            --title "CPhasing v${RELEASE_VERSION}"

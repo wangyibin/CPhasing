@@ -1,0 +1,23 @@
+{
+  "chromap": {
+    "url": "https://github.com/wangyibin/chromap.git",
+    "branch": "cphasing",
+    "commit": "19877dbec4a3fe94979bbeda2bac3cbbe488d5d2"
+  },
+  "cphasing-rs": {
+    "url": "https://github.com/wangyibin/cphasing-rs.git",
+    "commit": "c9ea9da94584826801785bde338839a1ed017ee5",
+    "conda": {
+      "version": "0.3.6",
+      "commands": [
+        "pairs-filter",
+        "concat2pairs",
+        "bam2fastq"
+      ]
+    },
+    "release": {
+      "tag": "v0.3.6",
+      "assets": {}
+    }
+  }
+}

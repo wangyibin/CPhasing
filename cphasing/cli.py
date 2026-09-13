@@ -16,6 +16,7 @@ import polars as pl
 
 import rich_click as click
 from rich_click import RichCommand
+from click.core import ParameterSource
 from click_didyoumean import DYMGroup, DYMCommandCollection
 
 from collections import defaultdict
@@ -31,6 +32,7 @@ from .core import (
     CountRE, 
 )
 from .utilities import (
+    select_pairs2cool_low_memory,
     compress_cmd,
     decompress_cmd,
     export_log,
@@ -104,8 +106,8 @@ click.rich_click.COMMAND_GROUPS = {
             "name": "Formats Converter (link to cphasing-rs)",
             "commands": ["bam2pairs", "bam2paf", 
                          "paf2depth",
-                         "paf2porec", "paf2pairs",
-                         "porec-merge", "porec2pairs",
+                         "paf2concat", "paf2pairs",
+                         "concat-merge", "concat2pairs",
                         "pairs2pqs",
                          "pairs-merge", "pairs-filter",
                          "pairs2mnd", "pairs2cool",]
@@ -115,7 +117,7 @@ click.rich_click.COMMAND_GROUPS = {
             "name": "Other Useful Commands",
             "commands": ["gfa", "hic", "alignments", "hcr", "alleles2", 
                          "kprune", "hypergraph", "build", "statagp", 
-                         "agp2fasta", "utils", "evaluator"]
+                         "agp2fasta", "dotplot", "utils", "evaluator"]
         }
     ],
 
@@ -165,7 +167,8 @@ PIPE_OPTION_GROUPS = [
             "name": "Options of Pore-C/CiFi Mapper",
             "options": [
                         # "--mapper-k", "--mapper-w", 
-                        "--mapping-quality", "--aligner", "--mm2-params"]
+                        "--mapping-quality", "--aligner", "--mm2-params",
+                        "--meth-bed"]
         },
          {
             "name": "Options of Hi-C Mapper",
@@ -211,7 +214,9 @@ PIPE_OPTION_GROUPS = [
         },
         {
             "name": "Options of Scaffolding",
-            "options": ["--scaffolding-method", "--enable-haplotype-cluster"]
+            "options": ["--scaffolding-method", "--enable-haplotype-cluster", 
+                        "--disable-gfa-scaffolding", "--gfa-min-contact-count",
+                        "--gfa-min-best-buddy"]
         },
         {
             "name": "Options of Plot",
@@ -405,7 +410,7 @@ def cli(verbose, quiet):
     help="Pore-C/CiFi data (FASTX[.gz] or BAM). Multiple files use multiple options, such as -pcd read1.fq.gz -pcd read2.fq.gz. "
     "However, the prefix of subsequence output files use the read1. "
     "If you want to run parallel of multi porec data, you can run `cphasing mapper` for each cell. "
-    "And then use `cphasing-rs porec-merge` to merge porec table into a single file",
+    "And then use `cphasing-rs concat-merge` to merge porec table into a single file",
     type=click.Path(exists=True),
     default=None,
     show_default=True
@@ -423,7 +428,8 @@ def cli(verbose, quiet):
     '-pct',
     '--porectable',
     metavar="PoreC-Table",
-    help="PoreC Table file, which generated from `cphasing mapper`",
+    help=("Pore-C alignment table or alignment-level "
+          "concat.pqs/porec.pqs directory"),
     type=click.Path(exists=True),
     default=None,
     show_default=True
@@ -490,7 +496,7 @@ def cli(verbose, quiet):
 @click.option(
     "-a",
     "--aligner",
-    help="Aligner executable for Pore-C/CiFi data",
+    help="Aligner for Pore-C/CiFi data; c3align uses cphasing-rs align.",
     type=click.Choice(['minimap2', 'c3align']),
     default=DEFAULT_ALIGNER,
     show_default=True
@@ -519,7 +525,7 @@ def cli(verbose, quiet):
 @click.option(
     '-hic-aligner',
     '--hic-aligner',
-    help='Aligner executable. `_chromap` is the modifed version in `C-Phasing`, '
+    help='Aligner executable. `_chromap` is the modified version in `C-Phasing`, '
     'if you want to use the offical version you can set aligner to `chromap`',
     type=click.Choice(['_chromap', 'chromap', 'minimap2', 'bwa-mem2', 'minibwa']),#, 'hisat2']),
     default=DEFAULT_HIC_ALIGNER,
@@ -817,7 +823,8 @@ def cli(verbose, quiet):
     '--first-cluster',
     'first_cluster',
     metavar="PATH",
-    help='Use the existing first cluster results to second round cluster',
+    help='Use existing first-cluster results for the second clustering round; '
+         'sets -apf to 1.0 automatically.',
     default=None,
     show_default=True,
     type=click.Path(exists=True)
@@ -828,7 +835,7 @@ def cli(verbose, quiet):
     type=click.Path(exists=True, file_okay=True, dir_okay=False, readable=True),
     default=None,
     help='Monoploid or closely related reference FASTA used to guide '
-         'prepartition, scaffolding, and final chromosome naming.',
+         'prepartition and scaffolding.',
 )
 @click.option(
     '--mono-aligner',
@@ -867,13 +874,15 @@ def cli(verbose, quiet):
     '--disable-mono-guided-scaffolding',
     is_flag=True,
     default=False,
-    help='Disable reference-guided ordering and orientation of scaffolds.',
+    help='Disable reference guidance during scaffolding only; final reference orientation and naming still run.',
 )
 @click.option(
+    '--disable-final-rename',
     '--disable-mono-rename',
+    'disable_mono_rename',
     is_flag=True,
     default=False,
-    help='Keep the original scaffold names instead of reference-guided names.',
+    help='Skip final post-scaffolding reference orientation and group-name standardization.',
 )
 @click.option(
     '--disable-merge-in-first',
@@ -1118,6 +1127,28 @@ def cli(verbose, quiet):
     show_default=True
 )
 @click.option(
+    "--disable-gfa-scaffolding",
+    is_flag=True,
+    default=False,
+    help="Use GFA for collapsed-contig handling and reassembly, but do not "
+         "contract GFA blocks during scaffold ordering and orientation.",
+    show_default=True,
+)
+@click.option(
+    "--gfa-min-contact-count",
+    type=click.IntRange(min=0),
+    default=5,
+    show_default=True,
+    help="Minimum split-contact count required to contract a GFA link.",
+)
+@click.option(
+    "--gfa-min-best-buddy",
+    type=click.FloatRange(min=0.0),
+    default=1.2,
+    show_default=True,
+    help="Minimum contact best-buddy ratio required to contract a GFA link.",
+)
+@click.option(
     '--disable-conflict-check',
     help="Disable the conflict check of rescued contigs, which may cause more contigs be rescued but also may cause more mis-rescue.",
     is_flag=True,
@@ -1139,13 +1170,14 @@ def cli(verbose, quiet):
     'scaffolding_method',
     metavar='STR',
     help="""
-    The method of scaffolding, `['precision', 'cphasing', 'allhic', 'fast']`.  
-    precision: fast + allhic, which will quicker than allhic only.  
+    Scaffolding methods: precision is cphasing-rs end-hierarchical + GA;
+    fast is the same initializer without GA; haphic is HapHiC fastsort +
+    ALLHiC optimize; haphic_fast is HapHiC fastsort only.
     It is worth noting that `allhic` in `C-Phasing` is parameterized to 
     achieve better results than the previous version
     """,
     default="precision",
-    type=click.Choice(["precision", "cphasing", "allhic", "fast"]),
+    type=click.Choice(["precision", "fast", "haphic", "haphic_fast", "cphasing", "allhic"]),
     show_default=True
 )
 @click.option(
@@ -1253,6 +1285,8 @@ def cli(verbose, quiet):
     metavar='INT',
     show_default=True,
 )
+@click.option("--meth-bed", type=click.Path(exists=True, dir_okay=False),
+              help="Reference methylation bedGraph; align unaligned BAM/SAM with MM/ML tags using cphasing-rs align.")
 def pipeline(fasta, 
              gfa,
              ul_data,
@@ -1333,6 +1367,9 @@ def pipeline(fasta,
             collapsed_rescue,
             collapsed_contigs,
             disable_gfa_collapsed,
+            disable_gfa_scaffolding,
+            gfa_min_contact_count,
+            gfa_min_best_buddy,
             disable_conflict_check,
             cn_offset,
             scaffolding_method, 
@@ -1345,7 +1382,8 @@ def pipeline(fasta,
             low_memory,
             output_hg,
             outdir,
-            threads):
+            threads,
+            meth_bed=None):
     """
     A pipeline of diploid or polyploid phasing and scaffolding (a: pipe).\n
     Also support for haploid scaffolding.
@@ -1397,6 +1435,19 @@ def pipeline(fasta,
     from .pipeline.pipeline import run 
     from .utilities import is_fastx
 
+    from .mapper import validate_meth_arguments
+    try:
+        validate_meth_arguments(mm2_params, meth_bed)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+    if meth_bed:
+        from .mapper import validate_meth_inputs
+        try:
+            validate_meth_inputs(porec_data, meth_bed, aligner)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+
     if mono_ref:
         if (disable_mono_prepartition
                 and disable_mono_guided_scaffolding
@@ -1413,7 +1464,7 @@ def pipeline(fasta,
                 "--disable-mono-prepartition."
             )
     elif (mono_force or disable_mono_prepartition
-            or disable_mono_guided_scaffolding or disable_mono_rename):
+            or disable_mono_guided_scaffolding):
         raise click.UsageError(
             "Monoploid-reference guidance options require --mono-ref."
         )
@@ -1422,6 +1473,13 @@ def pipeline(fasta,
         allelic_positive_factor = float(allelic_positive_factor)
     except ValueError:
         allelic_positive_factor = allelic_positive_factor
+
+    if first_cluster:
+        if allelic_positive_factor != 1.0:
+            logger.info(
+                "Setting `-apf` to 1.0 because a first-cluster table was provided."
+            )
+        allelic_positive_factor = 1.0
     
     has_porec_data = bool(porec_data)
     has_hic_data = bool(hic1) and bool(hic2)
@@ -1434,7 +1492,7 @@ def pipeline(fasta,
     
     if has_porec_data:
         from .utilities import is_fastx
-        is_bam_lambda = lambda f: f.lower().endswith(".bam")
+        is_bam_lambda = lambda f: f.lower().endswith((".bam", ".sam") if meth_bed else (".bam",))
         porec_data = [pd for pd in porec_data if is_bam_lambda(pd) or is_fastx(pd)]
         if not porec_data :
             logger.error("No valid fastq|bam file found in the input")
@@ -1476,9 +1534,6 @@ def pipeline(fasta,
                     f"min_weight={min_weight}, min_cis_weight={min_cis_weight}, "
                     f"edge_length={edge_length}, alleles_trim_length={alleles_trim_length}")
 
-    if scaffolding_method == "fast":
-        scaffolding_method == "haphic_fast"
-
     if edge_length != "None" and edge_length != "none" and edge_length is not None:
         edge_length = edge_length
     else:
@@ -1501,6 +1556,14 @@ def pipeline(fasta,
     else:
         skip_steps = set()
 
+    if meth_bed:
+        from .mapper import validate_meth_pipeline
+        try:
+            validate_meth_pipeline(porec_data, meth_bed, aligner, steps, skip_steps,
+                                   paf, porectable, pairs, hic1, hic2)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+
     today = datetime.now().strftime("%m-%d_%H_%M_%S")
     try:
         run(fasta, 
@@ -1515,6 +1578,7 @@ def pipeline(fasta,
             mapper_w=mapper_w,
             aligner=aligner,
             mm2_params=mm2_params,
+            meth_bed=meth_bed,
             mapping_quality=mapping_quality,
             hic_aligner=hic_aligner,
             hic_mapper_k=hic_mapper_k,
@@ -1569,6 +1633,9 @@ def pipeline(fasta,
             collapsed_rescue=collapsed_rescue,
             collapsed_contigs=collapsed_contigs,
             disable_gfa_collapsed=disable_gfa_collapsed,
+            disable_gfa_scaffolding=disable_gfa_scaffolding,
+            gfa_min_contact_count=gfa_min_contact_count,
+            gfa_min_best_buddy=gfa_min_best_buddy,
             disable_conflict_check=disable_conflict_check,
             cn_offset=cn_offset,
             allelic_similarity=allelic_similarity,
@@ -1594,14 +1661,22 @@ def pipeline(fasta,
             threads=threads,
             low_memory=low_memory)
     except Exception as e:
-        os.chdir(outdir_abs)
-        export_log(f"cphasing_{today}.log.txt")
+        try:
+            os.chdir(outdir_abs)
+            export_log(f"cphasing_{today}.log.txt")
+        except Exception as log_error:
+            logger.warning("Could not export pipeline log: %s", log_error)
 
         logger.exception(e)
+        if meth_bed:
+            raise click.ClickException(f"Methalign pipeline stage failed: {e}") from e
+        if aligner == "c3align":
+            raise click.ClickException(f"Native align pipeline stage failed: {e}") from e
         if mono_ref:
             raise click.ClickException(
                 f"Monoploid-reference pipeline stage failed: {e}"
             ) from e
+        raise click.ClickException(f"Pipeline stage failed: {e}") from e
         
 
     os.chdir(outdir_abs)
@@ -1733,7 +1808,7 @@ from .methalign.cli import methalign
 @click.option(
     '-a',
     '--aligner',
-    help="The aligner used for mapping.",
+    help="The aligner used for mapping; c3align uses cphasing-rs align.",
     type=click.Choice(["minimap2", "c3align"]),    
     default=DEFAULT_ALIGNER,
     show_default=True
@@ -1747,11 +1822,13 @@ from .methalign.cli import methalign
     metavar='INT',
     show_default=True,
 )
+@click.option("--meth-bed", type=click.Path(exists=True, dir_okay=False),
+              help="Reference methylation bedGraph; requires unaligned BAM/SAM with MM/ML tags.")
 def mapper(reference, reads, enzyme, kmer_size, 
             window_size, mm2_params, mapq, 
             min_identity, min_length, max_edge,
             secondary, realign, force, outprefix, 
-            aligner, threads):
+            aligner, threads, meth_bed=None):
     """
     Mapper for pore-c/CiFi reads.
 
@@ -1760,10 +1837,23 @@ def mapper(reference, reads, enzyme, kmer_size,
         FASTX/BAM: Path of pore-c/cifi reads, multiple file enabled, the prefix of output default only use sample 1.
 
     """
-    from .mapper import PoreCMapper, C3alignMapper
+    from .mapper import PoreCMapper, C3alignMapper, validate_meth_inputs
+    from .mapper import validate_meth_arguments
+    try:
+        validate_meth_arguments(mm2_params, meth_bed)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
     from .utilities import is_fastx
     
-    is_bam = lambda x: str(x).endswith(".bam")
+    if meth_bed:
+        try:
+            validate_meth_inputs(reads, meth_bed, aligner)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+        if realign:
+            raise click.UsageError("--meth-bed already refines alignments; do not combine with --realign.")
+
+    is_bam = lambda x: str(x).lower().endswith((".bam", ".sam") if meth_bed else (".bam",))
     input_is_bam = any(is_bam(x) for x in reads)
     fastq = list(filter(lambda x: is_fastx(x) or is_bam(x), reads))
     if not fastq:
@@ -1779,6 +1869,8 @@ def mapper(reference, reads, enzyme, kmer_size,
         # additional_arguments = re.sub(r'-x\s+sr\b', '-x hic', additional_arguments)
         pcm = C3alignMapper(
             reference, reads,
+            meth_bed=meth_bed,
+            secondary=secondary,
             k = kmer_size,
             w = window_size,
             force=force,
@@ -1792,11 +1884,13 @@ def mapper(reference, reads, enzyme, kmer_size,
         )
         pcm.run()
     else:
-        additional_arguments = re.sub(r'-x\s+porec\b', '-x lr:hq', additional_arguments)
-        additional_arguments = re.sub(r'-x\s+cifi\b', '-x map-hifi', additional_arguments)
-        additional_arguments = re.sub(r'-x\s+hic\b', '-x sr', additional_arguments)
+        if not meth_bed:
+            additional_arguments = re.sub(r'-x\s+porec\b', '-x lr:hq', additional_arguments)
+            additional_arguments = re.sub(r'-x\s+cifi\b', '-x map-hifi', additional_arguments)
+            additional_arguments = re.sub(r'-x\s+hic\b', '-x sr', additional_arguments)
 
         pcm = PoreCMapper(reference, reads,
+                            meth_bed=meth_bed,
                             pattern=enzyme,
                             is_bam = input_is_bam,
                             k = kmer_size,
@@ -1820,7 +1914,7 @@ def mapper(reference, reads, enzyme, kmer_size,
 def alignments(ctx):
     pass
 
-@alignments.command(cls=RichCommand, hidden=True, deprecated=True)
+@alignments.command(name="paf2concat", cls=RichCommand, hidden=True, deprecated=True)
 @click.argument(
     "paf",
     metavar="PAF",
@@ -2057,6 +2151,21 @@ def porec_chrom2contig(
 
     Output : Path of output.
     """
+    if Path(pore_c_table).is_dir() or str(output).rstrip("/").endswith(
+        (".concat.pqs", ".porec.pqs")
+    ):
+        Path("logs").mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "cphasing-rs", "concat-chr2ctg",
+            "--input", pore_c_table,
+            "--bed", contig_bed,
+            "--output", output,
+            "--threads", str(threads),
+        ]
+        flag = run_cmd(cmd, log="logs/porec-chr2ctg.log")
+        assert flag == 0, "Failed to execute command, please check log."
+        return
+
     from .core import PoreCTable
     # df = pd.read_parquet(pore_c_table)
 
@@ -2245,16 +2354,15 @@ def pairs_intersect(pairs, bed, output):
     'output',
     metavar='Output'
 )
-# @click.option(
-#     '-t',
-#     '--threads',
-#     help='Number of threads.',
-#     type=int,
-#     default=1,
-#     metavar='INT',
-#     show_default=True,
-#     hidden=True,
-# )
+@click.option(
+    '-t',
+    '--threads',
+    help='Number of threads.',
+    type=int,
+    default=8,
+    metavar='INT',
+    show_default=True,
+)
 def porec_intersect(table, bed, output, threads):
     """
     According several regions to select contact 
@@ -2271,7 +2379,10 @@ def porec_intersect(table, bed, output, threads):
     # pct.intersection(bed, output)
     log_dir = Path("logs")
     log_dir.mkdir(parents=True, exist_ok=True)
-    cmd = ["cphasing-rs", "porec-intersect", table, "-o", output]
+    cmd = [
+        "cphasing-rs", "concat-intersect", table, bed,
+        "-o", output, "-t", str(threads),
+    ]
     flag = run_cmd(cmd, log=f"logs/porec-intersect.log")
     assert flag == 0, "Failed to execute command, please check log."
 
@@ -2743,7 +2854,7 @@ def hcr(fasta, paf, porectable, pairs, depth,
                     pairs = f"{path}/{prefix}.pairs.gz"
                     pairs_files.append(pairs)
                     if not Path(pairs).exists() or is_compressed_table_empty(pairs):
-                        cmd = ["cphasing-rs", "porec2pairs", porectable, contigsize,
+                        cmd = ["cphasing-rs", "concat2pairs", porectable, contigsize,
                         "-o", pairs, "-q", "0"]
                     
                         flag = run_cmd(cmd, log=f"logs/porec2pairs.log")
@@ -3204,7 +3315,7 @@ def alleles(fasta, output,
 
     """
     
-    from .alleles import PartigAllele
+    from .alleles import CPhasingRsAllele, merge_split_allele_table
     from .core import AlleleTable, ClusterTable
     from .utilities import is_file_changed, parse_split_contigs, xopen, read_fasta_yield
     from joblib import Parallel, delayed, parallel_backend
@@ -3224,100 +3335,21 @@ def alleles(fasta, output,
     #     whitelist = set([i.strip() for i in open(whitelist) if i.strip()])
     logger.debug(f"first_cluster: {first_cluster}, split: {split}")
     if not first_cluster and not split:
-        if trim_length > 0:
-            with open(f"{fasta}.trim.fasta", 'w') as out:
-                fa = read_fasta_yield(fasta)
-                for _id, seq in fa:
-                    if len(seq) > trim_length * 3:
-                        trimmed_seq = seq[trim_length: -trim_length]
-                    else:
-                        trimmed_seq = seq
-                    print(f">{_id}\n{trimmed_seq}", file=out)
-                        
-            trim_fasta = f"{fasta}.trim.fasta"
-        
-            pa = PartigAllele(trim_fasta, kmer_size, window_size, max_occurance, 
-                                min_cnt, minimum_similarity, diff_thres,
-                                filter_value=min_length, output=output, threads=threads)
-            pa.run()
-
-            if Path(trim_fasta).exists():
-                os.remove(trim_fasta)
-        else:
-            pa = PartigAllele(fasta, kmer_size, window_size, max_occurance,
-                                 min_cnt, minimum_similarity, diff_thres,
-                                    filter_value=min_length, output=output, threads=threads)
-            pa.run()
+        pa = CPhasingRsAllele(fasta, kmer_size, window_size, max_occurance,
+                            min_cnt, minimum_similarity, diff_thres,
+                            filter_value=min_length, output=output, threads=threads,
+                            trim_length=trim_length)
+        pa.run()
 
     elif split and not first_cluster:
         output_split = output.replace(".allele.table", ".split.allele.table")
-        pa = PartigAllele(fasta, kmer_size, window_size, max_occurance,
+        pa = CPhasingRsAllele(fasta, kmer_size, window_size, max_occurance,
                            min_cnt, minimum_similarity, diff_thres,
                             filter_value=min_length, output=output_split, threads=threads)
         pa.run()
 
-        ## parse split and merge
-        allele_df = AlleleTable(output_split, sort=False, fmt="allele2").data
-        if allele_df.empty:
-            logger.error(f"Couldn't load any allelic informatics, please check the `logs/{fasta_prefix}.alleles.core.log`")
-            return 
-        tmp_db = {}
-        
-        with open(output_split, 'r') as fp:
-            for line in fp:
-                if line.startswith("#"):
-                    line = line[1:]
-                    split_contig, split_contig_length, split_minimizer, split_unique_minimizer = line.strip().split(" ")
-
-                    contig, start, end = parse_split_contigs(split_contig)
-
-                    if contig not in tmp_db:
-                        tmp_db[contig] = [0, 0, 0]
-                    
-                    tmp_db[contig][0] += int(split_contig_length)
-                    tmp_db[contig][1] += int(split_minimizer)
-                    tmp_db[contig][2] += int(split_unique_minimizer)
-
-        
-        logger.info("Merging allele table from split contigs ...")
-
-        
-        with open(output, 'w') as out:
-            for contig in tmp_db:
-                print(f"#{contig} {tmp_db[contig][0]} {tmp_db[contig][1]} {tmp_db[contig][2]}", file=out)
-            # allele_df[1] = allele_df[1].str.rsplit("|", n=1, expand=True)[0]
-            # allele_df[2] = allele_df[2].str.rsplit("|", n=1, expand=True)[0]
-            # # allele_df = allele_df[(allele_df['mz1'] > 1000) & (allele_df['mz2'] > 1000)]
-            # max_idx = allele_df.groupby([1, 2, 'strand'], as_index=False).agg({'mz1': 'sum', 'mz2': 'sum',
-            #                                                                 'mzShared': 'sum', 'similarity': 'max',
-            #                                                                 })
-            # max_idx = max_idx.loc[max_idx.groupby([1,  2])['mzShared'].idxmax()]
-            # max_idx = max_idx.set_index([1, 2])['strand']
-            # allele_df = allele_df.groupby([1, 2]).agg(
-            #     {'mz1': 'sum', 'mz2': 'sum', 'mzShared': 'sum', 'similarity': 'max'}
-            # )
-            # allele_df = pd.concat([allele_df, max_idx], axis=1)
-            # allele_df.reset_index().reset_index().reset_index().to_csv(out, sep='\t', header=None, index=None)
-            allele_df[1] = allele_df[1].str.split("|", n=1).str[0]
-            allele_df[2] = allele_df[2].str.split("|", n=1).str[0]
-            # allele_df = allele_df[(allele_df['mz1'] > 1000) & (allele_df['mz2'] > 1000)]
-            
-            grouped = allele_df.groupby([1, 2, 'strand'], as_index=False).agg({
-                'mz1': 'sum', 'mz2': 'sum', 'mzShared': 'sum', 'similarity': 'max'
-            })
-            max_strand = (
-                grouped.sort_values('mzShared')
-                .drop_duplicates(subset=[1, 2], keep='last')
-                .set_index([1, 2])['strand']
-            )
-            allele_df = grouped.groupby([1, 2]).agg({
-                'mz1': 'sum', 'mz2': 'sum', 'mzShared': 'sum', 'similarity': 'max'
-            })
-            allele_df['strand'] = max_strand
-
-            allele_df.reset_index().reset_index().reset_index().to_csv(out, sep='\t', header=None, index=None)
-
-        logger.info(f"Merged allele table saved to `{output}`.")
+        if not merge_split_allele_table(output_split, output):
+            return
     else:
         ct = ClusterTable(first_cluster)
         fasta = Path(fasta).absolute()
@@ -3355,7 +3387,7 @@ def alleles(fasta, output,
         def func(fa, kmer_size, window_size, max_occurance, 
                     min_cnt, minimum_similarity, diff_thres,
                     min_length, output, threads):
-            pa = PartigAllele(fa, kmer_size, window_size, max_occurance, 
+            pa = CPhasingRsAllele(fa, kmer_size, window_size, max_occurance,
                             min_cnt, minimum_similarity, diff_thres,
                             min_length, output, threads)
             pa.run()
@@ -4350,8 +4382,9 @@ def hypergraph(contacts,
     '--first-cluster',
     'first_cluster',
     metavar="PATH",
-    help='Use the existing first cluster results to second round cluster. '
-    '[default: None]',
+    help='Use existing first-cluster results for the second clustering round; '
+         'sets -apf to 1.0 automatically. '
+         '[default: None]',
     default=None,
     show_default=True
 )
@@ -4721,7 +4754,12 @@ def hyperpartition(hypergraph,
     from .hypergraph import HyperExtractor, Extractor
     from .hyperpartition import HyperPartition
     from .algorithms.hypergraph import HyperEdges, merge_hyperedges, numpy_dec_hook
-    from .utilities import read_chrom_sizes, is_file_changed, binnify, determine_split_length
+    from .utilities import (
+        read_chrom_sizes,
+        needs_cache_rebuild,
+        binnify,
+        determine_split_length,
+    )
     
     assert not all([porec, pairs]), "confilct parameters, only support one type data"
 
@@ -4729,6 +4767,13 @@ def hyperpartition(hypergraph,
         allelic_positive_factor = float(allelic_positive_factor)
     except ValueError:
         allelic_positive_factor = allelic_positive_factor
+
+    if first_cluster:
+        if allelic_positive_factor != 1.0:
+            logger.info(
+                "Setting `-apf` to 1.0 because a first-cluster table was provided."
+            )
+        allelic_positive_factor = 1.0
 
     if edge_length != "None" and edge_length is not None and edge_length != "none" and edge_length != "0":
         if isinstance(edge_length, str):
@@ -4904,7 +4949,7 @@ def hyperpartition(hypergraph,
         split = False
 
     if porec:
-        if is_file_changed(hcr_bed) or is_file_changed(hypergraph) or not Path(hypergraph_path).exists():
+        if needs_cache_rebuild(hypergraph_path, hcr_bed, hypergraph):
             logger.info(f"Load raw hypergraph from porec table `{hypergraph}`")
             
             he = HyperExtractor(hypergraph, contig_idx, contigsizes.to_dict()['length'], 
@@ -4923,7 +4968,7 @@ def hyperpartition(hypergraph,
                                                 type=HyperEdges, dec_hook=numpy_dec_hook)
 
     elif pairs:
-        if is_file_changed(hcr_bed) or is_file_changed(hypergraph) or not Path(hypergraph_path).exists():
+        if needs_cache_rebuild(hypergraph_path, hcr_bed, hypergraph):
             logger.info(f"Load raw hypergraph from pairs file `{hypergraph}`")
             he = Extractor(hypergraph, contig_idx, contigsizes.to_dict()['length'], 
                            min_quality=min_quality1, hcr_bed=hcr_bed, edge_length=edge_length,
@@ -5082,7 +5127,10 @@ def hyperpartition(hypergraph,
                             collapsed_contigs_df,
                             threshold, 
                             max_round, 
-                            threads, 
+                            threads,
+                            pairwise_filter_projection=(
+                                porec and POREC_PAIRWISE_FILTER_PROJECTION
+                            ),
                             )
     
   
@@ -5360,6 +5408,13 @@ def from_depth(depth, cn_offset, main_peak):
     show_default=True
 )
 @click.option(
+    "--use-cn",
+    is_flag=True,
+    default=False,
+    help="Use optional PQS/cn.info copy numbers for collapsed rescue without "
+         "rescaling hypergraph signal.",
+)
+@click.option(
     '-cb',
     '--cn-offset',
     help="Copy number offset of collapsed contigs, default to 0.25, which means the contigs with copy number more than 1.75 will be considered as collapsed contigs in diploid genome.",
@@ -5372,7 +5427,7 @@ def from_depth(depth, cn_offset, main_peak):
     '-t',
     '--threads',
     help='Number of threads.',
-    type=int,
+    type=click.IntRange(min=1),
     default=1,
     metavar='INT',
     show_default=True,
@@ -5382,7 +5437,7 @@ def rescue(hypergraph, contigsizes, clustertable,
                     min_quality, alleletable, allelic_similarity,
                     min_contacts, min_weight, min_cis_weight, 
                     only_rescue_unplaced, disable_conflict_check,
-                    cn_offset, threads):
+                    use_cn, cn_offset, threads):
     """
 
     """
@@ -5391,7 +5446,8 @@ def rescue(hypergraph, contigsizes, clustertable,
     from .core import AlleleTable, ClusterTable 
     from .algorithms.hypergraph import HyperEdges, HyperGraph, numpy_dec_hook
     from .hypergraph import HyperExtractor, Extractor
-    from .utilities import read_chrom_sizes, is_file_changed
+    from .pqs import PQS
+    from .utilities import read_chrom_sizes, needs_cache_rebuild
     contigsizes = read_chrom_sizes(contigsizes)
     if contigsizes.empty:
         logger.error("The contigsizes file is empty. please input correct file")
@@ -5401,20 +5457,25 @@ def rescue(hypergraph, contigsizes, clustertable,
 
     contig_idx = defaultdict(None, dict(zip(contigs, range(len(contigs)))))
 
-    hypergraph_path = f"{Path(hypergraph).stem}.q{min_quality}.hg"
+    hypergraph_path = (
+        f"{Path(hypergraph).stem}.q{min_quality}"
+        ".hg"
+    )
+    cn_info = Path(hypergraph) / "cn.info"
+    copy_numbers = PQS(path=hypergraph)._load_cn_info() if use_cn else {}
     if porec:
-        if is_file_changed(hypergraph) or not Path(hypergraph_path).exists():
+        if needs_cache_rebuild(hypergraph_path, hypergraph):
             logger.info(f"Load raw hypergraph from porec table `{hypergraph}`")
             
             he = HyperExtractor(hypergraph, contig_idx, contigsizes.to_dict()['length'], 
-                                min_quality=min_quality,threads=threads)
+                                min_quality=min_quality, threads=threads)
             hypergraph = he.edges
         else:
             hypergraph = msgspec.msgpack.decode(open(hypergraph_path, 'rb').read(), 
                                                 type=HyperEdges, dec_hook=numpy_dec_hook)
 
     elif pairs:
-        if is_file_changed(hypergraph) or not Path(hypergraph_path).exists():
+        if needs_cache_rebuild(hypergraph_path, hypergraph):
             logger.info(f"Load raw hypergraph from pairs file `{hypergraph}`")
             he = Extractor(hypergraph, contig_idx, contigsizes.to_dict()['length'], 
                            min_quality=min_quality, threads=threads)
@@ -5445,6 +5506,16 @@ def rescue(hypergraph, contigsizes, clustertable,
     collapsed_contigs = pd.read_csv(collapsed_contigs, sep='\t', index_col=0, header=None,
                                         names=["contig", "depth", "CN"])
     collapsed_contigs['CN'] = pd.to_numeric(collapsed_contigs['CN'], errors='coerce')
+    if copy_numbers:
+        collapsed_contigs['CN'] = [
+            copy_numbers.get(contig, cn)
+            for contig, cn in collapsed_contigs['CN'].items()
+        ]
+        logger.info(
+            "Loaded copy numbers for %d collapsed contig(s) from %s.",
+            sum(contig in copy_numbers for contig in collapsed_contigs.index),
+            cn_info,
+        )
     
     collapsed_contigs['CN'] = round(collapsed_contigs['CN'] - cn_offset, 0)
     
@@ -5462,6 +5533,7 @@ def rescue(hypergraph, contigsizes, clustertable,
         min_cis_weight=min_cis_weight,
         only_unplaced_rescue=only_rescue_unplaced,
         disable_conflict_check=disable_conflict_check,
+        threads=threads,
     )
     cr.filter_hypergraph()
     cr.rescue()
@@ -5540,7 +5612,7 @@ def pairs_dup(pairs, collapsed_contigs, output):
     "--split-contacts",
     "split_contacts",
     metavar="SPLIT_CONTACTS",
-    help="Split contacts from `cphasing-rs pairs2clm`, only used in `precision` or `fast` mode.",
+    help="Split contacts from `cphasing-rs pairs2clm`, used for contact-based scaffold ordering.",
     type=click.Path(exists=True),
     default=None,
     show_default=True
@@ -5648,10 +5720,45 @@ def fasta_dup(fasta, collapsed_list, output):
     "--split-contacts",
     "split_contacts",
     metavar="SPLIT_CONTACTS",
-    help="Split contacts from `cphasing-rs pairs2clm`, only used in `precision` or `fast` mode.",
+    help="Split contacts from `cphasing-rs pairs2clm`; required by precision, fast, haphic, and haphic_fast.",
     type=click.Path(exists=True),
     default=None,
     show_default=True
+)
+@click.option(
+    "--gfa",
+    "gfa_file",
+    metavar="GFA",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Contract unambiguous GFA blocks before contact-based scaffolding.",
+)
+@click.option(
+    "--gfa-min-contact-count",
+    type=click.IntRange(min=0),
+    default=5,
+    show_default=True,
+    help="Minimum split-contact count required to contract a GFA link.",
+)
+@click.option(
+    "--gfa-chimeric-bed",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Corrected-contig BED used to update GFA segment names before contraction.",
+)
+@click.option(
+    "--gfa-min-best-buddy",
+    type=click.FloatRange(min=0.0),
+    default=1.2,
+    show_default=True,
+    help="Minimum contact best-buddy ratio required to contract a GFA link.",
+)
+@click.option(
+    "--gfa-redundant-percent",
+    type=click.FloatRange(min=0.0, max=100.0),
+    default=100.0,
+    show_default=True,
+    help="Remove unitigs whose GFA overlap coverage reaches this percentage.",
 )
 @click.option(
     "-a",
@@ -5686,20 +5793,30 @@ def fasta_dup(fasta, collapsed_list, output):
     "--scaffolding-method",
     "method",
     metavar="STR",
-    help="The method of scaffolding, `['precision', 'cphasing', 'allhic', 'fast']`. "
-    "precision: haphic_fastsort + allhic, which will quicker than allhic only. "
+    help="Scaffolding method: precision uses cphasing-rs end-hierarchical + GA; "
+    "fast uses the same initializer without GA; haphic uses HapHiC fastsort + "
+    "ALLHiC optimize; haphic_fast uses HapHiC fastsort only; cphasing retains "
+    "native cphasing-rs optimization. "
     "It is worth noting that `allhic` in `C-Phasing` is parameterized to "
     "achieve better results than the previous version",
     default="precision",
-    type=click.Choice(["precision", "cphasing", "allhic", "fast", "haphic_fast"]),
+    type=click.Choice(["precision", "fast", "haphic", "haphic_fast", "cphasing", "allhic"]),
     show_default=True
 )
 @click.option(
     "--allhic-path",
     "allhic_path",
     default="allhic",
-    help="Path of the allhic executable, only used when method is `allhic` or `precision`.",
+    help="Path of the ALLHiC executable, used by allhic and haphic methods.",
     show_default=True,
+)
+@click.option(
+    "--precision-optimizer",
+    type=click.Choice(["allhic", "cphasing"]),
+    default="cphasing",
+    show_default=True,
+    help="Deprecated compatibility option; haphic now always uses ALLHiC.",
+    hidden=True,
 )
 @click.option(
     "--ref-guided-paf",
@@ -5757,28 +5874,28 @@ def fasta_dup(fasta, collapsed_list, output):
 )
 @click.option(
     '--seed',
-    help="Random seed for ALLHiC GA.",
+    help="Random seed for the ordering GA.",
     type=int,
     default=42,
     show_default=True
 )
 @click.option(
     '--npop',
-    help="Population size for ALLHiC GA.",
+    help="Population size for the ordering GA.",
     type=int,
     default=100,
     show_default=True
 )
 @click.option(
     '--ngen',
-    help="Number of generations for ALLHiC GA.",
+    help="Number of generations for the ordering GA.",
     type=int,
     default=5000,
     show_default=True
 )
 @click.option(
     '--mutpb',
-    help="Mutation probability for ALLHiC GA.",
+    help="Mutation probability for the ordering GA.",
     type=float,
     default=0.2,
     show_default=True
@@ -5786,19 +5903,16 @@ def fasta_dup(fasta, collapsed_list, output):
 @click.option(
     '--logDist',
     'logdist',
-    help="Use log of distance in evaluation score for ALLHiC.",
+    help="Use log of distance in the ordering objective.",
     is_flag=True,
     default=False,
     show_default=True
 )
 @click.option(
-    '-t',
-    '--threads',
-    help='Number of threads.',
-    type=int,
-    default=8,
-    metavar='INT',
+    '--backbone/--no-backbone',
+    default=True,
     show_default=True,
+    help="Enable high-confidence path-block initialization for cphasing-rs optimization.",
 )
 @click.option(
     '-t',
@@ -5819,12 +5933,18 @@ def fasta_dup(fasta, collapsed_list, output):
 #     metavar="OUTPUT_SCORE_PATH",
 # )
 def scaffolding(clustertable, count_re, clm, 
-                split_contacts, 
+                split_contacts,
+                gfa_file,
+                gfa_min_contact_count,
+                gfa_chimeric_bed,
+                gfa_min_best_buddy,
+                gfa_redundant_percent,
                 allele_table,
                 fasta,
                 corrected,
                 method,
                 allhic_path,
+                precision_optimizer,
                 ref_guided_paf,
                 ref_guided_min_mapq,
                 ref_guided_min_identity,
@@ -5837,6 +5957,7 @@ def scaffolding(clustertable, count_re, clm,
                 ngen,
                 mutpb,
                 logdist,
+                backbone,
                 threads):
     """
     Ordering and orientation the contigs (a: sf).
@@ -5854,24 +5975,90 @@ def scaffolding(clustertable, count_re, clm,
         logger.error("The clm (-c) and split_contacts (-sc) not be specified, please specify one of them.")
         sys.exit(-1)
     
-    if clm is None and (method == "precision" or method == "allhic"):
-        logger.warning("The clm file not be specified, change the method to `cphasing`.")
-        method = "cphasing"
+    if clm is None and method in ("precision", "fast", "haphic", "allhic", "cphasing"):
+        raise click.UsageError(f"--clm is required when --method {method}")
     
 
-    if split_contacts is None and (method == "precision" or method == "fast" or method == "cphasing"):
-        logger.warning("The split contacts not be specified, change the method to `allhic`.")
-        method = "allhic"
+    if split_contacts is None and method in ("precision", "fast", "haphic", "haphic_fast"):
+        raise click.UsageError(
+            f"--split-contacts is required when --method {method}"
+        )
+
+    precision_optimizer_source = click.get_current_context().get_parameter_source(
+        "precision_optimizer"
+    )
+    if precision_optimizer_source is ParameterSource.COMMANDLINE:
+        logger.warning(
+            "--precision-optimizer is deprecated and ignored; "
+            "--method haphic always uses ALLHiC"
+        )
 
     if fasta is None:
         logger.warning("Will not generate the agp file, because the fasta not be specified")                               
 
-    if ref_guided_paf and method == "cphasing":
-        raise click.UsageError(
-            "--ref-guided-paf is supported by precision, allhic, and fast methods"
-        )
+    gfa_processor = None
+    original_fasta = fasta
+    if gfa_file:
+        if method not in ("fast", "haphic", "haphic_fast", "precision", "allhic", "cphasing"):
+            raise click.UsageError(
+                "--gfa block contraction is supported by precision, fast, haphic, "
+                "haphic_fast, allhic, and cphasing methods"
+            )
+        if split_contacts is None:
+            raise click.UsageError("--gfa requires --split-contacts")
+        from .gfa_scaffolding import GfaScaffoldingPreprocessor
 
-    if method == "allhic":
+        gfa_processor = GfaScaffoldingPreprocessor(
+            gfa_file,
+            clustertable,
+            count_re,
+            split_contacts,
+            clm=clm if method in ("precision", "fast", "haphic", "allhic", "cphasing") else None,
+            chimeric_bed=gfa_chimeric_bed,
+            output_dir=Path("logs") / "gfa_scaffolding",
+            min_contact_count=gfa_min_contact_count,
+            min_best_buddy=gfa_min_best_buddy,
+            redundant_percent=gfa_redundant_percent,
+            threads=threads,
+        )
+        prepared = gfa_processor.prepare()
+        clustertable = prepared.cluster_table
+        count_re = prepared.count_re
+        split_contacts = prepared.split_contacts
+        if method in ("precision", "fast", "haphic", "allhic", "cphasing"):
+            clm = prepared.clm
+        if ref_guided_paf and method == "allhic":
+            logger.warning(
+                "Ignoring --ref-guided-paf for GFA+ALLHiC; remapped contacts "
+                "initialize the tour."
+            )
+            ref_guided_paf = None
+        elif ref_guided_paf:
+            ref_guided_paf = gfa_processor.remap_reference_paf(
+                ref_guided_paf
+            )
+        # Proxy block identifiers do not exist in the original FASTA.  Tours
+        # are expanded to original unitig AGP records after optimization.
+        fasta = None
+
+    if method == "allhic" and gfa_processor is not None:
+        # For contracted GFA blocks, initialize the tour with the remapped
+        # contacts, then let ALLHiC resume from that ordering.  This uses the
+        # same mature contact sorter as precision mode while preserving the
+        # user's explicit ALLHiC optimization request.
+        hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
+                                ref_guided_paf=ref_guided_paf,
+                                ref_guided_min_mapq=ref_guided_min_mapq,
+                                ref_guided_min_identity=ref_guided_min_identity,
+                                corrected=corrected,
+                                allele_table=allele_table, keep_temp=keep_temp,
+                                allhic_path=allhic_path,
+                                enable_haplotype_cluster=enable_haplotype_cluster,
+                                fasta=fasta, output=output,
+                                disable_output_fasta=disable_output_fasta, threads=threads,
+                                seed=seed, npop=npop, ngen=ngen, mutpb=mutpb, logDist=logdist)
+        hs.run()
+    elif method == "allhic":
         ao = AllhicOptimize(clustertable, count_re, clm,
                                 ref_guided_paf=ref_guided_paf,
                                 ref_guided_min_mapq=ref_guided_min_mapq,
@@ -5884,26 +6071,59 @@ def scaffolding(clustertable, count_re, clm,
         ao.run()
     elif method == "precision":
         assert split_contacts is not None, "split_contacts file must specified by `-sc` parameters"
-        hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
+        co = CPhasingOptimize(clustertable, count_re, clm,
                                 ref_guided_paf=ref_guided_paf,
                                 ref_guided_min_mapq=ref_guided_min_mapq,
                                 ref_guided_min_identity=ref_guided_min_identity,
-                                corrected=corrected,
                                 allele_table=allele_table, keep_temp=keep_temp,
-                                allhic_path=allhic_path, 
+                                corrected=corrected,
                                 enable_haplotype_cluster=enable_haplotype_cluster,
                                 fasta=fasta, output=output, 
                                 disable_output_fasta=disable_output_fasta, threads=threads,
-                                seed=seed, npop=npop, ngen=ngen, mutpb=mutpb, logDist=logdist)
-        hs.run()
+                                seed=seed, npop=npop, ngen=ngen, mutpb=mutpb,
+                                logDist=logdist, backbone=backbone,
+                                split_contacts=split_contacts,
+                                initializer="end-hierarchical", skip_ga=False)
+        co.run()
+    elif method == "fast":
+        co = CPhasingOptimize(clustertable, count_re, clm,
+                                ref_guided_paf=ref_guided_paf,
+                                ref_guided_min_mapq=ref_guided_min_mapq,
+                                ref_guided_min_identity=ref_guided_min_identity,
+                                allele_table=allele_table, corrected=corrected,
+                                enable_haplotype_cluster=enable_haplotype_cluster,
+                                fasta=fasta, keep_temp=keep_temp, output=output,
+                                disable_output_fasta=disable_output_fasta, threads=threads,
+                                seed=seed, npop=npop, ngen=ngen, mutpb=mutpb,
+                                logDist=logdist, backbone=backbone,
+                                split_contacts=split_contacts,
+                                initializer="end-hierarchical", skip_ga=True)
+        co.run()
     elif method == "cphasing":
-        assert split_contacts is not None, "split_contacts file must specified by `-sc` parameters"
-        co = CPhasingOptimize(clustertable, count_re, split_contacts, allele_table=allele_table, corrected=corrected,
+        co = CPhasingOptimize(clustertable, count_re, clm,
+                                ref_guided_paf=ref_guided_paf,
+                                ref_guided_min_mapq=ref_guided_min_mapq,
+                                ref_guided_min_identity=ref_guided_min_identity,
+                                allele_table=allele_table, corrected=corrected,
                                 enable_haplotype_cluster=enable_haplotype_cluster,
                                 fasta=fasta, keep_temp=keep_temp, output=output, 
-                                disable_output_fasta=disable_output_fasta, threads=threads)
+                                disable_output_fasta=disable_output_fasta, threads=threads,
+                                seed=seed, npop=npop, ngen=ngen, mutpb=mutpb,
+                                logDist=logdist, backbone=backbone)
         co.run()
-    else:
+    elif method == "haphic":
+        hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
+                        ref_guided_paf=ref_guided_paf,
+                        ref_guided_min_mapq=ref_guided_min_mapq,
+                        ref_guided_min_identity=ref_guided_min_identity,
+                        enable_haplotype_cluster=enable_haplotype_cluster,
+                        keep_temp=keep_temp, skip_allhic=False, corrected=corrected,
+                        allele_table=allele_table, fasta=fasta, output=output,
+                        allhic_path=allhic_path, precision_optimizer="allhic",
+                        disable_output_fasta=disable_output_fasta, threads=threads,
+                        seed=seed, npop=npop, ngen=ngen, mutpb=mutpb, logDist=logdist)
+        hs.run()
+    elif method == "haphic_fast":
         assert split_contacts is not None, "split_contacts file must specified by `-sc` parameters"
         hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
                         ref_guided_paf=ref_guided_paf,
@@ -5915,14 +6135,46 @@ def scaffolding(clustertable, count_re, clm,
                         disable_output_fasta=disable_output_fasta, threads=threads)
         hs.run()
 
+    if gfa_processor is not None and original_fasta is not None:
+        expected_tours = [
+            Path(f"{group}.tour") for group in gfa_processor.prepared_clusters
+        ]
+        missing_tours = [str(path) for path in expected_tours if not path.exists()]
+        if missing_tours:
+            raise RuntimeError(
+                "Missing GFA-block scaffold tours: " + ", ".join(missing_tours[:5])
+            )
+        output_path = Path(output)
+        gfa_output_agp = str(
+            output_path.with_name(f"{output_path.stem}.corrected.agp")
+            if corrected else output_path
+        )
+        gfa_processor.write_expanded_agp(expected_tours, gfa_output_agp)
+        if not disable_output_fasta:
+            from .agp import agp2fasta
+
+            agp2fasta(
+                gfa_output_agp,
+                original_fasta,
+                f"{output.replace('.agp', '')}.asm.fasta",
+                threads=threads,
+            )
+        if not keep_temp:
+            for tour_path in expected_tours:
+                tour_path.unlink()
+            gfa_processor.cleanup_intermediates()
+
     if corrected:
-        output_agp = f"{Path(output).stem}.corrected.agp"
+        output_path = Path(output)
+        output_agp = str(
+            output_path.with_name(f"{output_path.stem}.corrected.agp")
+        )
     else:
         output_agp = output
     if Path(output_agp).exists():
         try:
             statagp.main(args=[
-                        output,
+                        output_agp,
                         "-o",
                         f"{output_agp}.stat"],
                         prog_name='statagp')
@@ -6324,7 +6576,7 @@ def paf2depth(paf, contigsizes, min_mapq, window, step, output):
     flag = run_cmd(cmd)
     assert flag == 0, "Failed to execute command, please check log."
 
-@cli.command(cls=RichCommand, short_help="Convert paf to porec table.")
+@cli.command(name="paf2concat", cls=RichCommand, short_help="Convert PAF to a concatemer table.")
 @click.argument(
     "paf",
     metavar="INPUT_PAF_PATH",
@@ -6399,11 +6651,11 @@ def paf2porec(paf, bed, min_quality,
               max_edge,
               max_order, output):
     if not bed:
-        cmd = ["cphasing-rs", "paf2porec",  "-p", str(min_identity), "-M", str(max_order),
+        cmd = ["cphasing-rs", "paf2concat",  "-p", str(min_identity), "-M", str(max_order),
                 "-q", str(min_quality), "-l", str(min_length),  paf, 
                 "-e", str(max_edge), "-o", output]
     else:
-        cmd = ["cphasing-rs", "paf2porec",  "-p", str(min_identity), "-b",  bed, 
+        cmd = ["cphasing-rs", "paf2concat",  "-p", str(min_identity), "-b",  bed, 
                "-M", str(max_order), "-q", str(min_quality), "-l", str(min_length), 
                "-e", str(max_edge), "-o", output]
 
@@ -6411,7 +6663,7 @@ def paf2porec(paf, bed, min_quality,
     assert flag == 0, "Failed to execute command, please check log."
 
 
-@cli.command(cls=RichCommand, short_help="Merge multiple porec tables.")
+@cli.command(name="concat-merge", cls=RichCommand, short_help="Merge multiple concatemer tables.")
 @click.argument(
     "porec",
     metavar="INPUT_POREC_PATH",
@@ -6431,21 +6683,21 @@ def porec_merge(porec, output):
     """
     Merge multiple porec tables.
 
-        INPUT_POREC_PATH: The porec table generated from `cphasing-rs paf2porec`.
+        INPUT_POREC_PATH: The concatemer table generated from `cphasing-rs paf2concat`.
 
     """
     import shutil
     if len(porec) == 1:
         logger.warning("Only one porec table, skip merge.")
         shutil.copy(porec[0], output)
-    cmd = ["cphasing-rs", "porec-merge", *porec, "-o", output]
+    cmd = ["cphasing-rs", "concat-merge", *porec, "-o", output]
 
     flag = run_cmd(cmd)
     assert flag == 0, "Failed to execute command, please check log."
 
 
 
-@cli.command(cls=RichCommand, short_help="Convert porec table to pairs. ")
+@cli.command(name="concat2pairs", cls=RichCommand, short_help="Convert concatemer table to pairs. ")
 @click.argument(
     "porec",
     metavar="INPUT_POREC_PATH",
@@ -6494,7 +6746,7 @@ def porec_merge(porec, output):
 def porec2pairs(porec, min_mapq, 
                 min_order, max_order,
                 contigsizes, output):
-    cmd = ["cphasing-rs", "porec2pairs", porec, contigsizes, "-q", str(min_mapq),
+    cmd = ["cphasing-rs", "concat2pairs", porec, contigsizes, "-q", str(min_mapq),
            "--min-order", str(min_order), "--max-order", str(max_order), "-o", output]
 
     flag = run_cmd(cmd)
@@ -6781,7 +7033,7 @@ def pqs2clm(pqs, min_mapq, output, threads):
         while pairs_prefix.suffix in {".gz", ".pqs", ".pairs"}:
             pairs_prefix = pairs_prefix.with_suffix("")
 
-        output = f"{pairs_prefix}.q{min_mapq}.clm.gz"
+        output = f"{pairs_prefix}.q{min_mapq}.clmb"
 
     chunks = p.read(min_mapq=min_mapq, return_as='files')
 
@@ -7197,10 +7449,18 @@ def pairs_merge(pairs, output):
     hidden=True
 )
 @click.option(
-    '--low-memory',
-    help="Reduce memory usage.",
+    '--low-memory/--no-low-memory',
+    help=(
+        "Force low-memory or fast mode. If omitted, select automatically "
+        "from the input and available memory."
+    ),
+    default=None,
+)
+@click.option(
+    '--use-cn',
     is_flag=True,
     default=False,
+    help="Use optional PAIRS/cn.info copy numbers for pairs.pqs input.",
 )
 @click.option(
     '-cs',
@@ -7222,7 +7482,7 @@ def pairs_merge(pairs, output):
 )
 def pairs2cool(pairs, chromsize, outcool,
                binsize, min_mapq, fofn, 
-               low_memory, chunksize, threads):
+               low_memory, use_cn, chunksize, threads):
     """
     Convert pairs file into a specified resolution cool file.
 
@@ -7234,7 +7494,9 @@ def pairs2cool(pairs, chromsize, outcool,
     """
     from subprocess import PIPE, Popen
     from cooler.cli.cload import pairs as cload_pairs
+    import cooler
     from .core import Pairs2
+    from .utilities import adaptive_cooler_storage
     from .pqs import PQS
     
 
@@ -7244,35 +7506,31 @@ def pairs2cool(pairs, chromsize, outcool,
     logger.info(f"Load pairs: `{pairs}`.")
     logger.info(f"Matrix's bin size: {to_humanized2(binsize)}")
     
-    if not low_memory:
-        available_memory = psutil.virtual_memory().available / 1024 / 1024 / 1024
-        if Path(pairs).is_dir():
-            q = 1 if min_mapq > 0 else 0
-            pairs_size = humanized2numeric(os.popen(f"du -sh {pairs}/q{q}").read().split()[0])
-            pairs_size = pairs_size / 1024 / 1024 / 1024
-            if pairs_size * 10 > available_memory:
-                logger.warning(f"Memory usage is too high, use low memory mode.")
-                low_memory = True
-        else:
-            pairs_size = op.getsize(pairs) / 1024 / 1024 / 1024
-
-            if pairs_size * 20 > available_memory:
-                logger.warning(f"Memory usage is too high, use low memory mode.")
-                low_memory = True
+    low_memory = select_pairs2cool_low_memory(
+        pairs,
+        chromsize,
+        binsize,
+        min_mapq,
+        requested=low_memory,
+        fofn=fofn,
+    )
     
     if Path(pairs).is_dir():
         p = PQS(pairs, threads=threads)
         p.init_read()
-        if low_memory:
+        if low_memory and not use_cn:
             chunks = p.read(min_mapq=min_mapq,)   
             p.to_cool(chunks, outcool, binsize=binsize, 
-                    min_mapq=min_mapq, low_memory=low_memory)
+                    min_mapq=min_mapq, low_memory=low_memory, use_cn=use_cn)
         
         else:
             chunks = p.read(min_mapq=min_mapq, return_as='files')   
             p.to_cool(chunks, outcool, binsize=binsize, 
-                    min_mapq=min_mapq)
+                    min_mapq=min_mapq, use_cn=use_cn)
         return
+
+    if use_cn:
+        raise click.UsageError("--use-cn is only supported for pairs.pqs input")
     
     if not low_memory:
         p = Pairs2(pairs, min_mapq=min_mapq, threads=threads, chunksize=chunksize)
@@ -7296,37 +7554,56 @@ def pairs2cool(pairs, chromsize, outcool,
             os.remove(f'temp1.{pid}.pairs')
         pairs = f'temp.{pid}.pairs'
 
+    chromsizes = cooler.read_chromsizes(chromsize, all_names=True)
+    bins = cooler.binnify(chromsizes, binsize)
+
+    def run_cload(pairs_path):
+        with adaptive_cooler_storage(bins) as storage_dtypes:
+            logger.info(
+                "Cooler storage dtypes: bin IDs=%s, coordinates=%s",
+                storage_dtypes["bin_id"].name,
+                storage_dtypes["coordinate"].name,
+            )
+            cload_pairs.main(
+                args=[
+                    f"{chromsize}:{binsize}",
+                    pairs_path,
+                    outcool,
+                    "-c1", "2",
+                    "-p1", "3",
+                    "-c2", "4",
+                    "-p2", "5",
+                ],
+                prog_name="cload",
+                standalone_mode=False,
+            )
+
     if min_mapq == 0:
-        try:
-            cload_pairs.main(args=[
-                            f"{chromsize}:{binsize}",
-                            pairs, 
-                            outcool, 
-                            "-c1", 2,
-                            "-p1", 3,
-                            "-c2", 4,
-                            "-p2", 5],
-                            prog_name='cload')
-        except SystemExit as e:
-            exc_info = sys.exc_info()
-            exit_code = e.code
-            if exit_code is None:
-                exit_code = 0
-            
-            if exit_code != 0:
-                raise e
+        run_cload(pairs)
     else:
         logger.info(f"Only load pair that minimum quality >= {min_mapq}.")
-        cmd1 = ["cphasing-rs", "pairs-filter", 
-                pairs, "-q", f"{min_mapq}", "2>", "logs/pairs-filter.log"]
-        
-        cmd2 = ["cooler", "cload", "pairs", 
-                f"{chromsize}:{binsize}", 
-                "-", outcool, 
-                "-c1", "2", "-c2", "4",
-                "-p1", "3", "-p2", "5", "2>", "logs/pairs2cool.log"]
-        
-        os.system(f"{' '.join(cmd1)} | {' '.join(cmd2)}")
+        cmd = ["cphasing-rs", "pairs-filter", pairs, "-q", str(min_mapq)]
+        with open("logs/pairs-filter.log", "w") as filter_log:
+            process = Popen(
+                cmd,
+                stdout=PIPE,
+                stderr=filter_log,
+                text=True,
+            )
+            original_stdin = sys.stdin
+            sys.stdin = process.stdout
+            try:
+                run_cload("-")
+            finally:
+                sys.stdin = original_stdin
+                if process.stdout is not None:
+                    process.stdout.close()
+                exit_code = process.wait()
+
+            if exit_code != 0:
+                raise click.ClickException(
+                    "cphasing-rs pairs-filter failed; see logs/pairs-filter.log"
+                )
 
         
     logger.info(f'Output binning contact matrix into `{outcool}`')
@@ -7487,6 +7764,13 @@ def dotplot(
     '--agp',
     metavar='AGP',
     type=click.Path(exists=True)
+)
+@click.option(
+    '--auto-copy/--no-auto-copy',
+    default=True,
+    show_default=True,
+    help='Detect repeated AGP components and distribute their contact signal '
+         'evenly across copies.',
 )
 # @click.option(
 #     '--factor',
@@ -7811,7 +8095,7 @@ def dotplot(
     help="""
     Width of border between haplotypes, effective when `--add-hap-border` is set.
     """,
-    default=0.8,
+    default=0.5,
     type=float,
     show_default=True
 )
@@ -7962,6 +8246,7 @@ def dotplot(
 )
 def plot(matrix, 
             agp, 
+            auto_copy,
             binsize,
             no_adjust, 
             only_adjust, 
@@ -8102,9 +8387,12 @@ def plot(matrix,
     if not only_plot:
         if not no_adjust:
             if not no_coarsen:
-                matrix = adjust_matrix(matrix, agp, threads=threads, coarsen_factor=factor)
+                matrix = adjust_matrix(
+                    matrix, agp, threads=threads, coarsen_factor=factor,
+                    auto_copy=auto_copy)
             else:
-                matrix = adjust_matrix(matrix, agp, threads=threads)
+                matrix = adjust_matrix(
+                    matrix, agp, threads=threads, auto_copy=auto_copy)
 
         if only_adjust:
             sys.exit()
@@ -8742,6 +9030,149 @@ def scaf_eval(truth_agp, test_agp):
 @click.pass_context
 def utils(ctx):
     pass
+
+
+@utils.command(
+    "standardize-agp",
+    cls=RichCommand,
+    short_help="Assign canonical chromosome and haplotype names to an AGP.",
+    epilog=__epilog__,
+    no_args_is_help=True,
+)
+@click.argument(
+    "input_agp",
+    metavar="AGP",
+    type=click.Path(exists=True, dir_okay=False),
+)
+@click.option(
+    "-n",
+    "--groups",
+    "group_spec",
+    metavar="CHROMOSOMES:PLOIDY",
+    required=True,
+    help="Chromosome and ploidy specification used for canonical names.",
+)
+@click.option(
+    "-o",
+    "--output",
+    metavar="OUTPUT_AGP",
+    default="groups.standardized.agp",
+    show_default=True,
+)
+@click.option(
+    "--use-input-order",
+    is_flag=True,
+    help="Assign canonical names in the existing AGP object order.",
+)
+def standardize_agp(input_agp, group_spec, output, use_input_order):
+    """Standardize scaffold names without reference alignment."""
+    from .pipeline.pipeline import _run_standard_agp_rename
+
+    output_path = Path(output).absolute()
+    _run_standard_agp_rename(
+        input_agp=input_agp,
+        workdir=output_path.parent,
+        n=group_spec,
+        use_input_order=use_input_order,
+        output=output_path,
+    )
+
+
+@utils.command(
+    "orient-agp",
+    cls=RichCommand,
+    short_help="Orient and order AGP groups using a monoploid reference.",
+    epilog=__epilog__,
+    no_args_is_help=True,
+)
+@click.argument(
+    "input_agp",
+    metavar="AGP",
+    type=click.Path(exists=True, dir_okay=False),
+)
+@click.option(
+    "-r", "--ref", required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    metavar="REFERENCE_FASTA",
+)
+@click.option(
+    "-f", "--fasta", required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    metavar="DRAFT_FASTA",
+)
+@click.option(
+    "--aligner",
+    type=click.Choice(["minimap2", "minigraph", "wfmash"]),
+    default="minigraph",
+    show_default=True,
+)
+@click.option(
+    "--shared-paf",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Reuse an existing contig-to-reference alignment.",
+)
+@click.option("--min-mapq", type=click.IntRange(min=0), default=1, show_default=True)
+@click.option(
+    "--min-identity",
+    type=click.FloatRange(min=0.0, max=1.0),
+    default=0.90,
+    show_default=True,
+)
+@click.option("-t", "--threads", type=int, default=4, show_default=True)
+@click.option("--force", is_flag=True, help="Regenerate the reference alignment.")
+@click.option(
+    "-o", "--output",
+    default="groups.reference.oriented.agp",
+    show_default=True,
+    metavar="OUTPUT_AGP",
+)
+def orient_agp(
+    input_agp,
+    ref,
+    fasta,
+    aligner,
+    shared_paf,
+    min_mapq,
+    min_identity,
+    threads,
+    force,
+    output,
+):
+    """Orient/order groups without adopting reference chromosome names."""
+    from .pipeline.pipeline import _run_mono_agp_orientation
+
+    output_path = Path(output).absolute()
+    _run_mono_agp_orientation(
+        ref=ref,
+        fasta=fasta,
+        input_agp=input_agp,
+        workdir=output_path.parent,
+        aligner=aligner,
+        force=force,
+        threads=threads,
+        shared_paf=shared_paf,
+        min_mapq=min_mapq,
+        min_identity=min_identity,
+        output=output_path,
+    )
+
+
+@utils.command(
+    "organize-scaffolding",
+    cls=RichCommand,
+    short_help="Move step-4 intermediate files into the intermediate directory.",
+)
+@click.argument(
+    "workdir",
+    metavar="SCAFFOLDING_DIR",
+    type=click.Path(exists=True, file_okay=False),
+    default=".",
+)
+def organize_scaffolding(workdir):
+    """Keep only public results and reproducibility files at step-4 top level."""
+    from .pipeline.pipeline import _organize_scaffolding_outputs
+
+    _organize_scaffolding_outputs(workdir)
 
 @utils.command(cls=RichCommand, short_help='Convert agp to assembly file.', epilog=__epilog__, no_args_is_help=True, )
 @click.argument(
@@ -9960,4 +10391,7 @@ ALIASES = {
     "sort-chroms": sort_chromosomes,
     "evaluate": evaluator,
     "collapsed": collapse,
+    "paf2porec": paf2porec,
+    "porec-merge": porec_merge,
+    "porec2pairs": porec2pairs,
 }

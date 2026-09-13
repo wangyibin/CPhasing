@@ -1,3 +1,5 @@
+# Default linux-64 dependencies from pixi.toml.
+# On linux-aarch64 use Pixi; sparse_dot_mkl is linux-64 only.
 name: cphasing
 channels:
 - conda-forge
@@ -55,7 +57,7 @@ dependencies:
 - minigraph >=0.21,<0.22
 - xopen >=2.0.2,<3
 - plotnine >=0.15.3,<0.16
-- minibwa >=0.1,<0.2
+- minibwa >=0.1,<0.4
 - pip >=26.1.2,<27
 - setuptools >=80.10.1,<81
 - sparse_dot_mkl >=0.9.10,<0.10

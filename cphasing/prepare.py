@@ -45,7 +45,7 @@ def count_re_in_genome(fasta, enzyme, output=None):
     enzyme: str
 
     """
-    
+
     fasta_records = read_fasta(fasta)
 
     logger.info(f"Starting count {enzyme} sites in {fasta}...")
@@ -102,13 +102,15 @@ def pipe(fasta, pairs, pattern="AAGCTT", min_mapq=0, min_contacts=3,
             cmd0 = decompress_cmd(str(pairs), str(threads))
             logger.info(f"Generating clm/depth/splitcontacts file from pairs file `{pairs}`")
             cmd = ["cphasing-rs", "pairs2clm", "-", "-c", str(min_contacts), "-d", "-b", str(binsize),
-                    "-t", str(threads), "-o", f"{outprefix}.clm.gz", "-q", str(min_mapq)]
+                    "-t", str(threads), "-o", f"{outprefix}.clmb", "-q", str(min_mapq)]
 
             flag = os.system(" ".join(cmd0) + f" 2>{log_dir}/prepare.decompress.log" + " | " + " ".join(cmd) + f" 2>{log_dir}/prepare.pairs2clm.log")
         else:
             cmd = ["cphasing-rs", "pairs2clm", str(pairs), "-c", str(min_contacts), "-d", "-b", str(binsize),
-                    "-t", str(threads), "-o", f"{outprefix}.clm.gz", "-q", str(min_mapq)]
-            
+                    "-t", str(threads), "-o", f"{outprefix}.clmb", "-q", str(min_mapq)]
+            if pairs.is_dir():
+                cmd.append("--use-cn")
+
             flag = run_cmd(cmd, log=f'{log_dir}/prepare.pairs2clm.log')
 
         assert flag == 0, "Failed to execute command, please check log."
@@ -117,4 +119,3 @@ def pipe(fasta, pairs, pattern="AAGCTT", min_mapq=0, min_contacts=3,
     if not skip_pairs2contacts:
         split_contacts_to_contacts(f"{outprefix}.split.contacts", f"{outprefix}.contacts"  )
         logger.info(f"Output contacts `{outprefix}.contacts`")
-    

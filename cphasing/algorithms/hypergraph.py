@@ -246,7 +246,44 @@ class HyperGraph:
         # if len(self.mapq) > 1:
         #     self.mapq = self.mapq[remove_idx]
 
-    def incidence_matrix(self, min_contacts=1):
+    @staticmethod
+    def pairwise_projected_contacts(H):
+        """Return per-contig support in the equivalent expanded-pairs graph.
+
+        For an incidence value ``c`` in an edge containing ``n`` alignment
+        records, pair expansion contributes ``c * (n - 1)`` endpoints to the
+        contig.  Computing that value directly avoids materializing the
+        quadratic number of pair edges.  For an already binary pairs graph,
+        ``n`` is two and the support is unchanged.
+        """
+        edge_sizes = np.asarray(H.sum(axis=0)).ravel()
+        pair_factors = np.maximum(edge_sizes - 1, 0)
+        return np.asarray(H @ pair_factors).ravel()
+
+    @staticmethod
+    def pairwise_projection(H, min_weight=0.0):
+        """Build the adjacency matrix of the equivalent expanded-pairs graph.
+
+        Off-diagonal support is ``H @ H.T``.  Its ordinary diagonal is not
+        pair-equivalent when an edge contains more than two records, so the
+        diagonal is replaced with the exact endpoint support produced by
+        pair expansion.  Binary pairs input is therefore left unchanged.
+        """
+        H = H.astype(np.float32, copy=False)
+        edge_sizes = np.asarray(H.sum(axis=0)).ravel()
+        A = H.dot(H.T).tocsr()
+
+        diagonal = np.asarray(H @ (edge_sizes - 2)).ravel()
+        diagonal += np.asarray(H.multiply(H).sum(axis=1)).ravel()
+        A.setdiag(diagonal.astype(np.float32, copy=False))
+
+        if min_weight > 0:
+            A.data[A.data < min_weight] = 0
+        A.eliminate_zeros()
+
+        return A
+
+    def incidence_matrix(self, min_contacts=1, pairwise_projection=False):
         """
         The incidence matrix of hypergraph
 
@@ -254,6 +291,9 @@ class HyperGraph:
         --------
         min_contacts: int
             minimum contacts of contig
+        pairwise_projection: bool
+            use support from the equivalent expanded-pairs graph for the
+            minimum-contact filter
 
         """
 
@@ -284,7 +324,11 @@ class HyperGraph:
         logger.debug("Constructed raw hypergraph incidence matrix.")
 
         if min_contacts:
-            non_zero_contig_idx = matrix.sum(axis=1).T.A1 >= min_contacts
+            if pairwise_projection:
+                contact_support = self.pairwise_projected_contacts(matrix)
+            else:
+                contact_support = matrix.sum(axis=1).T.A1
+            non_zero_contig_idx = contact_support >= min_contacts
             # 
             # D_e = matrix.sum(axis=0).A1  
             # term1 = matrix.dot(D_e)
@@ -299,8 +343,9 @@ class HyperGraph:
             self.remove_contig_idx = np.where(~non_zero_contig_idx)[0]
             self.nodes = self.nodes[non_zero_contig_idx]
            
+            projection_label = "pairwise-projected " if pairwise_projection else ""
             logger.info(f"Total {self.shape[0] - matrix.shape[0]:,} "
-                        f"low-signal (contacts < {min_contacts}) contigs were removed (--min-contacts). ")
+                        f"low-signal ({projection_label}contacts < {min_contacts}) contigs were removed (--min-contacts). ")
             
             non_zero_edges_idx = matrix.sum(axis=0).A1 >= 2
             matrix = matrix[:, non_zero_edges_idx]
@@ -1397,4 +1442,3 @@ def IRMM(H, A=None,
         iter_round += 1
     
     return raw_A, A, cluster_assignments, cluster_results
-

@@ -24,6 +24,7 @@ from itertools import (
     cycle
     )
 from joblib import Parallel, delayed, parallel_backend
+from joblib._parallel_backends import LokyBackend
 from scipy.sparse import hstack, csr_matrix
 from pathlib import Path
 from pprint import pformat
@@ -58,6 +59,16 @@ from ._config import *
 logger = logging.getLogger(__name__)
 
 # from line_profiler import profile
+
+
+class _PolarsLimitedLokyBackend(LokyBackend):
+    """Keep native thread pools single-threaded inside loky workers."""
+
+    def _prepare_worker_env(self, n_jobs):
+        env = super()._prepare_worker_env(n_jobs)
+        env["POLARS_MAX_THREADS"] = "1"
+        return env
+
 
 @contextmanager
 def silence_logs(logger_names, level=logging.WARNING):
@@ -162,7 +173,8 @@ class HyperPartition:
                     threshold=0.01,
                     max_round=1, 
                     threads=4,
-                    chunksize=None
+                    chunksize=None,
+                    pairwise_filter_projection=False,
                     ):
         
         self.edges = edges
@@ -229,6 +241,14 @@ class HyperPartition:
         self.max_round = max_round
         self.threads = threads
         self.chunksize = int(chunksize) if chunksize else None
+        self.pairwise_filter_projection = pairwise_filter_projection
+
+        if self.pairwise_filter_projection:
+            logger.info(
+                "Using the equivalent pairs projection for Pore-C contig "
+                "filtering; native high-order clique expansion remains in "
+                "use for clustering."
+            )
         
         self.log_dir = "logs"
         Path(self.log_dir).mkdir(exist_ok=True)
@@ -335,7 +355,10 @@ class HyperPartition:
             self.cis_counts = None
         else:
             
-            H = self.HG.incidence_matrix(self.min_contacts)
+            H = self.HG.incidence_matrix(
+                self.min_contacts,
+                pairwise_projection=self.pairwise_filter_projection,
+            )
             # cis_df = pl.DataFrame({"col": self.HG.col, "count": self.HG.count})
 
             # grouped = cis_df.group_by("col").agg(pl.col("count").first())
@@ -356,6 +379,22 @@ class HyperPartition:
                     f" and {H.shape[1]:,} hyperedges.")
 
         return H, vertices
+
+    def _filter_adjacency(self, native_adjacency=None, incidence_matrix=None):
+        """Return the graph used only to decide which contigs to retain."""
+        if not self.pairwise_filter_projection:
+            if native_adjacency is None:
+                raise ValueError(
+                    "native adjacency is required when pairwise filtering is disabled"
+                )
+            return native_adjacency
+
+        if incidence_matrix is None:
+            incidence_matrix = self.H
+        return HyperGraph.pairwise_projection(
+            incidence_matrix,
+            min_weight=self.min_weight,
+        )
 
     def filter_hypergraph(self, remove_contigs=set()):
         """
@@ -661,14 +700,22 @@ class HyperPartition:
                 self.kprune(self.alleletable, contacts=self.contacts)
         
     
-        A = self.HG.clique_expansion_init(self.H, 
-                                        #   NW=self.NW,
-                                          allelic_factor=self.allelic_factor, 
-                                          min_weight=self.min_weight)
-
-        retain_idx1 = HyperGraph.filter_adjacency_matrix(A, self.vertices, self.vertices_idx_sizes, invert=True)
+        if self.pairwise_filter_projection:
+            A = None
+            filter_A = self._filter_adjacency()
+        else:
+            A = self.HG.clique_expansion_init(
+                self.H,
+                # NW=self.NW,
+                allelic_factor=self.allelic_factor,
+                min_weight=self.min_weight,
+            )
+            filter_A = self._filter_adjacency(A)
+        retain_idx1 = HyperGraph.filter_adjacency_matrix(
+            filter_A, self.vertices, self.vertices_idx_sizes, invert=True
+        )
         if retain_idx1 is None:
-            retain_idx1 = np.arange(A.shape[0], dtype=np.int64)
+            retain_idx1 = np.arange(filter_A.shape[0], dtype=np.int64)
         else:
             retain_idx1 = np.asarray(retain_idx1)
             if retain_idx1.dtype == bool:
@@ -677,15 +724,19 @@ class HyperPartition:
                 retain_idx1 = retain_idx1.astype(np.int64)
 
 
-        dia = A.diagonal()
-        raw_contig_counts = A.shape[0]
+        dia = filter_A.diagonal()
+        raw_contig_counts = filter_A.shape[0]
         retain_idx = np.where(dia >= self.min_cis_weight)[0]
         retain_idx = np.intersect1d(retain_idx, retain_idx1)
         contig_counts = len(retain_idx)
+
+        if self.pairwise_filter_projection:
+            del filter_A
     
         if len(retain_idx) < raw_contig_counts:
             idx_to_vertices = self.idx_to_vertices
-            A = A[retain_idx, :][:, retain_idx]
+            if A is not None:
+                A = A[retain_idx, :][:, retain_idx]
             self.H, _, _ = extract_incidence_matrix2(self.H, retain_idx)
   
             self.vertices = self.vertices[retain_idx]
@@ -720,6 +771,12 @@ class HyperPartition:
                                             # NW=self.NW,
                                             allelic_factor=self.allelic_factor, 
                                             min_weight=self.min_weight)
+        elif A is None:
+            A = self.HG.clique_expansion_init(
+                self.H,
+                allelic_factor=self.allelic_factor,
+                min_weight=self.min_weight,
+            )
         vertices_idx = self.vertices_idx
         idx_to_vertices = self.idx_to_vertices
 
@@ -981,14 +1038,22 @@ class HyperPartition:
                 self.kprune(self.alleletable, contacts=self.contacts)
         
     
-        A = self.HG.clique_expansion_init(self.H, 
-                                        #   NW=self.NW,
-                                          allelic_factor=self.allelic_factor, 
-                                          min_weight=self.min_weight)
-
-        retain_idx1 = HyperGraph.filter_adjacency_matrix(A, self.vertices, self.vertices_idx_sizes, invert=True)
+        if self.pairwise_filter_projection:
+            A = None
+            filter_A = self._filter_adjacency()
+        else:
+            A = self.HG.clique_expansion_init(
+                self.H,
+                # NW=self.NW,
+                allelic_factor=self.allelic_factor,
+                min_weight=self.min_weight,
+            )
+            filter_A = self._filter_adjacency(A)
+        retain_idx1 = HyperGraph.filter_adjacency_matrix(
+            filter_A, self.vertices, self.vertices_idx_sizes, invert=True
+        )
         if retain_idx1 is None:
-            retain_idx1 = np.arange(A.shape[0], dtype=np.int64)
+            retain_idx1 = np.arange(filter_A.shape[0], dtype=np.int64)
         else:
             retain_idx1 = np.asarray(retain_idx1)
             if retain_idx1.dtype == bool:
@@ -997,15 +1062,19 @@ class HyperPartition:
                 retain_idx1 = retain_idx1.astype(np.int64)
 
 
-        dia = A.diagonal()
-        raw_contig_counts = A.shape[0]
+        dia = filter_A.diagonal()
+        raw_contig_counts = filter_A.shape[0]
         retain_idx = np.where(dia >= self.min_cis_weight)[0]
         retain_idx = np.intersect1d(retain_idx, retain_idx1)
         contig_counts = len(retain_idx)
+
+        if self.pairwise_filter_projection:
+            del filter_A
     
         if len(retain_idx) < raw_contig_counts:
             idx_to_vertices = self.idx_to_vertices
-            A = A[retain_idx, :][:, retain_idx]
+            if A is not None:
+                A = A[retain_idx, :][:, retain_idx]
             self.H, _, _ = extract_incidence_matrix2(self.H, retain_idx)
   
             self.vertices = self.vertices[retain_idx]
@@ -1040,6 +1109,12 @@ class HyperPartition:
                                             # NW=self.NW,
                                             allelic_factor=self.allelic_factor, 
                                             min_weight=self.min_weight)
+        elif A is None:
+            A = self.HG.clique_expansion_init(
+                self.H,
+                allelic_factor=self.allelic_factor,
+                min_weight=self.min_weight,
+            )
         vertices_idx = self.vertices_idx
         idx_to_vertices = self.idx_to_vertices
 
@@ -1249,7 +1324,9 @@ class HyperPartition:
                                 is_remove_misassembly=False, is_recluster_contigs=False, refine=False,
                                 collapsed_contigs_df=None,
                                 min_scaffold_length=10000, threshold=0.01, max_round=1, num=None,
-                                kprune_norm_method='cis', count_re=None, threads=1, cluster_method="louvain"):
+                                kprune_norm_method='cis', count_re=None, threads=1,
+                                cluster_method="louvain",
+                                pairwise_filter_projection=False):
         """
         single function for incremental_partition.
         """
@@ -1273,7 +1350,13 @@ class HyperPartition:
 
         # sub_A = HyperGraph.clique_expansion_init(sub_H, min_weight=min_weight)
         # dia = sub_A.diagonal()
-        dia = np.asarray(sub_H.power(2).sum(axis=1)).ravel()
+        if pairwise_filter_projection:
+            dia = HyperGraph.pairwise_projection(
+                sub_H,
+                min_weight=min_weight,
+            ).diagonal()
+        else:
+            dia = np.asarray(sub_H.power(2).sum(axis=1)).ravel()
         raw_contig_counts = len(K)
         retain_mask = dia >= min_cis_weight
         K = K[retain_mask]
@@ -1598,14 +1681,14 @@ class HyperPartition:
     def alleles(fasta, first_cluster=None, 
                 k=19, w=19, m=0.5, d=0.2, c=60, 
                 tl=25000, output=None,
-                split=False, threads=4):
+                split=False, threads=4, backend="rust"):
         from .cli import alleles
         import json 
         import hashlib
         current_params = {
             "fasta": str(Path(fasta).absolute()),
             "k": k, "w": w, "m": m, "d": d, "c": c,
-            "tl": tl, "split": split
+            "tl": tl, "split": split, "backend": backend
         }
  
         param_str = json.dumps(current_params, sort_keys=True)
@@ -1732,16 +1815,21 @@ class HyperPartition:
             logger.info("Starting first round partition ...")
         
         self.P_allelic_idx, self.P_weak_idx = None, None
-        A = HyperGraph.clique_expansion_init(self.H, 
-                                            min_weight=self.min_weight,
-                                            # use_high_order=False
-                                            )
-
+        if self.pairwise_filter_projection:
+            A = None
+            filter_A = self._filter_adjacency()
+        else:
+            A = HyperGraph.clique_expansion_init(
+                self.H,
+                min_weight=self.min_weight,
+                # use_high_order=False
+            )
+            filter_A = self._filter_adjacency(A)
         retain_idx1 = HyperGraph.filter_adjacency_matrix(
-            A, self.vertices, self.vertices_idx_sizes, invert=True
+            filter_A, self.vertices, self.vertices_idx_sizes, invert=True
         )
         if retain_idx1 is None:
-            retain_idx1 = np.arange(A.shape[0], dtype=np.int64)
+            retain_idx1 = np.arange(filter_A.shape[0], dtype=np.int64)
         else:
             retain_idx1 = np.asarray(retain_idx1)
             if retain_idx1.dtype == bool:
@@ -1749,15 +1837,19 @@ class HyperPartition:
             else:
                 retain_idx1 = retain_idx1.astype(np.int64)
 
-        dia = A.diagonal()
+        dia = filter_A.diagonal()
 
-        raw_contig_counts = A.shape[0]
+        raw_contig_counts = filter_A.shape[0]
         retain_idx = np.where(dia >= self.min_cis_weight)[0]
         retain_idx = np.intersect1d(retain_idx, retain_idx1)
         contig_counts = len(retain_idx)
+
+        if self.pairwise_filter_projection:
+            del filter_A
         
         if len(retain_idx) < raw_contig_counts:
-            A = A[retain_idx, :][:, retain_idx]
+            if A is not None:
+                A = A[retain_idx, :][:, retain_idx]
             self.H, _, sub_edge_idx = extract_incidence_matrix2(self.H, retain_idx)
             if self.cis_counts is not None:
                 try:
@@ -1771,6 +1863,12 @@ class HyperPartition:
                 self.NW = self.NW[retain_idx, :][:, retain_idx]
             self.vertices = self.vertices[retain_idx]
             logger.info(f"Removed {raw_contig_counts - contig_counts:,} contigs that self edge weight < {self.min_cis_weight} (--min-cis-weight).")
+
+        if A is None:
+            A = HyperGraph.clique_expansion_init(
+                self.H,
+                min_weight=self.min_weight,
+            )
 
         vertices_idx_sizes = self.vertices_idx_sizes
         vertices_idx_sizes = pd.DataFrame(vertices_idx_sizes, index=['length']).T
@@ -1795,30 +1893,20 @@ class HyperPartition:
                 fasta_stem = fasta_prefix
                 _contigsizes = self.contigsizes[self.contigsizes['length'] > self.min_length]
                 if self.split:
-                    split_fasta_path = get_fasta_from_split_contig(
+                    from .alleles import run_split_alleles_regions
+
+                    fast_alleletable = run_split_alleles_regions(
                         self.fasta,
                         _contigsizes,
-                        f"{fasta_stem}.split.fasta",
-                    )
-                    self.alleles(
-                        split_fasta_path,
                         k=self.alleles_kmer_size,
                         w=self.alleles_window_size,
-                        d=self.alleles_diff_thres,
-                        tl=self.alleles_trim_length,
-                        output=f"{fasta_stem}.allele.table",
-                        split=True,
-                        threads=self.threads,
                         c=c,
+                        m=0.5,
+                        d=self.alleles_diff_thres,
+                        trim_length=self.alleles_trim_length,
+                        output=f"{fasta_stem}.allele.table",
+                        threads=self.threads,
                     )
-                    fast_alleletable = f"{fasta_stem}.split.allele.table"
-
-                    if Path(split_fasta_path).exists():
-                        logger.debug(f"Removing temporary split fasta file: {split_fasta_path}")
-                        os.remove(split_fasta_path)
-                    if Path(f"{split_fasta_path}.fai").exists():
-                        logger.debug(f"Removing temporary split fasta index file: {split_fasta_path}.fai")
-                        os.remove(f"{split_fasta_path}.fai")
 
                 else:
                     fast_alleletable = self.alleles(
@@ -2173,17 +2261,23 @@ class HyperPartition:
                         self.is_recluster_contigs, self.refine, self.collapsed_contigs_df,
                         self.min_scaffold_length, self.threshold, self.max_round, num,
                         self.kprune_norm_method, self.count_re,
-                        sub_threads, self.cluster_method))
+                        sub_threads, self.cluster_method,
+                        self.pairwise_filter_projection))
             
             # results.append(HyperPartition._incremental_partition(args[-1])
 
+        n_jobs = min(self.threads, len(args))
         with silence_logs(["cphasing.algorithms.hypergraph", "cphasing.hyperpartition"], logging.WARNING):
-            with parallel_backend('loky', n_jobs=min(self.threads, len(args))):
+            with parallel_backend(
+                _PolarsLimitedLokyBackend(),
+                n_jobs=n_jobs,
+                inner_max_num_threads=1,
+            ):
                 try:
-                    results = Parallel(n_jobs=min(self.threads, len(args)), return_as="generator")(
+                    results = Parallel(n_jobs=n_jobs, return_as="generator")(
                                 delayed(HyperPartition._incremental_partition)(*a) for a in args)
                 except TypeError:
-                    results = Parallel(n_jobs=min(self.threads, len(args)))(
+                    results = Parallel(n_jobs=n_jobs)(
                                 delayed(HyperPartition._incremental_partition)(*a) for a in args)
                 
                 results = list(filter(lambda x: x[2] is not None, results))

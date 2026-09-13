@@ -4,7 +4,7 @@
 Aneuploidy (2n=114), estimate genome size ~ 10 Gb 
 
 ## Pore-C data processing
-Due to the huge porec data, we mapped each cell to fasta by submitting this command to cluster, respectively. And merged them into one file by `cphasing porec-merge`
+Due to the huge Pore-C dataset, we mapped each cell to the assembly on separate cluster nodes. Each mapper run produces a `*.concat.pqs` directory, which we merged natively with `cphasing-rs concat-merge`.
 ```shell
 cphasing mapper sh_hifi.bp.p_utg.fasta porec-1.fastq.gz -t 40 
 cphasing mapper sh_hifi.bp.p_utg.fasta porec-2.fastq.gz -t 40 
@@ -14,7 +14,7 @@ cphasing mapper sh_hifi.bp.p_utg.fasta porec-5.fastq.gz -t 40
 ```
 
 ```shell
-cphasing porec-merge porec-*.porec.gz -o porec.merge.porec.gz 
+cphasing-rs concat-merge porec-*.concat.pqs -o porec.merge.concat.pqs -t 40
 ```
 
 
@@ -27,5 +27,5 @@ cphasing porec-merge porec-*.porec.gz -o porec.merge.porec.gz
 > Optionally, the `-x very-sensitive` parameter can be enabled for fragmented assemblies (HiFi-only) or low-depth sequencing data.
 
 ```shell 
-cphasing pipeline -f sh_hifi.bp.p_utg.fasta -pct porec.mrege.porec.gz -t 40 -n 10:0 -hcr -p AAGCTT --collapsed-rescue --gfa sh_hifi.bp.p_utg.no_seq.gfa
+cphasing pipeline -f sh_hifi.bp.p_utg.fasta -pct porec.merge.concat.pqs -t 40 -n 10:0 -hcr -p AAGCTT --collapsed-rescue --gfa sh_hifi.bp.p_utg.no_seq.gfa
 ```

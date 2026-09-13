@@ -22,7 +22,7 @@ def refine(bam, fasta, bedgraph,
            ref_prob_cutoff, 
            prob_cutoff,
            designate_mapq, 
-           output, threads=4):
+           output, threads=4, cpg=False):
     """
     Refine the alignments by methylation signal.
     """
@@ -37,7 +37,9 @@ def refine(bam, fasta, bedgraph,
            "-o", output,
            "-t", str(threads)
            ]
-    log_dir = Path("logs").mkdir(exist_ok=True)
+    if cpg:
+        cmd.append("--cpg")
+    Path("logs").mkdir(exist_ok=True)
     logs = op.join("logs", f"{Path(output).stem}.methalign.log")
 
     flag = run_cmd(cmd, log=logs)

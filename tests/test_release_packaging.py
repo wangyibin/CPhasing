@@ -1,0 +1,191 @@
+"""Small packaging fixtures; no downloads, native builds or real environments."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('release_builder', ROOT / 'scripts/release.py')
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+
+
+class ReleasePackaging(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='release-test-', dir=ROOT / 'tests')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.git('init', '--quiet')
+        self.git('config', 'user.name', 'Release Test')
+        self.git('config', 'user.email', 'release-test@example.invalid')
+        for name in ('LICENSE', 'pixi.toml', 'pixi.lock', 'requirements.txt',
+                     'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py'):
+            self.write(name, '# fixture\n')
+        self.write('cphasing/__init__.py', '__version__ = \"0.3.3.r313\"\n')
+        self.write('.gitignore', '/.release-work/\n/release-artifacts/\n')
+        self.git('add', '.')
+        self.git('commit', '--quiet', '-m', 'Fixture')
+
+    def git(self, *args):
+        subprocess.run(['git', *args], cwd=self.root, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_rust_missing_lock_bootstrap_and_existing_lock_failure(self):
+        # Execute the actual build shell, substituting only the compiler/Cargo.
+        # No real toolchain, package cache, network or compilation is involved.
+        shell = r'''
+rustc() { echo 'host: x86_64-unknown-linux-gnu'; }
+cargo() {
+    echo "$*" >> "$CALL_LOG"
+    case "$1" in
+        generate-lockfile) echo resolved > "$SOURCE/Cargo.lock" ;;
+        build)
+            [[ " $* " == *' --locked '* ]] || return 90
+            [[ -f "$SOURCE/Cargo.lock" ]] || return 91
+            [[ $(cat "$SOURCE/Cargo.lock") != invalid ]] || return 101
+            mkdir -p "$SOURCE/target/release"
+            echo fixture > "$SOURCE/target/release/cphasing-rs"
+            ;;
+        *) return 92 ;;
+    esac
+}
+'''
+        for initial in (None, 'existing', 'invalid'):
+            with self.subTest(lock=initial):
+                source = self.root / str(initial)
+                source.mkdir()
+                (source / 'Cargo.toml').touch()
+                if initial is not None:
+                    (source / 'Cargo.lock').write_text(initial)
+                stage = source / 'stage'
+                (stage / 'bin').mkdir(parents=True)
+                log = source / 'calls'
+                result = subprocess.run(
+                    ['bash', '-c', shell + release.RUST_BUILD, 'bash', str(source), str(stage), '1'],
+                    env=dict(os.environ, CC='bash', CONDA_PREFIX=str(source),
+                             SOURCE=str(source), CALL_LOG=str(log)),
+                    text=True, capture_output=True)
+                self.assertEqual(result.returncode, 101 if initial == 'invalid' else 0,
+                                 result.stderr)
+                calls = log.read_text().splitlines()
+                self.assertEqual(any(line.startswith('generate-lockfile ') for line in calls),
+                                 initial is None)
+                self.assertEqual((source / 'Cargo.lock').read_text().strip(),
+                                 'resolved' if initial is None else initial)
+
+    def test_component_verification_does_not_require_the_other_binary(self):
+        for component, names in (
+                ('chromap', ('bin/_chromap', 'lib/libpqsio.so')),
+                ('cphasing-rs', ('bin/cphasing-rs',))):
+            stage = self.root / component
+            header = bytearray(20)
+            header[:6] = b'\x7fELF\x02\x01'
+            header[18:20] = (62).to_bytes(2, 'little')
+            for name in names:
+                path = stage / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(header)
+            with patch.object(release, 'command') as command:
+                release.verify_runtime(self.root, stage, 'x86_64', component=component)
+            self.assertEqual(command.call_args.args[0][-1], component)
+
+    def test_existing_release_naming(self):
+        for arch, platform_name in [('x86_64', 'linux-64'), ('aarch64', 'linux-aarch64')]:
+            version, name = release.release_identity(None, None, arch, '0.3.3.r313')
+            self.assertEqual(version, '0.3.3.r313')
+            self.assertEqual(name, 'CPhasing.v0.3.3.r313.' + platform_name)
+        self.assertEqual(release.release_identity('v0.3.2.r312', None, 'x86_64', '0.3.3.r313')[1],
+                         'CPhasing.v0.3.2.r312.linux-64')
+        self.assertEqual(release.release_identity('0.3.4', '314', 'x86_64', '0.3.3.r313')[0],
+                         '0.3.4.r314')
+        with self.assertRaisesRegex(ValueError, 'conflicts'):
+            release.release_identity('0.3.4.r314', '313', 'x86_64', '0.3.3.r313')
+
+    def test_dirty_release_requires_explicit_opt_in(self):
+        self.write('cphasing/local.py', 'local = True\n')
+        with self.assertRaisesRegex(ValueError, 'local changes'):
+            release.source_info(self.root, False)
+        self.assertTrue(release.source_info(self.root, True)['dirty'])
+
+    def test_runtime_copy_excludes_old_binaries_and_vendor(self):
+        self.write('bin/_chromap', 'old native binary')
+        self.write('vendor/secret.txt', 'must not ship')
+        self.write('cphasing/new.py', 'new = True\n')
+        self.write('scripts/install_native.py', '# installer fixture\n')
+        self.write('scripts/native-build/pixi.toml', '# tools fixture\n')
+        stage = self.root / 'staging'
+        release.copy_runtime(self.root, stage)
+        self.assertTrue((stage / 'cphasing/new.py').exists())
+        self.assertTrue((stage / 'scripts/install_native.py').exists())
+        self.assertTrue((stage / 'scripts/native-build/pixi.toml').exists())
+        self.assertFalse((stage / 'bin/_chromap').exists())
+        self.assertFalse((stage / 'vendor').exists())
+        self.assertFalse((stage / '.git').exists())
+
+    def test_runtime_copy_rejects_symlinks(self):
+        (self.root / 'cphasing/linked.py').symlink_to(self.root / 'LICENSE')
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            release.copy_runtime(self.root, self.root / 'staging')
+
+    @staticmethod
+    def fake_build(specs, work, stage, jobs):
+        header = bytearray(20)
+        header[:6] = b'\x7fELF\x02\x01'
+        header[18:20] = (62).to_bytes(2, 'little')
+        for name in ('bin/_chromap', 'bin/cphasing-rs', 'lib/libpqsio.so'):
+            dest = stage / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(header)
+            dest.chmod(0o755)
+        return {'pqsio_commit': '1' * 40}
+
+    def test_archive_pipeline_and_no_overwrite(self):
+        original = release.command
+
+        def command(args, **kwargs):
+            if str(args[0]) == 'pixi':
+                return None  # CLI runtime verification is mocked, not claimed tested.
+            return original(args, **kwargs)
+
+        output = self.root / 'release-artifacts'
+        with patch.object(release, 'ROOT', self.root), \
+             patch.object(release, 'architecture', return_value='x86_64'), \
+             patch.object(release, 'build_components', side_effect=self.fake_build), \
+             patch.object(release, 'command', side_effect=command), \
+             patch.object(release.shutil, 'which', return_value='/fixture/tool'):
+            args = ['--version', 'test', '--output-dir', str(output)]
+            self.assertEqual(release.main(args), 0)
+            artifact = output / 'CPhasing.vtest.r313.linux-64.tar.gz'
+            self.assertTrue(artifact.exists())
+            self.assertIn(release.sha256(artifact),
+                          artifact.with_suffix('.gz.sha256').read_text())
+            with tarfile.open(artifact) as tar:
+                prefix = 'CPhasing.vtest.r313.linux-64/'
+                info = json.load(tar.extractfile(prefix + 'build-info.json'))
+                self.assertEqual(info['architecture'], 'x86_64')
+                self.assertFalse(info['dirty'])
+                self.assertEqual(len(info['sha256']), 3)
+                self.assertTrue(all('.release-work' not in n and '/.git/' not in n
+                                    for n in tar.getnames()))
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                release.main(args)
+
+    def test_wrong_architecture_is_rejected_before_runtime(self):
+        stage = self.root / 'staging'
+        self.fake_build({}, self.root, stage, 1)
+        with self.assertRaisesRegex(ValueError, 'wrong CPU architecture'):
+            release.verify_runtime(self.root, stage, 'aarch64')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -24,6 +24,25 @@ More details please check the documentation:
 [Documentation](https://wangyibin.github.io/CPhasing/) | [中文文档](https://wangyibin.github.io/CPhasing/zh)
 
 
+## Faster heatmap PNG export
+
+Linux x86-64 Pixi environments include MuPDF rendering and libvips PNG encoding (lossless
+compression level 3). Run `pixi install` to update an existing environment.
+For pip installations, install `pip install 'cphasing[fast-plot]'` in the CPhasing
+Python environment to enable this backend.
+Current Conda PyMuPDF ARM builds require glibc 2.28, above this project's 2.17
+minimum. ARM Pixi environments use the Matplotlib fallback unless a compatible
+backend is installed separately.
+Heatmap exports save a requested PDF first and reuse it for PNG output. A PNG-only
+request uses a temporary PDF which is removed afterwards. Other formats and
+transparent figures continue to use Matplotlib. If the optional backend is missing
+or conversion fails, CPhasing logs a warning and falls back to Matplotlib.
+
+PNG resolution follows `--dpi`. PDF page rounding and renderer differences mean
+the converted PNG can differ slightly in dimensions and antialiasing from a PNG
+saved directly by Matplotlib. The libvips binary package requires a supported
+platform; older Linux environments may need a system libvips installation instead.
+
 ## Example Dataset
 
 A lightweight example dataset is available under `examples/` for verifying installation and demonstrating the basic C-Phasing workflow.

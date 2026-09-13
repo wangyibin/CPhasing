@@ -3,7 +3,7 @@
 """
 cli for methylation align pipelines
 """
-import argparse
+import shutil
 import logging
 import os
 import os.path as op
@@ -55,16 +55,17 @@ logger = logging.getLogger(__name__)
 @click.help_option('-h', '--help', '-help')
 @click.argument(
     'fasta',
-    type=click.Path(exists=True),
+    type=click.Path(exists=True, dir_okay=False),
 )
 @click.argument(
     'bedgraph',
-    type=click.Path(exists=True),
+    type=click.Path(exists=True, dir_okay=False),
 )
 @click.argument(
     'bam',
     nargs=-1,
-    type=click.Path(exists=True),
+    required=True,
+    type=click.Path(exists=True, dir_okay=False),
 )
 @click.option(
     '-p',
@@ -96,11 +97,10 @@ logger = logging.getLogger(__name__)
 @click.option(
     '-dq',
     '--designate-mapq',
-    type=click.IntRange(-1, 60),
+    type=click.IntRange(1, 60),
     default=2,
     metavar="INT",
-    help="designate MAPQ for the best alignments. " \
-    "Set the value to -1 to disable the function, smaller than designate_mapq will be modified to designate_mapq, when refine steps", 
+    help="Refine groups below this MAPQ and assign it to a unique best alignment.",
     show_default=True
 )
 @click.option(
@@ -116,28 +116,29 @@ logger = logging.getLogger(__name__)
     '-o',
     '--output',
     type=str,
-    help='Output suffix of paf file name',
+    help='Output PAF path (must end in .paf.gz)',
     default='methalign.refined.paf.gz',
     show_default=True
 )
 @click.option(
     '-t',
     '--threads',
-    type=int,
+    type=click.IntRange(min=1),
     default=8,
     help='Number of threads for single bam processing',
     show_default=True
 )
 @click.option(
     "--process",
-    type=int,
+    type=click.IntRange(min=1),
     default=10,
     help="Number of processes to process bam",
     show_default=True
 )
+@click.option("--cpg", is_flag=True, help="Use CpG methylation sites only.")
 def methalign(fasta, bedgraph, bam, penalty, ref_prob_cutoff,
             prob_cutoff, designate_mapq, recalculate_all,
-            output, threads, process):
+            output, threads, process, cpg=False):
     """
     Refine the alignments by methylation information.
 
@@ -156,6 +157,28 @@ def methalign(fasta, bedgraph, bam, penalty, ref_prob_cutoff,
     from .refine import refine
     from ..utilities import read_fasta
     
+    if not output.endswith('.paf.gz'):
+        raise click.BadParameter("must end in .paf.gz", param_hint="--output")
+    if recalculate_all:
+        raise click.UsageError("--recalculate-all is unsupported by the native backend.")
+    if len({Path(b).stem for b in bam}) != len(bam):
+        raise click.UsageError("Input BAM files must have distinct filename stems.")
+    if any(Path(b).suffix.lower() != ".bam" for b in bam):
+        raise click.UsageError("methalign requires aligned BAM inputs; use mapper --meth-bed for original unaligned BAM/SAM.")
+    inputs = [Path(b).resolve() for b in bam]
+    if len(set(inputs)) != len(inputs):
+        raise click.UsageError("Input BAM files must be distinct, including symlink aliases.")
+    protected = set(inputs) | {Path(fasta).resolve(), Path(bedgraph).resolve()}
+    products = [Path(output), Path(output[:-len(".paf.gz")] + ".concat.pqs")]
+    for b in bam:
+        products.extend([Path(Path(b).stem + ".refined.bam"),
+                         Path(Path(b).stem + ".refined.paf.gz")])
+    if any(product.resolve() in protected for product in products):
+        raise click.UsageError("Output or intermediate paths would overwrite an input; use distinct input stems or a separate working directory.")
+    if len(bam) > 1 and Path(output).resolve() in {
+            Path(Path(b).stem + ".refined.paf.gz").resolve() for b in bam}:
+        raise click.UsageError("Merged output must differ from intermediate PAF paths.")
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
     method = "fast"
     
 
@@ -218,7 +241,8 @@ def methalign(fasta, bedgraph, bam, penalty, ref_prob_cutoff,
                     prob_cutoff,
                     designate_mapq,
                     _output,
-                    threads
+                    threads,
+                    cpg
                 ))
             out_bams = Parallel(n_jobs=process)(
                 delayed(refine)(*arg) for arg in args
@@ -234,7 +258,8 @@ def methalign(fasta, bedgraph, bam, penalty, ref_prob_cutoff,
                 prob_cutoff,
                 designate_mapq,
                 output=Path(bam[0]).stem + '.refined.bam',
-                threads=threads
+                threads=threads,
+                cpg=cpg
             )
 
             out_bams = [out_bam]
@@ -248,7 +273,7 @@ def methalign(fasta, bedgraph, bam, penalty, ref_prob_cutoff,
 
         return bam.replace('.bam', '.paf.gz')
     
-    output_prefix = Path.Path(out_bams[0]).stem.split(".")[0]
+    output_prefix = Path(output).name[:-len(".paf.gz")]
 
 
     if len(out_bams) == 1:
@@ -259,30 +284,26 @@ def methalign(fasta, bedgraph, bam, penalty, ref_prob_cutoff,
             )
 
     if len(pafs) > 1:
-     
-        cmd = ['cat'] + pafs + ['>', f"{output_prefix}.{output}"]
-        flag = os.system(' '.join(cmd))
-        assert flag == 0, "Failed to concatenate paf files."
-
-        logger.info(f"Output merged paf file is saved to {output_prefix}.{output}")
-
-        ## remove pafs file 
+        if Path(output).resolve() in {Path(paf).resolve() for paf in pafs}:
+            raise click.UsageError("Merged output must differ from intermediate PAF paths.")
+        with open(output, 'wb') as destination:
+            for paf in pafs:
+                with open(paf, 'rb') as source:
+                    shutil.copyfileobj(source, destination)
         for paf in pafs:
-            if Path(paf).exists():
-                os.remove(paf)  
-        
+            os.remove(paf)
+    elif Path(pafs[0]).resolve() != Path(output).resolve():
+        os.replace(pafs[0], output)
+    logger.info(f"Output paf file is saved to {output}")
 
-    else:
-        os.rename(pafs[0], f"{output_prefix}.{output}")
-        logger.info(f"Output paf file is saved to {output_prefix}.{output}")
-
-    paf2porec_cmd = ['cphasing-rs', 'paf2porec', output, '-q', '0',
-                     '-o', f"{output_prefix}.{output}".replace('.paf.gz', '.porec.gz')]
-    logs = op.join("logs", f"{output_prefix}.paf2porec.log")
-    flag = run_cmd(paf2porec_cmd, log=logs)
-    assert flag == 0, "Failed to convert paf to porec format."
-    output_porec = f"{output_prefix}.{output}".replace('.paf.gz', '.porec.gz')
-    logger.info(f"Output porec file is saved to {output_porec}")
+    output_concat = output[:-len('.paf.gz')] + '.concat.pqs'
+    paf2concat_cmd = ['cphasing-rs', 'paf2concat', output, '-q', '0',
+                     '-o', output_concat]
+    logs = op.join("logs", f"{output_prefix}.paf2concat.log")
+    flag = run_cmd(paf2concat_cmd, log=logs)
+    if flag != 0:
+        raise click.ClickException(f"Failed to convert PAF to concat PQS; see {logs}")
+    logger.info(f"Output concat PQS directory is saved to {output_concat}")
 
     logger.info("All done.")
     

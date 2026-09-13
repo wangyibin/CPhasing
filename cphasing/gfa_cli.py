@@ -287,6 +287,60 @@ def redundant_contigs(gfa, percent, output):
     default=None,
 )
 @click.option(
+    "--max-path-hops",
+    help="Maximum GFA links per gap path (default: 20 with contacts, otherwise 5).",
+    type=click.IntRange(min=1),
+    default=None,
+    show_default=True,
+)
+@click.option(
+    "--max-path-bp",
+    help="Maximum total added bp from internal GFA segments in a gap path.",
+    type=click.IntRange(min=0),
+    default=5_000_000,
+    show_default=True,
+)
+@click.option(
+    "--split-contacts", type=click.Path(exists=True, dir_okay=False),
+    help="Enable evidence-guided reassembly using segment_0/segment_1 split contacts.",
+)
+@click.option(
+    "--restore-missing/--no-restore-missing", default=None,
+    help="Restore absent GFA bridge nodes (default: enabled with contacts and contig sizes).",
+)
+@click.option(
+    "--contig-sizes", type=click.Path(exists=True, dir_okay=False),
+    help="Two-column source/length index for the FASTA used to spell the output AGP.",
+)
+@click.option(
+    "--local-reorder/--no-local-reorder", default=None,
+    help="Contact-supported permutations/flips of 2-3 adjacent gapless blocks (default: enabled with contacts).",
+)
+@click.option(
+    "--extend-ends/--no-extend-ends", default=None,
+    help="One round of contact-supported singleton end extension (default: enabled with contacts).",
+)
+@click.option(
+    "--min-contact-count", type=click.FloatRange(min=0, min_open=True), default=5.0,
+    show_default=True, help="Minimum contact count on incremental edges; does not veto legacy baseline joins.",
+)
+@click.option(
+    "--min-score-ratio", type=click.FloatRange(min=1, min_open=True), default=1.2,
+    show_default=True, help="Minimum improvement/separation for local orders and shared-source demands.",
+)
+@click.option(
+    "--max-search-states", type=click.IntRange(min=1), default=10000, show_default=True,
+    help="Maximum queued search states per oriented endpoint pair in evidence-guided mode.",
+)
+@click.option(
+    "--legacy-first/--no-legacy-first", default=True, show_default=True,
+    help="With contacts, preserve legacy gap connections before incremental refinement; never retrim existing gapless joins.",
+)
+@click.option(
+    "--audit", type=click.Path(dir_okay=False),
+    help="Evidence-guided JSON audit path (default: OUTPUT.audit.json; explicit path for stdout).",
+)
+@click.option(
     "-o",
     "--output",
     help="Output of results [default: stdout]",
@@ -294,15 +348,38 @@ def redundant_contigs(gfa, percent, output):
     default=sys.stdout,
 )
 def reassemble(agp, gfa, disable_reassemble, disable_remove_redundant, percent, 
-                chimeric_bed, output):
+                chimeric_bed, max_path_hops, max_path_bp, output, split_contacts,
+                restore_missing, contig_sizes, local_reorder, extend_ends,
+                min_contact_count, min_score_ratio, max_search_states, audit, legacy_first):
+    if (restore_missing or local_reorder or extend_ends or contig_sizes or audit) and not split_contacts:
+        raise click.UsageError("These evidence-guided options require --split-contacts")
+    if restore_missing and not contig_sizes:
+        raise click.UsageError("--restore-missing requires --contig-sizes")
+    if split_contacts and disable_reassemble:
+        raise click.UsageError("--split-contacts cannot be combined with --disable-reassemble")
     from .gfa import Gfa
     g = Gfa(gfa)
     if chimeric_bed:
         g.apply_chimeric_bed(chimeric_bed)
-    g.rescue_agp_with_gfa(agp, output,
+    try:
+        g.rescue_agp_with_gfa(agp, output,
                           redundant_perc=percent,
                           remove_redundant=not disable_remove_redundant,
-                          rescue=not disable_reassemble)
+                          rescue=not disable_reassemble,
+                          max_path_hops=max_path_hops,
+                          max_path_bp=max_path_bp,
+                          split_contacts=split_contacts,
+                          restore_missing=restore_missing,
+                          contig_sizes=contig_sizes,
+                          local_reorder=local_reorder,
+                          extend_ends=extend_ends,
+                          min_contact_count=min_contact_count,
+                          min_score_ratio=min_score_ratio,
+                          max_search_states=max_search_states,
+                          audit=audit,
+                          legacy_first=legacy_first)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
 
 @gfa.command(cls=RichCommand, epilog=__epilog__, no_args_is_help=True, short_help="Remove redundant contigs in agp file with gfa")
 @click.argument(

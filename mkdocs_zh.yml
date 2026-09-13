@@ -189,8 +189,9 @@ nav:
     - CLI/mapper.md
     - CLI/methalign.md
     - CLI/hic_mapper.md
-    - CLI/prepartition.md
+    - 单倍体参考引导流程（--mono-ref）: CLI/prepartition.md
     - CLI/collapse.md
+    - GFA 重组装: CLI/gfa.md
     - CLI/rename.md
     - CLI/plot.md
   

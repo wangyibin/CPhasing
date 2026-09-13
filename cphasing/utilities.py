@@ -6,23 +6,28 @@ utility libraries
 """
 
 import logging
+import math
 import os
 import os.path as op
 import shutil
 import sys
 import re
+import shlex
 import time
 
 import cooler
 import numpy as np
 import pandas as pd
+import polars as pl
+import psutil
 
 from Bio import SeqIO 
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path, PosixPath
 
 from psutil import Process, NoSuchProcess
-from threading import Thread
+from threading import RLock, Thread
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +66,456 @@ class MemoryMonitor(Thread):
     def join(self):
         self.stop = True
         super().join()
+
+
+GIB = 1024 ** 3
+AUTO_MEMORY_FRACTION = 0.70
+MINIMUM_MEMORY_RESERVE = 2 * GIB
+CGROUP_UNLIMITED_THRESHOLD = 1 << 60
+
+
+def _read_integer(path):
+    try:
+        value = path.read_text().strip()
+    except (OSError, UnicodeError):
+        return None
+    if value == "max":
+        return None
+    try:
+        value = int(value)
+    except ValueError:
+        return None
+    if value < 0 or value >= CGROUP_UNLIMITED_THRESHOLD:
+        return None
+    return value
+
+
+def _cgroup_directories(cgroup_root, proc_cgroup):
+    """Yield likely current-process cgroup directories for v2 and v1."""
+    entries = []
+    try:
+        lines = proc_cgroup.read_text().splitlines()
+    except (OSError, UnicodeError):
+        lines = []
+
+    for line in lines:
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        controllers = fields[1].split(",") if fields[1] else []
+        relative = Path(fields[2].lstrip("/"))
+        if not controllers:
+            entries.append((cgroup_root / relative, "v2"))
+        elif "memory" in controllers:
+            entries.append((cgroup_root / "memory" / relative, "v1"))
+            entries.append((cgroup_root / relative, "v1"))
+
+    # In a cgroup namespace, the mount root can already represent the
+    # process's cgroup, so retain direct-root fallbacks.
+    entries.extend([
+        (cgroup_root, "v2"),
+        (cgroup_root / "memory", "v1"),
+    ])
+
+    seen = set()
+    for directory, version in entries:
+        key = (str(directory), version)
+        if key not in seen:
+            seen.add(key)
+            yield directory, version
+
+
+def cgroup_memory_headroom(
+        cgroup_root=Path("/sys/fs/cgroup"),
+        proc_cgroup=Path("/proc/self/cgroup")):
+    """Return remaining bytes in the tightest finite cgroup memory limit."""
+    headrooms = []
+    for directory, version in _cgroup_directories(
+            Path(cgroup_root), Path(proc_cgroup)):
+        if version == "v2":
+            limit_names = ("memory.max", "memory.high")
+            usage_name = "memory.current"
+        else:
+            limit_names = ("memory.limit_in_bytes",)
+            usage_name = "memory.usage_in_bytes"
+
+        limits = [
+            value
+            for value in (
+                _read_integer(directory / name) for name in limit_names
+            )
+            if value is not None
+        ]
+        usage = _read_integer(directory / usage_name)
+        if limits and usage is not None:
+            headrooms.append(max(0, min(limits) - usage))
+
+    return min(headrooms) if headrooms else None
+
+
+def scheduler_memory_limit(environ=None):
+    """Return a Slurm allocation limit in bytes when cgroups are unavailable."""
+    environ = os.environ if environ is None else environ
+    memory_per_node = environ.get("SLURM_MEM_PER_NODE")
+    if memory_per_node:
+        try:
+            value = int(memory_per_node)
+        except ValueError:
+            pass
+        else:
+            return value * 1024 ** 2 if value > 0 else None
+
+    memory_per_cpu = environ.get("SLURM_MEM_PER_CPU")
+    cpus_on_node = environ.get("SLURM_CPUS_ON_NODE")
+    if memory_per_cpu and cpus_on_node:
+        cpu_match = re.match(r"\d+", cpus_on_node)
+        try:
+            value = int(memory_per_cpu)
+        except ValueError:
+            return None
+        if value > 0 and cpu_match:
+            return value * int(cpu_match.group()) * 1024 ** 2
+    return None
+
+
+def effective_available_memory(
+        host_available=None,
+        cgroup_root=Path("/sys/fs/cgroup"),
+        proc_cgroup=Path("/proc/self/cgroup"),
+        environ=None):
+    """Return effective available bytes and the values used to derive it."""
+    if host_available is None:
+        host_available = int(psutil.virtual_memory().available)
+    cgroup_available = cgroup_memory_headroom(cgroup_root, proc_cgroup)
+    scheduler_limit = scheduler_memory_limit(environ)
+    limits = [int(host_available)]
+    limits.extend(
+        value
+        for value in (cgroup_available, scheduler_limit)
+        if value is not None
+    )
+    available = min(limits)
+    return available, {
+        "host_available": int(host_available),
+        "cgroup_available": cgroup_available,
+        "scheduler_limit": scheduler_limit,
+    }
+
+
+def memory_budget(available):
+    """Reserve both 30% and at least 2 GiB outside the fast-mode budget."""
+    fractional_budget = int(available * AUTO_MEMORY_FRACTION)
+    reserved_budget = max(0, available - MINIMUM_MEMORY_RESERVE)
+    return min(fractional_budget, reserved_budget)
+
+
+def _count_bins(chromsize, binsize):
+    bins = 0
+    with open(chromsize) as stream:
+        for line_number, line in enumerate(stream, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split()
+            if len(fields) < 2:
+                raise ValueError(
+                    f"Malformed chromosome-size row {line_number}: {line!r}"
+                )
+            length = int(fields[1])
+            bins += (length + binsize - 1) // binsize
+    return bins
+
+
+def _sample_unique_pixel_ratio(files, binsize, min_mapq, sample_rows=300000):
+    """Estimate pixel uniqueness from evenly spaced Parquet shards."""
+    indexes = sorted({0, len(files) // 2, len(files) - 1})
+    rows_per_file = max(1, sample_rows // len(indexes))
+    columns = ["chrom1", "pos1", "chrom2", "pos2"]
+    if min_mapq > 1:
+        columns.append("mapq")
+
+    samples = []
+    for index in indexes:
+        frame = pl.read_parquet(
+            files[index], columns=columns, n_rows=rows_per_file
+        )
+        if min_mapq > 1:
+            frame = frame.filter(pl.col("mapq") >= min_mapq).drop("mapq")
+        if frame.height:
+            samples.append(frame)
+
+    if not samples:
+        return 1.0, 0
+
+    sample = pl.concat(samples, rechunk=False).select(
+        pl.col("chrom1"),
+        (pl.col("pos1") // binsize).alias("local_bin1"),
+        pl.col("chrom2"),
+        (pl.col("pos2") // binsize).alias("local_bin2"),
+    )
+    unique_rows = sample.n_unique(
+        subset=["chrom1", "local_bin1", "chrom2", "local_bin2"]
+    )
+    return unique_rows / sample.height, sample.height
+
+
+def _evenly_spaced_indexes(length, count):
+    if length <= 0:
+        return []
+    if count <= 1:
+        return [0]
+    if length <= count:
+        return list(range(length))
+    return sorted({
+        round(index * (length - 1) / (count - 1))
+        for index in range(count)
+    })
+
+
+def _estimate_parquet_rows(files, max_metadata_shards=16):
+    """Estimate rows without opening every footer of a large sharded PQS."""
+    from pyarrow import parquet as pq
+
+    indexes = _evenly_spaced_indexes(len(files), max_metadata_shards)
+    sampled_counts = [
+        pq.ParquetFile(files[index]).metadata.num_rows for index in indexes
+    ]
+    if len(indexes) == len(files):
+        return sum(sampled_counts), len(indexes), True
+
+    average_rows = sum(sampled_counts) / len(sampled_counts)
+    # Allow for uneven MAPQ filtering and a larger final or outlier shard.
+    estimated_rows = math.ceil(average_rows * len(files) * 1.15)
+    return estimated_rows, len(indexes), False
+
+
+def _pqs_quality_partition(pairs, min_mapq):
+    if min_mapq > 0 and (pairs / "q1").is_dir():
+        return "q1"
+    return "q0"
+
+
+def _estimate_pqs_peak_memory(pairs, chromsize, binsize, min_mapq):
+    quality = _pqs_quality_partition(pairs, min_mapq)
+    target = pairs / quality
+    files = sorted(target.glob("*.parquet"))
+    if not files:
+        raise ValueError(f"No Parquet shards found in {target}")
+
+    compressed_bytes = sum(path.stat().st_size for path in files)
+    rows, metadata_shards, rows_exact = _estimate_parquet_rows(files)
+    bins = _count_bins(chromsize, binsize)
+    try:
+        unique_ratio, sampled_rows = _sample_unique_pixel_ratio(
+            files, binsize, min_mapq
+        )
+    except Exception as error:
+        logger.debug("Could not sample PQS pixel uniqueness: %s", error)
+        unique_ratio, sampled_rows = 1.0, 0
+
+    # A sampled uniqueness ratio generally falls as more shards are combined.
+    # Inflating it by 25% keeps the extrapolation deliberately conservative.
+    adjusted_ratio = min(1.0, unique_ratio * 1.25)
+    unique_pixels = min(rows, math.ceil(rows * adjusted_ratio))
+    id_width = 8 if bins >= 2 ** 31 - 1 else 4
+
+    row_working_bytes = rows * (2 * id_width + 8)
+    pixel_working_bytes = unique_pixels * (2 * id_width + 48)
+    bin_table_bytes = bins * 64
+    structural_estimate = (
+        GIB + row_working_bytes + pixel_working_bytes + bin_table_bytes
+    )
+
+    # Retain the old compressed-size heuristic as a lower bound while the
+    # row/pixel model is calibrated against more datasets.
+    estimate = math.ceil(
+        max(structural_estimate, compressed_bytes * 10) * 1.25
+    )
+    return estimate, {
+        "input_type": "PQS",
+        "quality": quality,
+        "compressed_bytes": compressed_bytes,
+        "rows": rows,
+        "rows_exact": rows_exact,
+        "metadata_shards": metadata_shards,
+        "shards": len(files),
+        "bins": bins,
+        "sampled_rows": sampled_rows,
+        "sample_unique_ratio": unique_ratio,
+        "estimated_unique_pixels": unique_pixels,
+    }
+
+
+def _fofn_input_size(path):
+    size = 0
+    with open(path) as stream:
+        for line in stream:
+            value = line.strip()
+            if value:
+                size += Path(value).stat().st_size
+    return size
+
+
+def estimate_pairs2cool_peak_memory(
+        pairs, chromsize, binsize, min_mapq, fofn=False):
+    """Estimate peak bytes for the global fast-mode aggregation."""
+    pairs = Path(pairs)
+    if pairs.is_dir():
+        try:
+            return _estimate_pqs_peak_memory(
+                pairs, chromsize, binsize, min_mapq
+            )
+        except Exception as error:
+            quality = _pqs_quality_partition(pairs, min_mapq)
+            files = list((pairs / quality).glob("*.parquet"))
+            compressed_bytes = sum(path.stat().st_size for path in files)
+            logger.warning(
+                "Could not inspect PQS metadata (%s); falling back to the "
+                "compressed-size memory estimate.",
+                error,
+            )
+            return max(2 * GIB, compressed_bytes * 10), {
+                "input_type": "PQS fallback",
+                "quality": quality,
+                "compressed_bytes": compressed_bytes,
+                "shards": len(files),
+            }
+
+    input_bytes = _fofn_input_size(pairs) if fofn else pairs.stat().st_size
+    return max(2 * GIB, input_bytes * 20), {
+        "input_type": "pairs",
+        "input_bytes": input_bytes,
+    }
+
+
+def _gib(value):
+    return value / GIB
+
+
+def select_pairs2cool_low_memory(
+        pairs, chromsize, binsize, min_mapq,
+        requested=None, fofn=False):
+    """Resolve explicit or automatic pairs2cool memory mode."""
+    if requested is True:
+        logger.info("pairs2cool memory mode: forced low-memory.")
+        return True
+    if requested is False:
+        logger.info("pairs2cool memory mode: forced fast.")
+        return False
+
+    available, memory_details = effective_available_memory()
+    budget = memory_budget(available)
+    estimate, input_details = estimate_pairs2cool_peak_memory(
+        pairs, chromsize, binsize, min_mapq, fofn=fofn
+    )
+    low_memory = estimate > budget
+    selected = "low-memory" if low_memory else "fast"
+
+    cgroup_available = memory_details["cgroup_available"]
+    cgroup_text = (
+        "unlimited"
+        if cgroup_available is None
+        else f"{_gib(cgroup_available):.1f} GiB"
+    )
+    scheduler_limit = memory_details["scheduler_limit"]
+    scheduler_text = (
+        "unspecified"
+        if scheduler_limit is None
+        else f"{_gib(scheduler_limit):.1f} GiB"
+    )
+    input_text = input_details["input_type"]
+    if input_details["input_type"].startswith("PQS"):
+        input_text += (
+            f" {input_details['quality']}, "
+            f"{input_details['shards']} shards"
+        )
+        if "rows" in input_details:
+            approximation = "" if input_details["rows_exact"] else "~"
+            input_text += (
+                f", {approximation}{input_details['rows']:,} rows "
+                f"from {input_details['metadata_shards']} metadata shards"
+            )
+
+    logger.info(
+        "pairs2cool memory mode: auto -> %s; estimated fast-mode peak "
+        "%.1f GiB, safety budget %.1f GiB, effective available %.1f GiB "
+        "(host %.1f GiB, cgroup %s, scheduler %s); input: %s.",
+        selected,
+        _gib(estimate),
+        _gib(budget),
+        _gib(available),
+        _gib(memory_details["host_available"]),
+        cgroup_text,
+        scheduler_text,
+        input_text,
+    )
+    return low_memory
+
+
+_COOLER_DTYPE_LOCK = RLock()
+_UNSIGNED_DTYPES = (np.uint8, np.uint16, np.uint32, np.uint64)
+
+
+def smallest_uint_dtype(max_value):
+    """Return the smallest unsigned NumPy dtype that can hold ``max_value``."""
+    max_value = int(max_value)
+    if max_value < 0:
+        raise ValueError("Cooler identifiers and coordinates cannot be negative")
+
+    for dtype in _UNSIGNED_DTYPES:
+        if max_value <= np.iinfo(dtype).max:
+            return np.dtype(dtype)
+
+    raise ValueError(f"Value {max_value} exceeds the uint64 storage range")
+
+
+def adaptive_storage_dtypes(bins):
+    """Choose compact, lossless integer dtypes for a Cooler bin table."""
+    if bins.empty:
+        raise ValueError("Cannot create a Cooler file from an empty bin table")
+
+    max_bin_id = len(bins) - 1
+    max_coordinate = max(int(bins["start"].max()), int(bins["end"].max()))
+    return {
+        "bin_id": smallest_uint_dtype(max_bin_id),
+        "coordinate": smallest_uint_dtype(max_coordinate),
+    }
+
+
+@contextmanager
+def adaptive_cooler_storage(bins):
+    """Apply compact integer dtypes while Cooler creates a file.
+
+    Cooler exposes pixel dtypes through ``create_cooler`` but currently
+    hard-codes bin coordinates and chromosome lengths to int32.  CPhasing
+    therefore scopes the required internal overrides to a lock-protected
+    context and restores every value after creation.
+    """
+    from cooler.create import _create
+
+    selected = adaptive_storage_dtypes(bins)
+    bin_id_dtype = selected["bin_id"].type
+    coordinate_dtype = selected["coordinate"].type
+
+    with _COOLER_DTYPE_LOCK:
+        original = {
+            "BIN_DTYPE": _create.BIN_DTYPE,
+            "CHROMSIZE_DTYPE": _create.CHROMSIZE_DTYPE,
+            "COORD_DTYPE": _create.COORD_DTYPE,
+            "PIXEL_DTYPES": _create.PIXEL_DTYPES,
+        }
+        _create.BIN_DTYPE = bin_id_dtype
+        _create.CHROMSIZE_DTYPE = coordinate_dtype
+        _create.COORD_DTYPE = coordinate_dtype
+        _create.PIXEL_DTYPES = tuple(
+            (name, bin_id_dtype if name in {"bin1_id", "bin2_id"} else dtype)
+            for name, dtype in _create.PIXEL_DTYPES
+        )
+        try:
+            yield selected
+        finally:
+            for name, value in original.items():
+                setattr(_create, name, value)
 
 
 def export_log(logfile):
@@ -165,7 +620,7 @@ def decompress_cmd(infile, threads=10):
     return cmd
 
 
-def run_cmd(command, log=sys.stderr, out2err=False):
+def run_cmd(command, log=sys.stderr, out2err=False, log_command=True):
     """
     run command on shell
 
@@ -176,6 +631,8 @@ def run_cmd(command, log=sys.stderr, out2err=False):
     log: str, default sys.stderr
         the file of log
     out2err: bool, default False
+    log_command: bool, default True
+        whether to report the command through the logger
     Returns:
     --------
     None
@@ -190,8 +647,9 @@ def run_cmd(command, log=sys.stderr, out2err=False):
     from subprocess import Popen, PIPE
     import _io
 
-    logger.info('Running command:')
-    logger.info('\t' + ' '.join(command))
+    if log_command:
+        logger.info('Running command:')
+        logger.info('\t' + ' '.join(command))
 
     if not isinstance(log, _io.TextIOWrapper):
         errout = open(log, 'w')
@@ -221,7 +679,7 @@ def run_cmd(command, log=sys.stderr, out2err=False):
             if p.poll() is None:
                 p.terminate()
     
-    return 0
+    return pipelines[-1].returncode
 
 def is_empty(_file):
     if _file is None:
@@ -236,13 +694,11 @@ def is_empty(_file):
         return False
 
 def is_compressed_table_empty(_file):
-    from .pqs import PQS
+    from .pqs_validation import validate_pqs
     if Path(_file).is_dir():
-        p = PQS()
-        if p.is_pqs(_file):
-            return False
-        else:
-            return True
+        # Historical contract: for PQS this means unusable, not zero records.
+        # A complete zero-record archive must not trigger repeated conversion.
+        return not validate_pqs(_file).valid
     else:
         try:
             pd.read_csv(_file, chunksize=1, comment="#")
@@ -286,6 +742,13 @@ def is_file_changed(input_file):
     else:
         os.system(f"md5sum {input_file_path}/{file_name} > {input_file_path}/.{prefix}.md5.txt")
         return True
+
+
+def needs_cache_rebuild(cache_file, *input_files):
+    """Return early when a cache is absent, before hashing large inputs."""
+    if not Path(cache_file).exists():
+        return True
+    return any(is_file_changed(input_file) for input_file in input_files)
 
 
 def xopen(infile, mode='r'):
@@ -789,6 +1252,29 @@ def check_allhic_version():
     assert version_check(version), "the version of `allhic` must be >= 0.9.14."
 
 
+def ensure_plain_clm(clm, output=None):
+    """Prepare text CLM for external ALLHiC, including pre-split inputs."""
+    import tempfile
+
+    source = Path(clm)
+    if source.name.endswith(".clm"):
+        return str(source)
+    suffix = next((s for s in (".clm.gz", ".clmb") if source.name.endswith(s)), None)
+    if suffix is None:
+        raise ValueError(f"Unsupported CLM input `{source}`; expected .clm, .clm.gz, or .clmb")
+    destination = Path(output) if output is not None else Path.cwd() / (source.name[:-len(suffix)] + ".clm")
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".clm-", suffix=".clm", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        flag = run_cmd(["cphasing-rs", "clm", "convert", str(source), "-o", str(temporary)], out2err=True)
+        if flag != 0:
+            raise RuntimeError(f"Failed to convert `{source}` to text CLM for ALLHiC (exit status {flag})")
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(destination)
+
+
 def read_fasta(fasta: str) -> OrderedDict:
     """
     Create a directory of fasta record.
@@ -1242,12 +1728,27 @@ def pretty_cmd(cmd_list, n=4):
     return list(map(str, new_cmd ))
 
 
+def command_script_preamble():
+    """Return shell code that makes a command script independent of its caller.
+
+    Pipeline command scripts contain paths relative to the stage directory.  A
+    user should therefore be able to invoke one through an absolute path after
+    moving the complete result directory, without first changing directory.
+    """
+    return (
+        "# Run relative paths from this script's directory.\n"
+        'SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+        'cd "$SCRIPT_DIR"\n'
+    )
+
+
 def generate_to_hic_cmd(agp, fasta, pairs, mapq=1, n=0, _3ddna_path="~/software/3d-dna", 
                         output="to_hic.cmd.sh"):
 
     pairs_prefix = str(Path(pairs).name).replace(".gz", "").replace(".pairs", "").replace(".pqs", "")
     agp_prefix = str(Path(agp).name).replace(".agp", "")
     cmd = f"""#!/usr/bin/bash
+{command_script_preamble()}
 ## Please submit the following command in yourself
 
 export LC_ALL=C
@@ -1275,18 +1776,255 @@ bash $_3ddna_path/visualize/run-assembly-visualizer.sh -p true -q ${{min_quality
         return cmd
 
 
+def generate_cstudio_import_cmd(
+        pairs, contigsizes, mapq=1, coverage=None, gfa=None,
+        reference_paf=None, assembly_fasta=None, reference_fasta=None,
+        agp="groups.final.agp", fallback_agp=None,
+        output="curation.c-studio.cmd.sh"):
+    """Generate a script that assembles the C-Studio import directory."""
+    reference_fasta = reference_fasta or "/path/to/reference.fa"
+    assembly_fasta = assembly_fasta or "/path/to/assembly.fa"
+    minimap2_command = (
+        shlex.join([
+            "minimap2", "-x", "asm5", "-t", "16",
+            str(reference_fasta), str(assembly_fasta),
+        ])
+        + " > c-studio_import/ref.align.paf"
+    )
+    minigraph_command = (
+        shlex.join([
+            "minigraph", "-x", "asm", "-t", "16",
+            str(reference_fasta), str(assembly_fasta),
+        ])
+        + " > c-studio_import/ref.align.paf"
+    )
+    pairs2cool_command = shlex.join([
+        "cphasing", "pairs2cool", str(pairs), str(contigsizes),
+        "c-studio_import/input.1k.cool", "-q", str(mapq),
+        "-bs", "1000",
+    ])
+    cool2mcool_command = shlex.join([
+        "cphasing-rs", "cool2mcool", "c-studio_import/input.1k.cool",
+        "c-studio_import/input.mcool", "--force",
+    ])
+    pairs2depth_command = shlex.join([
+        "cphasing", "pairs2depth", str(pairs), "-b", "10000",
+        "-q", str(mapq), "-t", "10", "-o",
+        "c-studio_import/coverage.bg",
+    ])
+    readme = f"""# C-Studio Import Directory Guide
+
+This directory was generated by the C-Phasing `curation.c-studio.cmd.sh`
+script. Run the commands below from the `6.curation` directory. Available
+input paths have been filled in from the current analysis. If a command still
+contains `/path/to/reference.fa`, replace it with the actual reference genome.
+
+## Generate ref.align.paf
+
+The PAF file lets C-Studio display the relationship between the assembly and a
+reference genome. Put the reference genome first and the current assembly FASTA
+second. Minimap2 is recommended:
+
+```bash
+rm -f c-studio_import/ref.align.paf
+{minimap2_command}
+```
+
+Alternatively, use minigraph:
+
+```bash
+rm -f c-studio_import/ref.align.paf
+{minigraph_command}
+```
+
+If the script has already linked a valid `ref.align.paf`, it does not need to
+be regenerated.
+
+## Generate input.mcool separately
+
+`cool2mcool` requires a fixed 1 kb COOL input. First generate a temporary
+`input.1k.cool` from the pairs file, then convert it to a multi-resolution
+MCOOL file:
+
+```bash
+{pairs2cool_command}
+{cool2mcool_command}
+rm -f c-studio_import/input.1k.cool
+```
+
+`--force` atomically replaces an existing `input.mcool`. A 1 kb contact matrix
+can require substantial disk space, so check the available space first.
+
+## Generate coverage.bg separately
+
+When C-Phasing populates `coverage.bg` automatically, it prefers depth derived
+from the input GFA, then normalized `*.norm.depth`, and finally the regular
+prepare-stage depth.
+
+The following command generates a four-column bedGraph from the pairs file
+using 10 kb windows. Change `-b` to use another window size:
+
+```bash
+{pairs2depth_command}
+```
+
+After generating or replacing a file, import this directory into C-Studio
+again.
+"""
+    coverage_block = ""
+    if coverage is not None:
+        coverage_block = f"""
+source_coverage={shlex.quote(str(coverage))}
+if [ -f "$source_coverage" ]; then
+    cp -- "$source_coverage" "$project_dir/coverage.bg"
+else
+    echo "Skipping coverage: file not found: $source_coverage" >&2
+fi
+"""
+
+    gfa_block = ""
+    if gfa is not None:
+        gfa_lower = str(gfa).lower()
+        if gfa_lower.endswith(".gfa1.gz"):
+            gfa_name = "input.gfa1.gz"
+        elif gfa_lower.endswith(".gfa.gz"):
+            gfa_name = "input.gfa.gz"
+        elif gfa_lower.endswith(".gfa1"):
+            gfa_name = "input.gfa1"
+        else:
+            gfa_name = "input.gfa"
+        gfa_block = f"""
+source_gfa={shlex.quote(str(gfa))}
+if [ -f "$source_gfa" ]; then
+    case "$source_gfa" in
+        /*) absolute_gfa="$source_gfa" ;;
+        *) absolute_gfa="$SCRIPT_DIR/$source_gfa" ;;
+    esac
+    ln -s -- "$absolute_gfa" "$project_dir/{gfa_name}"
+else
+    echo "Skipping GFA: file not found: $source_gfa" >&2
+fi
+"""
+
+    reference_paf_block = ""
+    if reference_paf is not None:
+        reference_name = (
+            "ref.align.paf.gz"
+            if str(reference_paf).lower().endswith(".gz")
+            else "ref.align.paf"
+        )
+        reference_paf_block = f"""
+source_reference_paf={shlex.quote(str(reference_paf))}
+if [ -f "$source_reference_paf" ]; then
+    case "$source_reference_paf" in
+        /*) absolute_reference_paf="$source_reference_paf" ;;
+        *) absolute_reference_paf="$SCRIPT_DIR/$source_reference_paf" ;;
+    esac
+    ln -s -- "$absolute_reference_paf" "$project_dir/{reference_name}"
+else
+    echo "Skipping reference PAF: file not found: $source_reference_paf" >&2
+fi
+"""
+
+    fallback_agp = fallback_agp or agp
+    cmd = f"""#!/usr/bin/env bash
+{command_script_preamble()}set -eu
+
+if [ "$#" -ne 0 ]; then
+    echo "Usage: $0" >&2
+    exit 2
+fi
+
+source_agp={shlex.quote(str(agp))}
+fallback_agp={shlex.quote(str(fallback_agp))}
+active_agp_record=".c-studio.active-agp"
+source_pairs={shlex.quote(str(pairs))}
+source_contigsizes={shlex.quote(str(contigsizes))}
+min_quality={mapq}
+project_dir="c-studio_import"
+base_cool="$project_dir/.input.1k.cool"
+
+if [ -s "$active_agp_record" ]; then
+    IFS= read -r source_agp < "$active_agp_record"
+fi
+if [ ! -f "$source_agp" ] && [ -f "$fallback_agp" ]; then
+    source_agp="$fallback_agp"
+fi
+if [ ! -f "$source_agp" ]; then
+    echo "Curation AGP not found: $source_agp (fallback: $fallback_agp)" >&2
+    exit 1
+fi
+if [ ! -e "$source_pairs" ]; then
+    echo "Pairs input not found: $source_pairs" >&2
+    exit 1
+fi
+if [ ! -f "$source_contigsizes" ]; then
+    echo "Contig sizes not found: $source_contigsizes" >&2
+    exit 1
+fi
+if [ -e "$project_dir" ]; then
+    echo "Refusing to overwrite existing C-Studio project directory: $project_dir" >&2
+    exit 1
+fi
+
+mkdir -- "$project_dir"
+case "$source_agp" in
+    /*) absolute_agp="$source_agp" ;;
+    *) absolute_agp="$SCRIPT_DIR/$source_agp" ;;
+esac
+ln -s -- "$absolute_agp" "$project_dir/input.agp"
+{coverage_block}{gfa_block}{reference_paf_block}
+cphasing pairs2cool \\
+    "$source_pairs" "$source_contigsizes" "$base_cool" \\
+    -q "$min_quality" -bs 1000
+cphasing-rs cool2mcool "$base_cool" "$project_dir/input.mcool"
+rm -f -- "$base_cool"
+
+cat > "$project_dir/README.md" <<'CSTUDIO_README_EOF'
+{readme}CSTUDIO_README_EOF
+
+echo "C-Studio project is ready: $project_dir"
+"""
+
+    if output is None:
+        return cmd
+
+    output = Path(output)
+    with open(output, 'w') as out:
+        out.write(cmd)
+    os.chmod(output, 0o755)
+    return str(output)
+
+
 def generate_curation_cmd(agp, fasta,
                         pairs, binsize, cool_binsize,
                         mapq=1, scaffolding_dir="4.scaffolding", 
                         plot_dir="5.plot",
                         n=0, _3ddna_path="~/software/3d-dna", 
-                        output="curation.cmd.sh",
-                        skip_chromosome_sort=False):
+                        output="curation.JBAT.cmd.sh",
+                        skip_chromosome_sort=False,
+                        chromosome_cool=None,
+                        contact_cool=None,
+                        cstudio_contigsizes=None,
+                        cstudio_depth=None,
+                        cstudio_gfa=None,
+                        cstudio_reference_paf=None,
+                        cstudio_reference_fasta=None):
 
     pairs_prefix = str(Path(pairs).name).replace(".gz", "").replace(".pairs", "").replace(".pqs", "")
     agp_prefix = str(Path(agp).name).replace(".agp", "")
     binsize_str = to_humanized2(binsize)
     cool_binsize_str = to_humanized2(cool_binsize)
+    if chromosome_cool is None:
+        chromosome_cool = (
+            f"../{str(plot_dir)}/{agp_prefix}.{pairs_prefix}."
+            f"q${{min_quality}}.{binsize_str}.chrom.cool"
+        )
+    if contact_cool is None:
+        contact_cool = (
+            f"../{str(plot_dir)}/{pairs_prefix}.q${{min_quality}}."
+            f"{cool_binsize_str}.cool"
+        )
     if skip_chromosome_sort:
         skip_sort_setting = ""
         sort_block = f"""## Step 1: keep mono-reference chromosome order
@@ -1295,7 +2033,7 @@ active_agp="${{active_prefix}}.agp"
 cp ../{str(scaffolding_dir)}/{agp} ${{active_agp}}
 """
     else:
-        skip_sort_setting = "skip_sort=false # Set to true to skip sort-chromosomes\n"
+        skip_sort_setting = "skip_sort=true # Set to false to run sort-chromosomes\n"
         sort_block = f"""## Step 1 [Optional]: sort chromosomes based on interaction map, which may help the curation
 if [ "$skip_sort" = "true" ]; then
     active_prefix="${{agp_prefix}}"
@@ -1306,11 +2044,12 @@ else
     active_prefix="${{agp_prefix}}.sorted"
     active_agp="${{active_prefix}}.agp"
     echo "Running sort-chromosomes..."
-    cphasing sort-chromosomes -a ../{str(scaffolding_dir)}/{agp} -m ../{str(plot_dir)}/${{agp_prefix}}.{pairs_prefix}.q${{min_quality}}.{binsize_str}.chrom.cool -o ${{active_agp}} --rename
-    cphasing plot -a ${{active_agp}} -m ../{str(plot_dir)}/{pairs_prefix}.q${{min_quality}}.{cool_binsize_str}.cool -o ${{active_prefix}}.{pairs_prefix}.q${{min_quality}}.{binsize_str}.wg.png -bs {binsize_str} --add-hap-border --no-lines --disable-natural-sort -oc 
+    cphasing sort-chromosomes -a ../{str(scaffolding_dir)}/{agp} -m {chromosome_cool} -o ${{active_agp}} --rename
+    cphasing plot -a ${{active_agp}} -m {contact_cool} -o ${{active_prefix}}.{pairs_prefix}.q${{min_quality}}.{binsize_str}.wg.png -bs {binsize_str} --add-hap-border --no-lines --disable-natural-sort -oc
 fi
 """
     cmd = f"""#!/usr/bin/bash
+{command_script_preamble()}
 ## Please submit the following command in yourself
 
 _3ddna_path={_3ddna_path}
@@ -1320,6 +2059,7 @@ min_quality={mapq}
 agp_prefix={agp_prefix}
 
 {sort_block}
+printf '%s\\n' "${{active_agp}}" > .c-studio.active-agp
 
 ## Step 2: visualize the interaction map and curate the assembly
 cphasing-rs pairs2mnd -q ${{min_quality}} {pairs} -o {pairs_prefix}.mnd.txt
@@ -1329,7 +2069,7 @@ cphasing utils agp2assembly ${{active_agp}} -o ${{active_prefix}}.assembly
 cphasing utils split-agp ${{active_agp}} -o separate_groups
 
 cd separate_groups
-printf '%s\n' '#!/usr/bin/bash' 'export LC_ALL=C' 'export LANG=C' 'unset LANGUAGE' > to_hic_separate.cmd.sh
+printf '%s\n' '#!/usr/bin/bash' '# Run relative paths from this script' 'SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' 'cd "$SCRIPT_DIR"' 'export LC_ALL=C' 'export LANG=C' 'unset LANGUAGE' > to_hic_separate.cmd.sh
 for group_agp in `ls *.agp | sort -V`; do
     cphasing utils agp2assembly $group_agp -o $(basename $group_agp .agp).assembly
     echo "bash $_3ddna_path/visualize/run-assembly-visualizer.sh -p true -q ${{min_quality}} -c -r 2500000,1000000,500000,250000,100000,50000,25000,10000,5000 $(basename $group_agp .agp).assembly ../{pairs_prefix}.mnd.txt" 
@@ -1339,11 +2079,14 @@ cd ..
 
 ### Step2.2: or directly curate the whole assembly
 
-printf '%s\n' '#!/usr/bin/bash' 'export LC_ALL=C' 'export LANG=C' 'unset LANGUAGE' > to_hic.cmd.sh
+printf '%s\n' '#!/usr/bin/bash' '# Run relative paths from this script' 'SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' 'cd "$SCRIPT_DIR"' 'export LC_ALL=C' 'export LANG=C' 'unset LANGUAGE' > to_hic.cmd.sh
 echo "bash $_3ddna_path/visualize/run-assembly-visualizer.sh -p true -q ${{min_quality}} -c -r 2500000,1000000,500000,250000,100000,50000,25000,10000,5000 ${{active_prefix}}.assembly {pairs_prefix}.mnd.txt" >> to_hic.cmd.sh
 chmod 755 to_hic.cmd.sh
 echo
 echo -e "\\e[1mPlease submit the command 'to_hic.cmd.sh' or 'seperate_groups/to_hic_separate.cmd.sh' for manually adjust assembly in Juicbox\\e[0m"
+
+### Step 2.3: prepare a project directory for C-Studio
+echo -e "\\e[1mFor C-Studio, run 'bash curation.c-studio.cmd.sh' and import the resulting c-studio_import directory.\\e[0m"
 
 
 
@@ -1357,6 +2100,24 @@ echo -e "\\e[1mPlease submit the command 'to_hic.cmd.sh' or 'seperate_groups/to_
         with open(output, 'w') as out:
             out.write(cmd)
         os.chmod(output, 0o755)
+        if cstudio_contigsizes is None:
+            fasta_prefix = Path(fasta)
+            while fasta_prefix.suffix in {".fasta", ".fa", ".gz"}:
+                fasta_prefix = fasta_prefix.with_suffix("")
+            cstudio_contigsizes = f"{fasta_prefix}.contigsizes"
+        generate_cstudio_import_cmd(
+            pairs,
+            cstudio_contigsizes,
+            mapq=mapq,
+            coverage=cstudio_depth,
+            gfa=cstudio_gfa,
+            reference_paf=cstudio_reference_paf,
+            assembly_fasta=fasta,
+            reference_fasta=cstudio_reference_fasta,
+            agp=agp,
+            fallback_agp=f"../{str(scaffolding_dir)}/{agp}",
+            output=Path(output).with_name("curation.c-studio.cmd.sh"),
+        )
         return output
     else:
         return cmd
@@ -1364,7 +2125,7 @@ echo -e "\\e[1mPlease submit the command 'to_hic.cmd.sh' or 'seperate_groups/to_
 
 def generate_plot_cmd(pairs, pairs_prefix, contigsizes, agp, 
                         min_quality, init_binsize,
-                      binsize, colormap, whitered, mode,
+                      binsize, colormap, whitered, balance, mode,
                       output="plot.cmd.sh"):
 
     out_heatmap =  f"groups.q${{min_quality}}.${{heatmap_binsize}}.wg.png"
@@ -1374,11 +2135,14 @@ def generate_plot_cmd(pairs, pairs_prefix, contigsizes, agp,
         plot_another_args += f" -cm {colormap}"
     if whitered:
         plot_another_args += " --whitered"
+    if balance:
+        plot_another_args += " --balance"
 
     if mode == "phasing":
         plot_another_args += " --add-hap-border --no-lines"
     
     cmd = f"""#!/usr/bin/bash
+{command_script_preamble()}
 
 min_quality={min_quality}
 cool_binsize={to_humanized2(init_binsize)}
@@ -1684,6 +2448,21 @@ def parse_split_contigs(contig):
 
     return contig, start, end
 
+def iter_split_fasta_records(fasta, contigsizes):
+    """Yield split FASTA records without materializing a temporary FASTA."""
+    from collections import defaultdict
+
+    regions = defaultdict(list)
+    for raw_contig in contigsizes.index:
+        contig, start, end = parse_split_contigs(raw_contig)
+        if start != end:
+            regions[contig].append((raw_contig, start, end))
+
+    for contig, seq in read_fasta_yield(fasta):
+        for raw_contig, start, end in regions.get(contig, ()):
+            yield raw_contig, seq[start:end]
+
+
 def get_fasta_from_split_contig(fasta, contigsizes, output):
     # fasta_dict = read_fasta(fasta)
     
@@ -1695,23 +2474,9 @@ def get_fasta_from_split_contig(fasta, contigsizes, output):
     #             continue
     #        out.write(f">{raw_contig}\n{fasta_dict[contig][start: end]}\n")
 
-    from Bio.SeqIO.FastaIO import SimpleFastaParser
-    from collections import defaultdict
-
-    regions = defaultdict(list)
-
-    for raw_contig in contigsizes.index:
-        contig, start, end = parse_split_contigs(raw_contig)
-        if start != end:
-            regions[contig].append((raw_contig, start, end))
-
     with open(output, 'w') as out:
-        for contig, seq in read_fasta_yield(fasta):
-        
-            if contig in regions:
-                for raw_contig, start, end in regions[contig]:
-                    sub_seq = seq[start:end]
-                    out.write(f">{raw_contig}\n{sub_seq}\n")
+        for raw_contig, sub_seq in iter_split_fasta_records(fasta, contigsizes):
+            out.write(f">{raw_contig}\n{sub_seq}\n")
 
 
     # with xopen(fasta) as handle, open(output, 'w') as out:

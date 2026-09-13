@@ -10,6 +10,7 @@ import sys
 import subprocess
 import logging
 import time
+import errno
 import gc
 import shutil
 
@@ -33,7 +34,7 @@ import scipy.sparse as sp
 from scipy.sparse.csgraph import minimum_spanning_tree
 
 from cphasing.core import CountRE
-from cphasing.utilities import xopen
+from cphasing.utilities import xopen, ensure_plain_clm
 
 
 logging.basicConfig(
@@ -43,6 +44,23 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+
+MAX_ALLHIC_PROCESSES = 10
+ALLHIC_MAX_ATTEMPTS = 3
+ALLHIC_RETRY_ERRNOS = {
+        errno.EAGAIN,
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.ENOMEM,
+        }
+
+
+def get_effective_processes(requested, group_count, skip_allhic=False):
+    processes = min(requested, group_count)
+    if not skip_allhic:
+        processes = min(processes, MAX_ALLHIC_PROCESSES)
+    return processes
 
 
 def parse_fasta(fasta):
@@ -125,12 +143,19 @@ def dict_to_matrix(dict_, shape, add_self_loops=False):
     return coo_matrix((data, (row, col)), shape=(shape, shape), dtype=float32).toarray()
 
 
-def parse_group(group_file, clm_dir, quick_view, skip_allhic=False):
+def parse_group(group_file, clm_dir, quick_view, skip_allhic=False, optimizer="allhic"):
 
     # find the corresponding clm file first
     # the prefix of the group file (often group name)
     prefix = os.path.splitext(os.path.basename(group_file))[0]
-    clm = '{}/{}.clm'.format(clm_dir, prefix)
+    candidates = [
+            '{}/{}.clmb'.format(clm_dir, prefix),
+            '{}/{}.clm.gz'.format(clm_dir, prefix),
+            '{}/{}.clm'.format(clm_dir, prefix),
+            ]
+    if optimizer == "allhic":
+        candidates.insert(0, candidates.pop())
+    clm = next((path for path in candidates if os.path.exists(path)), candidates[0])
 
     if skip_allhic is False:
         if not quick_view and not os.path.exists(clm):
@@ -708,6 +733,9 @@ def run_allhic_optimization(args, group, prefix, clm, allhic):
 
     logger.info('[{}] Performing ALLHiC optimization...'.format(prefix))
 
+    if getattr(args, 'optimizer', 'allhic') == 'allhic':
+        clm = ensure_plain_clm(clm)
+
     # prepare parameters & command
     cmd_list = [
             allhic, 'optimize', group, clm,
@@ -721,26 +749,87 @@ def run_allhic_optimization(args, group, prefix, clm, allhic):
     if args.logDist:
         cmd_list.append('--logDist')
 
-    # Resume whenever an initializer has provided a tour.  The initializer may
-    # be HapHiC fast sorting or external reference guidance.
-    if os.path.exists(f"{prefix}.tour"):
+    if getattr(args, 'optimizer', 'allhic') == 'cphasing':
+        cmd_list.extend(['--threads', str(args.optimizer_threads)])
+        if getattr(args, 'no_backbone', False):
+            cmd_list.append('--no-backbone')
+
+    # Resume whenever an initializer has provided a tour. Keep an independent
+    # snapshot because ALLHiC may overwrite or truncate the initializer before
+    # failing; in that case the pipeline must restore the HapHiC result.
+    tour_path = Path(f"{prefix}.tour")
+    fallback_path = Path("logs") / f"{prefix}.haphic_fallback.tour"
+    fallback_available = False
+    if tour_path.exists():
         cmd_list.append('--resume')
+        with open(tour_path) as stream:
+            fallback_available = any(
+                    line.strip() and not line.startswith('>') for line in stream
+                    )
+        if fallback_available:
+            shutil.copyfile(tour_path, fallback_path)
 
     if args.skipGA:
         cmd_list.append('--skipGA')
 
-    # run ALLHiC optimization
-    try:
-        subprocess.run(
-                cmd_list, check=True,
-                stdout=open('logs/{}.allhic_stdout.log'.format(prefix), 'w'),
-                stderr=open('logs/{}.allhic_stderr.log'.format(prefix), 'w')
+    stdout_path = 'logs/{}.allhic_stdout.log'.format(prefix)
+    stderr_path = 'logs/{}.allhic_stderr.log'.format(prefix)
+
+    def use_haphic_fallback(error):
+        if not fallback_available:
+            return False
+        shutil.copyfile(fallback_path, tour_path)
+        logger.warning(
+                '[{}] ALLHiC optimization failed: {}. Restored the HapHiC '
+                'sorting result from {} and continuing. Check {} and {}.'.format(
+                    prefix, error, fallback_path, stdout_path, stderr_path,
+                    )
                 )
-    except subprocess.CalledProcessError as e:
-        logger.error('[{}] ALLHiC optimization failed with exit status {}. '
-                     'Check logs/{}.allhic_stderr.log for key issues. Skipping optimization for this group.'.format(prefix, e.returncode, prefix))
-    except Exception as e:
-        logger.error('[{}] ALLHiC optimization failed: {}. Skipping.'.format(prefix, str(e)))
+        return True
+
+    # A process launch can transiently fail when several workers reach ALLHiC
+    # at once. Retry resource-exhaustion errors, then retain the initializer
+    # tour if ALLHiC still cannot complete.
+    for attempt in range(1, ALLHIC_MAX_ATTEMPTS + 1):
+        try:
+            log_mode = 'w' if attempt == 1 else 'a'
+            with open(stdout_path, log_mode) as stdout, open(stderr_path, log_mode) as stderr:
+                if attempt > 1:
+                    stdout.write('\n# ALLHiC retry attempt {}\n'.format(attempt))
+                    stderr.write('\n# ALLHiC retry attempt {}\n'.format(attempt))
+                subprocess.run(
+                        cmd_list, check=True,
+                        stdout=stdout,
+                        stderr=stderr,
+                        )
+            return True
+        except OSError as e:
+            if e.errno not in ALLHIC_RETRY_ERRNOS or attempt == ALLHIC_MAX_ATTEMPTS:
+                if use_haphic_fallback(e):
+                    return False
+                raise RuntimeError(
+                        '[{}] ALLHiC optimization could not be started after {} '
+                        'attempt(s): {}. Check {} and {}.'.format(
+                            prefix, attempt, e, stdout_path, stderr_path,
+                            )
+                        ) from e
+            delay = 2 ** (attempt - 1)
+            logger.warning(
+                    '[{}] ALLHiC process launch failed due to temporary resource '
+                    'exhaustion (attempt {}/{}): {}. Retrying in {}s.'.format(
+                        prefix, attempt, ALLHIC_MAX_ATTEMPTS, e, delay,
+                        )
+                    )
+            time.sleep(delay)
+        except subprocess.CalledProcessError as e:
+            if use_haphic_fallback('exit status {}'.format(e.returncode)):
+                return False
+            raise RuntimeError(
+                    '[{}] ALLHiC optimization failed with exit status {}. '
+                    'Check {} and {}.'.format(
+                        prefix, e.returncode, stdout_path, stderr_path,
+                        )
+                    ) from e
 
 def evaluate_tour_score(tour_file, fa_dict, sub_HT_dict, HT_index_dict):
     if not os.path.exists(tour_file):
@@ -970,6 +1059,12 @@ def parse_arguments():
         "--allhic_path", default='allhic', help='path to ALLHiC executable, default: %(default)s'
     )
     allhic_group.add_argument(
+            '--optimizer', choices={'allhic', 'cphasing'}, default='allhic',
+            help='optimizer used after fast sorting, default: %(default)s')
+    allhic_group.add_argument(
+            '--no-backbone', default=False, action='store_true',
+            help='disable cphasing-rs high-confidence path-block initialization, default: %(default)s')
+    allhic_group.add_argument(
             '--skip_allhic', default=False, action='store_true',
             help='skip the entire ALLHiC optimization step, default: %(default)s')
     allhic_group.add_argument(
@@ -1028,8 +1123,23 @@ def run(args, log_file=None):
     if args.quick_view:
         args.skip_allhic = True
 
-    # processes are always less than or equal to the number of input group files
-    processes = min(args.processes, len(args.groups))
+    # ALLHiC is an external process started by every worker. Keep that fan-out
+    # below the safe project-wide limit to avoid EAGAIN and file-descriptor
+    # exhaustion on fragmented assemblies with many groups.
+    processes = get_effective_processes(
+            args.processes, len(args.groups), args.skip_allhic,
+            )
+    args.optimizer_threads = (
+            max(1, args.processes // max(1, processes))
+            if args.optimizer == 'cphasing' else 1
+            )
+    if processes < min(args.processes, len(args.groups)):
+        logger.info(
+                'Capping worker processes at {} while ALLHiC optimization is '
+                'enabled (requested={}, groups={}).'.format(
+                    processes, args.processes, len(args.groups),
+                    )
+                )
 
     if processes > 1:
         p = Pool(processes)
@@ -1104,7 +1214,7 @@ def run(args, log_file=None):
 
     for group in args.groups:
         # parse group files and clm files
-        ctg_info_list, clm, prefix = parse_group(group, args.clm_dir, args.quick_view, args.skip_allhic)
+        ctg_info_list, clm, prefix = parse_group(group, args.clm_dir, args.quick_view, args.skip_allhic, args.optimizer)
         group_param_dict[group] = (prefix, clm)
         ctgs = [ctg for ctg, ctg_len in ctg_info_list]
         sub_HT_dict, HT_index_dict = get_sub_HT_dict(ctgs, HT_link_dict)

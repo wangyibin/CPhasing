@@ -25,13 +25,20 @@ cphasing pipeline -f draft.asm.fasta -pcd sample1.fastq.gz -pcd sample2.fastq.gz
 ```  
     
 !!! note
-    如果你希望，将不同cell的数据分别投递到不同的节点上跑，可以使用`cphasing mapper`参数，并最后使用`cphasing-rs porec-merge`将输出的`porec.gz` 文件合并为一个`.merge.porec.gz`, 然后再通过`-pct`参数输入。详细文档[:octicons-arrow-right-24:Mapper](CLI/mapper.md)
+    如果需要将不同 cell 的数据分别投递到多个节点，可以对每个 cell 运行一次`cphasing mapper`。该命令会生成`*.concat.pqs`比对目录；使用`cphasing-rs concat-merge sample1.concat.pqs sample2.concat.pqs -o sample.merge.concat.pqs -t 10`原生合并后，再通过`-pct`参数输入。详细文档[:octicons-arrow-right-24:Mapper](CLI/mapper.md)
    
-### 输入 **Pore-C table (`.porec.gz`)**:
-这种文件是由`cphasing mapper`产生的.
-```bash
-cphasing pipeline -f draft.asm.fasta -pct sample.porec.gz -t 10 -n 8:4
-```
+### 输入 **Pore-C 比对表或`concat.pqs`目录**:
+
+`-pct`同时支持旧的文本 Pore-C 表（`.porec.gz`）和`cphasing mapper`生成的比对层级`*.concat.pqs`（或`*.porec.pqs`）目录。
+
+=== "`concat.pqs`"
+    ```bash
+    cphasing pipeline -f draft.asm.fasta -pct sample.concat.pqs -t 10 -n 8:4
+    ```
+=== "`.porec.gz`"
+    ```bash
+    cphasing pipeline -f draft.asm.fasta -pct sample.porec.gz -t 10 -n 8:4
+    ```
 
 
 ### 输入**CiFi**数据
@@ -40,7 +47,7 @@ cphasing pipeline -f draft.asm.fasta -pct sample.porec.gz -t 10 -n 8:4
 cphasing pipeline -f draft.asm.fasta -pcd hific.fastq.gz --mm2-params "-x cifi" -t 10 -n 8:4
 ```
 !!! note 
-    CiFi的比对结果以`.porec.gz`结尾，处理方式与Pore-C一致，均可用`porec-merge`、`porec-intersect`等命令处理。
+    CiFi的比对结果与Pore-C使用相同的流程。`cphasing mapper`会生成`*.concat.pqs`目录，可直接通过`-pct`输入，也可使用`cphasing-rs concat-merge`、`cphasing-rs concat-intersect`等命令处理。
 
 ### 输入**Hi-C/Omni-C data**数据
 ```bash
@@ -70,6 +77,28 @@ cphasing pipeline -f draft.asm.fasta -hic1 Lib_R1.fastq.gz -hic2 Lib_R2.fastq.gz
     ```bash
     cphasing pipeline -f draft.asm.fasta -prs sample.pairs.gz -t 10 -n 8:4
     ```
+
+## 单倍体参考引导流程（`--mono-ref`）
+
+在常规 pipeline 中通过 `--mono-ref` 提供单倍体或近缘物种的参考 FASTA，即可启用参考引导：
+
+```bash
+cphasing pipeline -f draft.asm.fasta -pct sample.concat.pqs \
+    -t 10 -n 8:4 --mono-ref monoploid.fasta
+```
+
+指定该参数后，默认同时启用三个阶段：参考引导的 prepartition、每个 cluster 内的
+scaffold 排序与定向，以及最终染色体命名。它不会在 cluster 之间移动 contig。运行
+step 5 时，流程还会输出参考 dotplot：`5.plot/mono-reference.dotplot.png` 和 `.pdf`。
+
+可通过 `--disable-mono-prepartition`、`--disable-mono-guided-scaffolding` 或
+`--disable-mono-rename` 分别关闭各阶段。`--mono-aligner` 可选择 `minigraph`（默认）、
+`minimap2` 或 `wfmash`；`--mono-min-mapq`、`--mono-min-identity` 和 `--mono-force`
+用于控制参考比对及其缓存。`--first-cluster` 不能与自动 mono-reference prepartition
+同时使用；如需保留已有 cluster table，请同时设置 `--disable-mono-prepartition`。
+
+生成文件、可复用比对、不同 scaffolding 方法的兼容性和完整示例请参见
+[:octicons-arrow-right-24:参考引导 pipeline 命令说明](CLI/prepartition.md)。
 
 ### 跳过一些步骤
 ```bash
@@ -109,16 +138,40 @@ cphasing pipeline -f draft.asm.fasta -paf  sample.paf.gz -t 10 -n 8:4 -hcr -p AA
 cphasing pipeline -f draft.asm.fasta -paf sample.paf.gz -t 10 -hcr -p AAGCTT --collapsed-contigs collapsed.contigs.table
 ```
 
-## 通过Juicebox 人工调整基因组组装 [可以直接运行`6.curation/curation.cmd.sh`]
-- 首先需要生成两个文件：`.assembly` 和 `.hic`, 以下步骤依赖于[3d-dna](https://github.com/aidenlab/3d-dna) 软件，用户需自行安装。
+## 人工调整基因组组装（Curation） {#curation}
 
-```shell
-cphasing pairs2mnd sample.pairs.gz -o sample.mnd.txt
-cphasing utils agp2assembly groups.agp > groups.assembly
-bash ~/software/3d-dna/visualize/run-assembly-visualizer.sh sample.assembly sample.mnd.txt
+相较于 Juicebox，C-Studio 支持检查和手动调整塌缩 contig，因此推荐优先使用 C-Studio 进行人工调整；Juicebox 继续作为兼容的备选流程提供支持。
+
+### C-Studio（推荐）
+
+流程第 6 步会生成用于 [C-Studio](https://github.com/wangyibin/C-Studio) 导入的脚本：
+
+```bash
+cd 6.curation
+bash curation.c-studio.cmd.sh
 ```
+
+脚本会创建 `c-studio_import` 目录，其中包含 `input.mcool` 和自动选择的 `input.agp`；如果相应文件存在，还会加入 `coverage.bg`、`input.gfa` 和 `ref.align.paf`。在 C-Studio 中直接导入该目录即可。单独生成参考比对、接触矩阵或深度文件的命令见 `c-studio_import/README.md`。
+
+从远程服务器下载时，建议在打包时展开软链接：
+
+```bash
+tar -chzf c-studio_import.tar.gz c-studio_import
+```
+
+### Juicebox（备选）
+
+运行 pipeline 自动生成的脚本即可创建 Juicebox 所需文件：
+
+```bash
+cd 6.curation
+bash curation.JBAT.cmd.sh
+```
+
 !!! note
-    如果contig进行嵌合纠错，请使用`groups.corrected.agp`，并从原始的`pairs.gz`通过`cphasing-rs pairs-break`  生成一个新的 `corrected.pairs.gz`。
+    无论是否启用嵌合纠错，公开供下游使用的 AGP 均为
+    `4.scaffolding/groups.final.agp`。该脚本会选择最终 AGP 及与其匹配的 contacts；
+    请勿改用中间文件 `groups.corrected.agp`，也无需手动运行 `pairs-break`。
     
 
 - 调整完后生成agp和fasta文件

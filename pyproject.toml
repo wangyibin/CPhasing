@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=80.10.1,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cphasing"
+description = "Phasing and scaffolding polyploid genomes based on Pore-C, HiFi-C/CiFi or Hi-C data"
+requires-python = "==3.12.0.*"
+# Python dependencies are aligned with pixi.toml via requirements.txt.
+dynamic = ["version", "dependencies"]
+authors = [
+    {name = "Yibin Wang", email = "yibinwang96@outlook.com"},
+    {name = "Xingtan Zhang", email = "zhangxingtan@caas.cn"},
+]
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.urls]
+Homepage = "https://github.com/wangyibin/CPhasing"
+
+[project.optional-dependencies]
+fast-plot = ["PyMuPDF>=1.26,<2", "pyvips[binary]>=3,<4"]
+
+[tool.setuptools]
+script-files = ["bin/cphasing", "bin/cphasing-cli"]
+include-package-data = false
+zip-safe = false
+
+[tool.setuptools.packages.find]
+include = ["cphasing", "cphasing.*"]
+namespaces = false
+
+[tool.setuptools.dynamic]
+version = {attr = "cphasing.__version__"}
+dependencies = {file = ["requirements.txt"]}

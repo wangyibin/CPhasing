@@ -57,7 +57,7 @@ tags:
     source ./CPhasing*/bin/activate_cphasing
 
     # Deactivate
-    source deactivate 
+    source ./CPhasing*/bin/deactivate_cphasing
     ```
     !!! note
         For the first configuration, run it when the network is accessible.
@@ -91,7 +91,22 @@ tags:
         Once the migration script finishes, you can safely activate the environment using the normal `activate_cphasing` tool.
 
 
+=== "Pixi from source"
+    The activation script prepares dependencies from `pixi.toml`, then checks, downloads or builds the required native components. Both `linux-64` and `linux-aarch64` are supported. First activation requires network access and may compile components.
+
+    ```bash
+    git clone https://github.com/wangyibin/CPhasing.git
+    cd CPhasing
+    source bin/activate_cphasing
+    cphasing --help
+    cphasing-rs --version
+    ```
+
+    For methylation workflows, use `source bin/activate_cphasing methalign`. `pbmm2` and `pb-cpg-tools` are installed only on `linux-64`; `sparse_dot_mkl` is also limited to `linux-64`.
+
 === "conda"
+    `environment.yml` mirrors the default `linux-64` dependencies in `pixi.toml`. Use Pixi on ARM64 to avoid the x86-64-only `sparse_dot_mkl` dependency. Optional `methalign`, `docs` and evaluation dependencies are separate. Conda does not run the native component installer: obtain native programs from a matching release bundle, or use the Pixi source installation above.
+
     Download the CPhasing and install environment by conda
     ```shell
     git clone https://github.com/wangyibin/CPhasing.git
@@ -99,6 +114,7 @@ tags:
     cd CPhasing
     conda env create -f environment.yml
     conda activate cphasing
+    python -m pip install --no-deps --no-build-isolation .
 
     ```
     Add the following to the `~/.bash_profile`
@@ -112,31 +128,44 @@ tags:
         export LD_LIBRARY_PATH=/path/to/anaconda3/envs/cphasing/lib:$LD_LIBRARY_PATH
         ```
 
-=== "custom"
-    #### Install C-Phasing
+=== "Custom"
+    To manage dependencies yourself, first activate your chosen Python environment, then install from source. The project uses `pyproject.toml` for build configuration, reads its version from `cphasing/__init__.py`, and reads Python dependencies from `requirements.txt`:
     ```bash
-    ## Download C-Phasing and install python dependencies
     git clone https://github.com/wangyibin/CPhasing.git
     cd CPhasing
-    pip install .
+    # Python 3.12.0 (matching pixi.toml)
+    python -m pip install .
+    ```
 
-    ```
-    Add following to the `~/.bash_profile` or `~/.bashrc`
+    Installation provides the `cphasing` and `cphasing-cli` commands in the active Python environment; setting `PYTHONPATH` is unnecessary. For development, use `python -m pip install -e .` so that source changes take effect directly.
+
+    !!! note "Dependencies and external tools"
+        Installing the Python package with `pip` does not build or install external programs such as `cphasing-rs`, `_chromap`, or `allhic`. Install tools compatible with your platform separately and add their directory to `PATH`. Dependencies such as `graph-tool` need to be installed beforehand using Conda or another suitable method. Use `python -m pip install --no-deps .` only when all dependencies in `requirements.txt` are already satisfied.
+
+    If using the tools bundled in the source directory's `bin/`, add the following to `~/.bash_profile` or `~/.bashrc`, replacing the example path with the actual path. The bundled binaries must be compatible with your system architecture:
     ```bash title="~/.bash_profile" 
-    export PATH=/path/to/CPhasing/bin:$PATH
+    export PATH="$PATH:/path/to/CPhasing/bin"
     ```
+
+    After loading the path configuration, check the command entry points:
+    ```bash
+    cphasing --help
+    cphasing-rs --version
+    ```
+    `cphasing-cli` also checks ALLHiC at startup, so install a compatible `allhic` first.
+
     #### Dependencies
     1. For core function  
         - [bedtools](https://bedtools.readthedocs.io/en/latest/)  
         - [seqkit](https://bioinf.shenwei.me/seqkit/)  
         - [pigz](https://github.com/madler/pigz)  
     2. For Pore-C pipeline   
-        - [minimap2](https://github.com/lh3/minimap2)(>= v2.24)  
+        - [minimap2](https://github.com/lh3/minimap2)(>= v2.28, < v3)
     
 
 ## Detailed Software & Library Dependencies
 ??? info "Detailed Software & Library Dependencies (Click to expand)"
-    CPhasing automatically resolves all dependencies. Below is the full directory of required tools and libraries:
+    CPhasing automatically resolves all dependencies. The main dependencies are listed below; `pixi.toml` is the source of truth for all versions and platform constraints.
 
     ### 1. Core Bioinformatics Tools
     ```plaintext
@@ -232,7 +261,7 @@ The bundled example workflow can be completed using approximately 8 CPU threads 
 
 ## Installation Verification (Example Run)
 
-To verify that CPhasing and all its required external dependencies are correctly configured, we provide a pre-packaged lightweight example dataset and an automated verification script. For more info, see the full [examples/README.md](../../examples/README.md) guide.
+To verify that CPhasing and all its required external dependencies are correctly configured, we provide a pre-packaged lightweight example dataset and an automated verification script. For more info, see the full [examples/README.md](https://github.com/wangyibin/CPhasing/blob/main/examples/README.md) guide.
 
 
 ### Step 1: Download the Example Dataset

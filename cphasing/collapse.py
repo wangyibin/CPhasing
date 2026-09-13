@@ -314,7 +314,7 @@ class CollapseFromGfa:
     """
     def __init__(self, gfa, peak_value=None):
         self.gfa = gfa
-        self.depth_file = Path(self.gfa.name).with_suffix(".depth") 
+        self.depth_file = Path(Path(self.gfa).name).with_suffix(".depth")
         self.peak_value = peak_value
 
     def parse_gfa(self):
@@ -479,6 +479,8 @@ class CollapsedRescue:
         self.min_cis_weight = min_cis_weight
         self.min_weight = min_weight
         self.only_unplaced_rescue = only_unplaced_rescue
+        if threads < 1:
+            raise ValueError("threads must be greater than or equal to 1")
         self.threads = threads
         self.disable_conflict_check = disable_conflict_check
 
@@ -816,6 +818,10 @@ class CollapsedRescue:
         P_weak_idx_list = []
         P_allelic_sim_list = []
         total_hap_groups = len(self.hap_groups)
+        if total_hap_groups == 0:
+            raise ValueError(
+                "Cannot rescue collapsed contigs: the cluster table contains no groups."
+            )
         logger.info(f"Segmenting rescue into {total_hap_groups} homological groups to parallelize kprune...")
         kprune_workdir = Path("collapsed_kprune_workdir")
         kprune_workdir.mkdir(exist_ok=True)
@@ -1295,10 +1301,11 @@ class CollapsedRescue:
                     conflicted_candidates = []
 
                     for candidate_idx, score in candidates:
+                        contig_name = idx_to_vertices[contigs_idx[j]]
                         logger.debug(
-                            f"Evaluating candidate group {candidate_idx} for contig {idx_to_vertices[
-                                contigs_idx[j]
-                            ]} (Score: {score:.2f}, Primary: {primary_score:.2f})"
+                            f"Evaluating candidate group {candidate_idx} for "
+                            f"contig {contig_name} (Score: {score:.2f}, "
+                            f"Primary: {primary_score:.2f})"
                         )
                         if rescued_count >= (cn - 1):
                             break
@@ -1953,6 +1960,3 @@ if __name__ == "__main__":
     dup_contigs_path = sys.argv[2]
     output = sys.argv[3]
     convert_matrix_with_dup_contigs(cool, dup_contigs_path, output)
-        
-        
-        

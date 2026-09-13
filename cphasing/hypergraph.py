@@ -92,7 +92,6 @@ class Extractor:
         self.split_contig_boundarys = split_contig_boundarys
         self.max_q0_ratio = max_q0_ratio
         self.low_memory = low_memory
-
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -647,7 +646,6 @@ class Extractor:
         self.pairs_pathes = listify(pairs_pathes)
         self.contig_idx = contig_idx
         self.contigsizes = contigsizes
-        
         max_length = max(self.contigsizes.values())
         if max_length < 2**32 / 2:
             self.pos_dtype = pl.UInt32
@@ -1397,7 +1395,8 @@ def process_pore_c_table(df, contig_idx, contigsizes, threads=1,
                             min_alignments=50, is_parquet=False,
                             edge_length=2e6, split_length=None,
                             split_contig_boundarys=None,
-                            mapping_df=None, mapping_df_len=None, split_map=None
+                            mapping_df=None, mapping_df_len=None, split_map=None,
+                            dense_read_ids=False
                           ):
     
     if isinstance(df, pl.DataFrame):
@@ -1458,15 +1457,6 @@ def process_pore_c_table(df, contig_idx, contigsizes, threads=1,
         
     df = df.select(['read_idx', 'chrom_idx', 'mapping_quality'])
 
-    df = df.with_columns([
-        pl.col('chrom_idx').n_unique().over('read_idx').alias('chrom_idx_nunique')
-    ])
-    
-    df = df.filter(
-        (pl.col('chrom_idx_nunique') >= min_order) & 
-        (pl.col('chrom_idx_nunique') <= max_order)
-    )
-
     df = (
         df
         .group_by(['read_idx', 'chrom_idx'])
@@ -1476,9 +1466,96 @@ def process_pore_c_table(df, contig_idx, contigsizes, threads=1,
         ])
     )
 
+    if dense_read_ids:
+        # Reuse the order table as the sorted, dense read-ID mapping.
+        # Filter before numbering so discarded reads leave no index gaps.
+        df = df.cache()
+        read_idx_map = (
+            df.group_by("read_idx")
+            .agg(pl.len().alias("__read_order"))
+            .filter(
+                (pl.col("__read_order") >= min_order) &
+                (pl.col("__read_order") <= max_order)
+            )
+            .select("read_idx")
+            .sort("read_idx")
+            .with_row_index("__dense_read_idx")
+        )
+        return (
+            df.join(read_idx_map, on="read_idx", how="inner")
+            .drop("read_idx")
+            .rename({"__dense_read_idx": "read_idx"})
+            .with_columns(pl.col("read_idx").cast(pl.UInt64))
+            .select("chrom_idx", "mapping_quality", "chrom_idx_count", "read_idx")
+            .collect()
+        )
+
+    # One row per (read, contig) now: row count equals the read's order.
+    # Filtering here avoids a distinct-count window over all raw monomers.
+    df = df.with_columns(pl.len().over('read_idx').alias('chrom_idx_nunique'))
+    df = df.filter(
+        (pl.col('chrom_idx_nunique') >= min_order) &
+        (pl.col('chrom_idx_nunique') <= max_order)
+    )
+
     df = df.select(['read_idx', 'chrom_idx', 'mapping_quality', 'chrom_idx_count'])
 
     return df.collect()
+
+
+def process_concat_pqs_shard(shard, contig_idx, contigsizes,
+                             min_order=2, max_order=10, min_quality=1,
+                             edge_length=2e6, split_length=None,
+                             split_contig_boundarys=None, hcr_df=None,
+                             hcr_invert=False, mapping_df=None,
+                             mapping_df_len=None, split_map=None, dense_read_ids=False):
+    """Load and aggregate one complete-read concat PQS shard."""
+    needs_position = bool(edge_length or split_length or hcr_df is not None)
+    columns = ["read_idx", "chrom", "mapping_quality"]
+    if needs_position:
+        columns[2:2] = ["start", "end"]
+
+    df = pl.read_parquet(shard, columns=columns)
+    if min_quality > 0:
+        df = df.filter(pl.col("mapping_quality") >= min_quality)
+
+    if hcr_df is not None and df.height > 0:
+        df = (
+            df.with_columns(
+                (pl.col("start") + (pl.col("end") - pl.col("start")) // 2)
+                .cast(pl.UInt64)
+                .alias("pos")
+            )
+            .sort("pos")
+            .join_asof(hcr_df, on="pos", by="chrom", strategy="backward")
+        )
+        is_overlapping = (
+            (pl.col("pos") < pl.col("end_bed"))
+            & pl.col("end_bed").is_not_null()
+        )
+        df = df.filter(~is_overlapping if hcr_invert else is_overlapping)
+        # Subsequent read/contig aggregation does not depend on row order.
+        df = df.drop(["pos", "end_bed"])
+
+    return process_pore_c_table(
+        df,
+        contig_idx,
+        contigsizes,
+        min_order=min_order,
+        max_order=max_order,
+        edge_length=edge_length,
+        split_length=split_length,
+        split_contig_boundarys=split_contig_boundarys,
+        mapping_df=mapping_df,
+        mapping_df_len=mapping_df_len,
+        split_map=split_map,
+        dense_read_ids=dense_read_ids,
+    )
+
+def _process_concat_pqs_shard_dense(*args):
+    """Filter read order and assign dense local IDs using one read table."""
+    return process_concat_pqs_shard(*args, dense_read_ids=True)
+
 
 class HyperExtractor:
     """
@@ -1554,6 +1631,8 @@ class HyperExtractor:
         os.environ["POLARS_MAX_THREADS"] = str(threads)
 
         self.is_parquet = is_parquet
+        self.is_concat_pqs = False
+        self.concat_hcr_df = None
 
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -1588,9 +1667,9 @@ class HyperExtractor:
                 porec_prefix = str(Path(self.pore_c_table_pathes[0]).name).replace(".gz", "").rsplit(".", 1)[0]
                 if str(self.pore_c_table_pathes[0]).endswith(".gz"):
                     cmd0 = decompress_cmd(str(self.pore_c_table_pathes[0]), str(self.threads))
-                    cmd = f"{' '.join(cmd0)} 2>{self.log_dir}/{porec_prefix}.decompress.hcr.log | cphasing-rs porec-intersect - {self.hcr_bed} -o temp.{porec_prefix}.hcr.porec.gz"
+                    cmd = f"{' '.join(cmd0)} 2>{self.log_dir}/{porec_prefix}.decompress.hcr.log | cphasing-rs concat-intersect - {self.hcr_bed} -o temp.{porec_prefix}.hcr.porec.gz"
                 else:
-                    cmd = f"cphasing-rs porec-intersect {self.pore_c_table_pathes[0]} {self.hcr_bed} -o temp.{porec_prefix}.hcr.porec.gz"
+                    cmd = f"cphasing-rs concat-intersect {self.pore_c_table_pathes[0]} {self.hcr_bed} -o temp.{porec_prefix}.hcr.porec.gz"
                 if self.hcr_invert:
                     cmd += " --invert"
 
@@ -1651,7 +1730,7 @@ class HyperExtractor:
             else:
                 def get_file(x):
                     porec_prefix = str(Path(x).name).replace(".gz", "").rsplit(".", 1)[0]
-                    cmd = f"cphasing-rs porec-intersect {x} {self.hcr_bed} -o temp.{porec_prefix}.hcr.porec.gz"
+                    cmd = f"cphasing-rs concat-intersect {x} {self.hcr_bed} -o temp.{porec_prefix}.hcr.porec.gz"
                     if self.hcr_invert:
                         cmd += " --invert"
                     process = Popen(cmd, shell=True, stdout=PIPE, stderr=PIPE)
@@ -1703,6 +1782,57 @@ class HyperExtractor:
         """
         logger.info("Loading Pore-C table ...")
         pl.enable_string_cache()
+
+        directory_inputs = [Path(path) for path in self.pore_c_table_pathes
+                            if Path(path).is_dir()]
+        if directory_inputs:
+            if len(directory_inputs) != len(self.pore_c_table_pathes):
+                raise ValueError(
+                    "Mixing concat.pqs directories and text Pore-C tables is not supported; "
+                    "merge or process them separately"
+                )
+
+            shards = []
+            for path in directory_inputs:
+                pqs = PQS(path=path, threads=self.threads)
+                pqs.init_read()
+                if not pqs.is_concat():
+                    raise ValueError(f"{path} is not a concat.pqs/porec.pqs input")
+                shards.extend(pqs.concat_shards(min_mapq=self.min_quality))
+
+            if not shards:
+                raise ValueError(
+                    f"No Parquet shards satisfy mapping quality {self.min_quality}"
+                )
+
+            if self.hcr_bed:
+                self.concat_hcr_df = (
+                    pl.read_csv(
+                        self.hcr_bed,
+                        separator="\t",
+                        has_header=False,
+                        new_columns=["chrom", "start_bed", "end_bed"],
+                        dtypes={
+                            "chrom": pl.Categorical,
+                            # concat PQS coordinates may be either UInt32 or
+                            # UInt64.  Promote HCR coordinates so join_asof is
+                            # valid for both without truncating large contigs.
+                            "start_bed": pl.UInt64,
+                            "end_bed": pl.UInt64,
+                        },
+                    )
+                    .sort("start_bed")
+                    .rename({"start_bed": "pos"})
+                )
+
+            self.is_concat_pqs = True
+            logger.info(
+                "Load %d complete-read shards from %d concat PQS input(s)",
+                len(shards),
+                len(directory_inputs),
+            )
+            return shards
+
         if self.edge_length or self.split_length or self.hcr_bed:
             columns = ['read_idx', 'chrom', 'start', 'end', 'mapping_quality']
             schema = {'read_idx': pl.UInt32, 
@@ -1805,7 +1935,7 @@ class HyperExtractor:
         >>> H, vertices = generate_hypergraph("pore_c.pq")
         """
         logger.info("Processing Pore-C table ...")
-        logger.info(f"Only retained Pore-C concatemer that: \n"
+        logger.info(f"Only retained Pore-C monomer that: \n"
                         # f"\talignment length >= {self.min_alignments} and \n"
                         # f"\t{self.min_order} <= contig order <= {self.max_order} and  \n"
                         f"\tmapping_quality >= {self.min_quality}")
@@ -1817,7 +1947,28 @@ class HyperExtractor:
         args = []
 
         logger.debug("Processing Pore-C table ...")
-        if len(self.pore_c_tables) > 1:
+        if self.is_concat_pqs:
+            jobs = min(self.threads, len(self.pore_c_tables))
+            res = Parallel(n_jobs=jobs, backend="threading")(
+                delayed(_process_concat_pqs_shard_dense)(
+                    shard,
+                    self.contig_idx,
+                    self.contigsizes,
+                    self.min_order,
+                    self.max_order,
+                    self.min_quality,
+                    self.edge_length,
+                    self.split_length,
+                    self.split_contig_boundarys,
+                    self.concat_hcr_df,
+                    self.hcr_invert,
+                    self.mapping_df,
+                    self.mapping_df_len,
+                    self.split_map,
+                )
+                for shard in self.pore_c_tables
+            )
+        elif len(self.pore_c_tables) > 1:
             for i, pore_c_table in enumerate(self.pore_c_tables):
                 args.append((pore_c_table, self.contig_idx, 
                              self.contigsizes, threads_2, 
@@ -1871,7 +2022,15 @@ class HyperExtractor:
         current_read_idx_offset = 0
         for i in range(len(res)):
             if len(res[i]) > 0:
-                res[i] = res[i].with_columns(pl.col("read_idx") + current_read_idx_offset)
+                if self.is_concat_pqs:
+                    res[i] = res[i].with_columns(
+                        pl.col("read_idx")
+                        + pl.lit(current_read_idx_offset, dtype=pl.UInt64)
+                    )
+                else:
+                    res[i] = res[i].with_columns(
+                        pl.col("read_idx") + current_read_idx_offset
+                    )
                 current_read_idx_offset = res[i]["read_idx"].max() + 1
 
         full_df = pl.concat(res).sort("chrom_idx")

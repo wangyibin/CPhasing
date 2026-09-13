@@ -69,7 +69,6 @@ sentinel_file="$env_dir/.install_success"
 if [ ! -f "$sentinel_file" ] || [ ! -d "$env_dir/bin" ]; then
     echo "Installing/verifying CPhasing environment (${env_name})..."
     
-    rm -rf "$env_dir"
 
     if pixi install --manifest-path "$software_dir/pixi.toml" -e "$env_name"; then
         mkdir -p "$env_dir"
@@ -83,7 +82,14 @@ if [ ! -f "$sentinel_file" ] || [ ! -d "$env_dir/bin" ]; then
     fi
 fi
 
-export LD_LIBRARY_PATH="$software_dir/.pixi/envs/default/lib:$LD_LIBRARY_PATH"
+# Python is now available from the selected runtime environment. This check
+# skips builds for matching Release bundles and previously installed components.
+if ! "$env_dir/bin/python" "$software_dir/scripts/install_native.py" --environment "$env_name"; then
+    echo "[CPhasing] Activation stopped because native component installation failed."
+    return 1 2>/dev/null || exit 1
+fi
+
+export LD_LIBRARY_PATH="$env_dir/lib:$LD_LIBRARY_PATH"
 export PATH=$software_dir/bin:$PATH
 export PYTHONPATH=$software_dir:$PYTHONPATH
 unset PERL5LIB

@@ -145,3 +145,31 @@ scripts/simulation/simulate_porec_data.py
 examples/data
 examples/example_data.tar.gz
 examples/cphasing_output*
+benchmark_*
+tests/
+# Native release assembly (sources, toolchains and artifacts stay out of Git).
+/.release-work/
+/release-artifacts/
+
+# Keep selected regression tests while ignoring local test outputs.
+!/tests/
+/tests/*
+!/tests/test_release_packaging.py
+!/tests/test_gfa_reassemble_evidence.py
+
+/vendor
+/share/cphasing/build 
+/share/licenses/
+
+/.native-install.json
+/.native-install.lock
+/scripts/native-build/pixi.lock
+/scripts/native-build/.pixi/
+!/tests/test_native_activation.py
+
+/.native-envs/
+/bin/cphasing-rs
+/bin/_chromap
+
+/.native-install-chromap.json
+/.native-install-cphasing-rs.json

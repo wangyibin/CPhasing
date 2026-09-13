@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import logging
+import importlib
 import os
 import os.path as op
 import re
@@ -38,6 +39,7 @@ from pathlib import Path
 from scipy.sparse import triu, coo_matrix, csr_matrix
 
 from .agp import import_agp
+from .paf import paf_identity
 from .utilities import to_humanized, to_humanized2, chrom_ticks_convert
 
 # from line_profiler import profile 
@@ -238,8 +240,9 @@ def plot_reference_dotplot(
                 continue
             if block_length <= 0:
                 continue
-            identity = matches / block_length
-            if mapq < min_mapq or identity < min_identity:
+            identity = paf_identity(fields)
+            if (identity is None or mapq < min_mapq
+                    or identity < min_identity):
                 continue
             query = fields[0]
             target = fields[5]
@@ -373,25 +376,37 @@ def plot_reference_dotplot(
     longest_x_label = max(map(len, (label for label, _, _ in homolog_ranges)))
     longest_y_label = max(map(len, reference_order))
     longest_label = max(longest_x_label, longest_y_label)
-    figure_side = min(
-        3.6,
-        max(2.4, 2.325 + 0.0375 * category_count + 0.006 * longest_label),
+    genome_megabases = max(total_scaffold_length, total_reference_length) / 1e6
+    genome_size_term = max(0.0, np.log10(max(genome_megabases, 1.0)))
+    # Nature's double-column width is 183 mm and its main-figure height
+    # limit is 170 mm.  Expand large genomes to that printable envelope.
+    figure_width = min(
+        183 / 25.4,
+        max(
+            2.4,
+            2.4
+            + 1.4 * genome_size_term
+            + 0.07 * category_count
+            + 0.006 * longest_label,
+        ),
     )
+    figure_height = min(170 / 25.4, figure_width)
     base_fontsize = max(
-        5.5,
+        5.0,
         min(
-            8.0,
-            8.2
+            7.0,
+            7.0
             - 0.045 * max(0, category_count - 10)
             - 0.015 * max(0, longest_label - 10),
         ),
     )
     tick_fontsize = max(5.0, base_fontsize - 0.5)
-    axis_fontsize = base_fontsize + 0.5
+    axis_fontsize = min(7.0, base_fontsize + 0.5)
     x_rotation = 45 if len(homolog_ranges) > 8 or longest_x_label > 6 else 0
     segment_count = len(forward_segments) + len(reverse_segments)
-    segment_linewidth = max(0.18, min(0.55, 1.4 / np.log10(segment_count + 10)))
-    segment_alpha = max(0.28, min(0.62, 2.0 / np.log10(segment_count + 100)))
+    segment_linewidth = max(0.35, min(0.75, 2.2 / np.log10(segment_count + 10)))
+    segment_alpha = max(0.40, min(0.72, 2.8 / np.log10(segment_count + 100)))
+    rasterize_segments = segment_count > 250000
 
     nature_style = {
         "font.family": "sans-serif",
@@ -402,11 +417,12 @@ def plot_reference_dotplot(
         "axes.spines.top": True,
         "legend.frameon": False,
         "pdf.fonttype": 42,
+        "svg.fonttype": "none",
     }
     previous_style = {key: mpl.rcParams[key] for key in nature_style}
     mpl.rcParams.update(nature_style)
 
-    fig, ax = plt.subplots(figsize=(figure_side, figure_side))
+    fig, ax = plt.subplots(figsize=(figure_width, figure_height))
     for spine in ax.spines.values():
         spine.set_visible(True)
         spine.set_linewidth(0.8)
@@ -417,7 +433,7 @@ def plot_reference_dotplot(
                 colors="#0F4D92",
                 linewidths=segment_linewidth,
                 alpha=segment_alpha,
-                rasterized=True,
+                rasterized=rasterize_segments,
             )
         )
     if reverse_segments:
@@ -427,7 +443,7 @@ def plot_reference_dotplot(
                 colors="#B64342",
                 linewidths=segment_linewidth,
                 alpha=segment_alpha,
-                rasterized=True,
+                rasterized=rasterize_segments,
             )
         )
 
@@ -481,7 +497,8 @@ def plot_reference_dotplot(
         "forward": len(forward_segments),
         "reverse": len(reverse_segments),
         "homologs": [label for label, _, _ in homolog_ranges],
-        "figure_side_inches": figure_side,
+        "figure_side_inches": figure_width,
+        "figure_height_inches": figure_height,
         "font_size_pt": base_fontsize,
         "eligible_paf_records": eligible_alignment_count,
         "excluded_by_explicit_limit": eligible_alignment_count - len(candidates),
@@ -1354,8 +1371,9 @@ def build_bin_mapping(cool, agp_df, bin_size, coarsen_factor=1):
     contig_ends = contig_bins['end'].values
     
     mapping_dict = defaultdict(list)
+    copy_indices = agp_df.groupby('id', sort=False).cumcount().to_numpy()
 
-    for chrom_name, row in agp_df.iterrows():
+    for copy_index, (chrom_name, row) in zip(copy_indices, agp_df.iterrows()):
         contig_name = row.id
         orientation = row.orientation
         agp_start = row.start - 1 
@@ -1394,14 +1412,23 @@ def build_bin_mapping(cool, agp_df, bin_size, coarsen_factor=1):
         new_bin_ids = base_offset + rel_bin_indices
 
         for ob, nb in zip(old_bin_ids, new_bin_ids):
-            mapping_dict[ob].append(nb)
+            mapping_dict[ob].append((nb, contig_name, copy_index))
 
     map_data = []
-    for ob, nbs in mapping_dict.items():
-        for nb in nbs:
-            map_data.append((ob, nb))
+    for ob, mappings in mapping_dict.items():
+        for nb, contig_name, copy_index in mappings:
+            map_data.append((ob, nb, contig_name, copy_index))
 
-    map_pl = pl.DataFrame(map_data, schema={'old': pl.Int32, 'new': pl.Int32})
+    map_pl = pl.DataFrame(
+        map_data,
+        schema={
+            'old': pl.Int32,
+            'new': pl.Int32,
+            'source_contig': pl.String,
+            'copy_index': pl.Int32,
+        },
+        orient='row',
+    )
     
     return map_pl, new_bins_df
 
@@ -1443,8 +1470,9 @@ def build_bin_mapping(cool, agp_df, bin_size, coarsen_factor=1):
 
 #     return True
 
-def process_chunk(chunk_df, map_pl, temp_path, chunk_idx, bin_dtype, count_dtype):
-    chunk_pl = pl.from_pandas(chunk_df)
+def process_chunk(chunk_df, map_pl, temp_path, chunk_idx, bin_dtype, count_dtype,
+                  distribute_copies=False):
+    chunk_pl = pl.from_pandas(chunk_df).with_row_index('_pixel_id')
 
     chunk_pl = chunk_pl.filter((pl.col('bin1_id') >= 0) & (pl.col('bin2_id') >= 0))
     if chunk_pl.height == 0:
@@ -1455,19 +1483,43 @@ def process_chunk(chunk_df, map_pl, temp_path, chunk_idx, bin_dtype, count_dtype
         pl.col('bin2_id').cast(pl.Int32)
     ])
 
-    chunk_mapped = chunk_pl.join(
-        map_pl, left_on='bin1_id', right_on='old', how='inner'
-    ).rename({'new': 'new_bin1_id'})
+    bin1_map = map_pl.rename({
+        'old': 'bin1_id',
+        'new': 'new_bin1_id',
+        'source_contig': 'source_contig1',
+        'copy_index': 'copy_index1',
+    })
+    bin2_map = map_pl.rename({
+        'old': 'bin2_id',
+        'new': 'new_bin2_id',
+        'source_contig': 'source_contig2',
+        'copy_index': 'copy_index2',
+    })
+
+    chunk_mapped = chunk_pl.join(bin1_map, on='bin1_id', how='inner')
 
     if chunk_mapped.height == 0:
         return False
 
-    chunk_mapped = chunk_mapped.join(
-        map_pl, left_on='bin2_id', right_on='old', how='inner'
-    ).rename({'new': 'new_bin2_id'})
+    chunk_mapped = chunk_mapped.join(bin2_map, on='bin2_id', how='inner')
 
     if chunk_mapped.height == 0:
         return False
+
+    if distribute_copies:
+        # A cis contact from a repeated contig is assigned only to matching
+        # copies. Contacts between different contigs use all copy combinations.
+        chunk_mapped = chunk_mapped.filter(
+            (pl.col('source_contig1') != pl.col('source_contig2'))
+            | (pl.col('copy_index1') == pl.col('copy_index2'))
+        )
+        if chunk_mapped.height == 0:
+            return False
+        chunk_mapped = chunk_mapped.with_columns(
+            (pl.col('count').cast(pl.Float64)
+             / pl.len().over('_pixel_id')).alias('count')
+        )
+        count_dtype = pl.Float64
     
     final_pl = chunk_mapped.select([
         pl.when(pl.col('new_bin1_id') > pl.col('new_bin2_id'))
@@ -1489,7 +1541,8 @@ def process_chunk(chunk_df, map_pl, temp_path, chunk_idx, bin_dtype, count_dtype
 
     return True
 
-def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4, coarsen_factor=1):
+def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
+                  coarsen_factor=1, auto_copy=True):
 
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1497,6 +1550,15 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4, coarse
     
     cool = cooler.Cooler(matrix)
     agp_df, _ = import_agp(agp)
+    duplicated_contigs = agp_df['id'].duplicated(keep=False)
+    distribute_copies = auto_copy and duplicated_contigs.any()
+    if distribute_copies:
+        copy_counts = agp_df.loc[duplicated_contigs, 'id'].value_counts()
+        logger.info(
+            "Detected %d repeated AGP components; distributing their contact "
+            "signal across copies.",
+            len(copy_counts),
+        )
     bin_size = int(cool.binsize)
 
     target_bin_size = bin_size * coarsen_factor
@@ -1554,6 +1616,8 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4, coarse
                 count_dtype = pl.Int32
             else:
                 count_dtype = pl.Float32 
+            if distribute_copies:
+                count_dtype = pl.Float64
 
             future = executor.submit(
                 process_chunk, 
@@ -1562,7 +1626,8 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4, coarse
                 temp_path, 
                 chunk_idx, 
                 bin_dtype, 
-                count_dtype
+                count_dtype,
+                distribute_copies,
             )
             futures.append(future)
             chunk_idx += 1
@@ -1618,7 +1683,7 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4, coarse
         output_cool,
         new_bins_df,
         pixel_iterator(), 
-        dtypes={'count': 'float64' if count_dtype == pl.Float32 else 'int64',
+        dtypes={'count': 'float64' if count_dtype in (pl.Float32, pl.Float64) else 'int64',
                 'bin1_id': 'int32' if bin_dtype == pl.Int32 else 'int64',
                 'bin2_id': 'int32' if bin_dtype == pl.Int32 else 'int64',
                 },
@@ -2020,6 +2085,98 @@ def apply_chrom_order_to_matrix(matrix, chrom_offset, order_idx):
     return newM, new_offset
 
 
+def _load_png_backend():
+    return importlib.import_module("pymupdf"), importlib.import_module("pyvips")
+
+
+def _pdf_to_png(pdf, output, dpi, backend):
+    mupdf, vips = backend
+    output = Path(output)
+    # Only replace the destination once encoding succeeds.
+    with tempfile.TemporaryDirectory(prefix=".cphasing-png-", dir=output.parent) as tmp:
+        temporary_png = Path(tmp) / "image.png"
+        with mupdf.open(str(pdf)) as document:
+            pixmap = document[0].get_pixmap(
+                dpi=int(dpi), colorspace=mupdf.csRGB, alpha=False
+            )
+            samples = pixmap.samples
+            image = vips.Image.new_from_memory(
+                samples, pixmap.width, pixmap.height, 3, "uchar"
+            ).copy(xres=dpi / 25.4, yres=dpi / 25.4)
+            image.pngsave(
+                str(temporary_png), compression=3, interlace=False, palette=False
+            )
+        os.replace(temporary_png, output)
+
+
+def save_heatmap_outputs(figure, output, dpi):
+    """Save PDFs first and derive opaque PNGs from the same PDF when possible.
+
+    Other formats and transparent figures retain Matplotlib export behavior.
+    PNG-only requests use a temporary PDF next to the requested output.
+    """
+    import matplotlib as mpl
+    from matplotlib.colors import to_rgba
+
+    outputs = [output] if isinstance(output, (str, os.PathLike)) else list(output)
+    pngs = [p for p in outputs if Path(p).suffix.lower() == ".png"]
+    pdfs = [p for p in outputs if Path(p).suffix.lower() == ".pdf"]
+
+    def save(path):
+        figure.savefig(path, dpi=dpi, bbox_inches="tight")
+        logger.info("Successful, plotted the heatmap into `%s`", path)
+
+    backend = None
+    facecolor = mpl.rcParams["savefig.facecolor"]
+    if facecolor == "auto":
+        facecolor = figure.get_facecolor()
+    opaque = not mpl.rcParams["savefig.transparent"] and to_rgba(facecolor)[3] == 1
+    if pngs and opaque and int(dpi) == dpi:
+        try:
+            backend = _load_png_backend()
+        except (ImportError, OSError) as exc:
+            logger.warning(
+                "Fast PNG export unavailable (%s). Install cphasing[fast-plot] "
+                "to enable MuPDF/libvips; using Matplotlib.", exc,
+            )
+
+    for pdf in pdfs:
+        save(pdf)
+    for path in outputs:
+        if path not in pdfs and path not in pngs:
+            save(path)
+    if not pngs:
+        return
+    if backend is None:
+        for png in pngs:
+            save(png)
+        return
+
+    def convert(pdf):
+        for png in pngs:
+            try:
+                _pdf_to_png(pdf, png, dpi, backend)
+                logger.info(
+                    "Successful, plotted the heatmap into `%s` ", png,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "PDF-to-PNG export failed for `%s` (%s); using Matplotlib.",
+                    png, exc,
+                )
+                save(png)
+
+    if pdfs:
+        convert(pdfs[0])
+    else:
+        with tempfile.TemporaryDirectory(
+            prefix=".cphasing-pdf-", dir=Path(pngs[0]).parent
+        ) as tmp:
+            pdf = Path(tmp) / "heatmap.pdf"
+            figure.savefig(pdf, dpi=dpi, bbox_inches="tight")
+            convert(pdf)
+
+
 def plot_heatmap(matrix, output, 
                     vmin=None, vmax=None,
                     scale="log1p", 
@@ -2415,13 +2572,7 @@ def plot_heatmap(matrix, output,
                                         hap_pattern=hap_pattern, threads=threads)
     
     logger.info(f"  Set dpi to `{dpi}`.")
-    for out in output:
-        plt.savefig(out, dpi=dpi, bbox_inches='tight')
-        
-        logger.info(f'Successful, plotted the heatmap into `{out}`')
-        # if output.endswith('.png'):
-        #     plt.savefig(output.replace('.png', '.pdf'), dpi=dpi, bbox_inches='tight')
-        #     logger.info(f"Successful, also saved the heatmap into `{output.replace('.png', '.pdf')}`")
+    save_heatmap_outputs(plt.gcf(), output, dpi)
 
     return ax
 

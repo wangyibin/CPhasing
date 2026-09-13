@@ -23,7 +23,6 @@ from collections import defaultdict
 from joblib import Parallel, delayed
 from multiprocessing import Pool
 from pathlib import Path
-from pyfaidx import Fasta
 from scipy.signal import find_peaks, peak_widths
 from sklearn.metrics import mean_squared_error
 
@@ -62,10 +61,21 @@ def process_chunk(args):
     return depth_dict
 
 def _calculate_depth(contig, contig_length, window_size, position_data):
+    num_bins = contig_length // window_size
+    if num_bins == 0 or len(position_data) == 0:
+        return contig, np.zeros(num_bins, dtype=np.int32)
 
-    data = np.zeros(contig_length // window_size, dtype=np.int32)
-    for pos1, pos2 in position_data:
-        data[pos1: pos2 + 1] += 1
+    positions = np.asarray(position_data, dtype=np.int64)
+    starts = np.clip(positions[:, 0], 0, num_bins)
+    stops = np.clip(positions[:, 1] + 1, 0, num_bins)
+    valid = starts < stops
+
+    # Each contact adds one to every bin in [start, stop). Record only its two
+    # boundary events, then recover the depth with one cumulative sum. This is
+    # O(number of contacts + number of bins), rather than O(total contact span).
+    events = np.bincount(starts[valid], minlength=num_bins + 1)
+    events -= np.bincount(stops[valid], minlength=num_bins + 1)
+    data = np.cumsum(events[:-1], dtype=np.int64).astype(np.int32, copy=False)
 
     return contig, data 
 
@@ -522,6 +532,122 @@ def is_telomere(seq, motif="CCCTAA", window=2000):
     
     else:
         return False 
+
+
+def _fragment_has_telomere(seq, start, end, motif="CCCTAA", window=2000):
+    """Check only the terminal windows of one candidate fragment."""
+    if end - start > 2 * window:
+        fragment_ends = (
+            str(seq[start:start + window])
+            + str(seq[end - window:end])
+        )
+    else:
+        fragment_ends = str(seq[start:end])
+
+    return is_telomere(fragment_ends, motif, window=window)
+
+
+def _temporary_fasta_path(output):
+    output = Path(output)
+    if output.suffix == ".gz":
+        return output.with_name(
+            f".{output.stem}.tmp.{os.getpid()}{output.suffix}"
+        )
+    return output.with_name(f".{output.name}.tmp.{os.getpid()}")
+
+
+def _filter_telomeres_and_write_fasta(
+        fasta, break_point_res, contigsizes, output,
+        motif="CCCTAA", window=2000):
+    """Filter candidate breaks and write the corrected FASTA in one scan."""
+    corrected_positions = break_points_to_regions(break_point_res, contigsizes)
+    regions_by_contig = defaultdict(list)
+    for row in corrected_positions.itertuples(index=False):
+        regions_by_contig[row.chrom].append((int(row.start), int(row.end)))
+
+    breakpoints_by_contig = defaultdict(list)
+    for index, row in break_point_res.iterrows():
+        breakpoints_by_contig[row[0]].append((index, int(row[1])))
+
+    pending_contigs = set(regions_by_contig)
+    drop_indices = set()
+    output_path = Path(output)
+    temporary_path = _temporary_fasta_path(output_path)
+    source_path = Path(fasta)
+    source_is_gzip = (
+        source_path.suffix == ".gz" or source_path.resolve().suffix == ".gz"
+    )
+
+    if os.path.lexists(temporary_path):
+        os.unlink(temporary_path)
+
+    try:
+        with xopen(temporary_path, "w") as out:
+            for contig, seq in read_fasta_yield(str(fasta)):
+                if contig in pending_contigs:
+                    telomeric_regions = [
+                        (start, end)
+                        for start, end in regions_by_contig[contig]
+                        if _fragment_has_telomere(
+                            seq, start, end, motif=motif, window=window
+                        )
+                    ]
+
+                    for index, position in breakpoints_by_contig[contig]:
+                        if any(
+                            position <= end and position >= start - 1
+                            for start, end in telomeric_regions
+                        ):
+                            drop_indices.add(index)
+
+                    retained_indices = [
+                        index for index, _ in breakpoints_by_contig[contig]
+                        if index not in drop_indices
+                    ]
+                    if retained_indices:
+                        retained_breaks = break_point_res.loc[retained_indices]
+                        retained_regions = break_points_to_regions(
+                            retained_breaks, contigsizes
+                        )
+                        seq_str = str(seq)
+                        for row in retained_regions.itertuples(index=False):
+                            out.write(
+                                f">{row.name}\n{seq_str[row.start:row.end]}\n"
+                            )
+                    else:
+                        out.write(f">{contig}\n{str(seq)}\n")
+
+                    pending_contigs.remove(contig)
+                    if (
+                        not pending_contigs
+                        and len(break_point_res.drop(index=list(drop_indices))) == 0
+                        and not source_is_gzip
+                    ):
+                        break
+                else:
+                    out.write(f">{contig}\n{str(seq)}\n")
+
+        if pending_contigs:
+            missing = ", ".join(sorted(map(str, pending_contigs)))
+            raise KeyError(f"Candidate contigs are absent from FASTA: {missing}")
+
+        filtered_breaks = break_point_res.drop(index=list(drop_indices))
+        filtered_positions = break_points_to_regions(filtered_breaks, contigsizes)
+
+        if filtered_breaks.empty and not source_is_gzip:
+            os.unlink(temporary_path)
+            temporary_path.symlink_to(source_path.resolve())
+            os.replace(temporary_path, output_path)
+            linked_source = True
+        else:
+            os.replace(temporary_path, output_path)
+            linked_source = False
+
+        return filtered_breaks, filtered_positions, len(drop_indices), linked_source
+    except Exception:
+        if os.path.lexists(temporary_path):
+            os.unlink(temporary_path)
+        raise
     
 
 def split_contigs(previous_break_points, contigsizes, pairs_df, split_num=2):
@@ -586,8 +712,11 @@ def write_fasta(fasta, corrected_positions, output):
             else:
                 out.write(f">{contig}\n{str(seq)}\n") 
 
-def corrected_pairs(pairs, break_bed, output):
-    cmd = ["cphasing-rs", "pairs-break", pairs, break_bed, "-o", output]
+def corrected_pairs(pairs, break_bed, output, threads=8):
+    cmd = [
+        "cphasing-rs", "pairs-break", pairs, break_bed,
+        "-o", output, "--threads", str(threads),
+    ]
     log_dir = Path("logs")
     log_dir.mkdir(parents=True, exist_ok=True)
     flag = run_cmd(cmd, log=f"logs/pairs-break.log")
@@ -670,40 +799,39 @@ def run(fasta, pairs, window_size=500, min_mapq=0,
         gc.collect()
 
     if len(break_point_res) > 0:
-        fasta_db = Fasta(fasta)
         break_point_res = break_point_res.sort_values(by=[0, 1])
-        corrected_positions = break_points_to_regions(break_point_res, contigsizes)
-        filtered_pos = defaultdict(list)
-        for i, tmp_df in corrected_positions.iterrows():
-            contig = tmp_df['chrom']
-            start = int(tmp_df['start'])
-            end = int(tmp_df['end'])
-            seq = str(fasta_db[contig][start: end])
-            if is_telomere(seq, telo_motif):
-                filtered_pos[contig].append((start, end))
-        
-        drop_idx = []
-        for i, tmp_df in break_point_res.iterrows():
-            contig = tmp_df[0]
-            pos = tmp_df[1]
-            filter_regions = filtered_pos[contig]
-            for region in filter_regions:
-                start, end = region
-                if pos <= end and pos >= start - 1:
-                    drop_idx.append(i)
-        if len(drop_idx) > 0:
-            logger.info(f"Filtered out {len(drop_idx)} break points, "
+        corrected_fasta = f"{outprefix}.corrected.fasta"
+        (
+            break_point_res,
+            corrected_positions,
+            filtered_count,
+            linked_source,
+        ) = _filter_telomeres_and_write_fasta(
+            fasta,
+            break_point_res,
+            contigsizes,
+            corrected_fasta,
+            motif=telo_motif,
+        )
+
+        if filtered_count > 0:
+            logger.info(f"Filtered out {filtered_count} break points, "
                             "because they contain telomere tandem repeats.")
-        break_point_res.drop(drop_idx, axis=0, inplace=True) 
-        corrected_positions = break_points_to_regions(break_point_res, contigsizes)
         break_point_res.to_csv(f"{outprefix}.breakPos.txt", 
                                         sep='\t', index=None, header=None)
         
         output_break_bed = f"{outprefix}.chimeric.contigs.bed"
         corrected_positions.to_csv(output_break_bed, 
                                     header=None, index=None, sep='\t')
-        write_fasta(fasta, corrected_positions, f"{outprefix}.corrected.fasta")
-        logger.info(f"Output corrected fasta in `{outprefix}.corrected.fasta`")
+        if break_point_res.empty:
+            action = "linked" if linked_source else "copied"
+            logger.info(
+                "No chimeric break points remain after telomere filtering; "
+                f"{action} unchanged FASTA to `{corrected_fasta}`."
+            )
+            return
+
+        logger.info(f"Output corrected fasta in `{corrected_fasta}`")
 
         if break_pairs:
             output_pairs_prefix = Path(Path(pairs).stem).with_suffix('')
@@ -716,10 +844,12 @@ def run(fasta, pairs, window_size=500, min_mapq=0,
             else:
                 suffix = ""
             output_pairs = f"{output_pairs_prefix}.corrected.pairs{suffix}"
-            corrected_pairs(pairs, output_break_bed, output_pairs)
+            corrected_pairs(
+                pairs, output_break_bed, output_pairs, threads=threads
+            )
         else:
             output_pairs = pairs 
-        return output_break_bed, f"{outprefix}.corrected.fasta", output_pairs
+        return output_break_bed, corrected_fasta, output_pairs
     
     else:
         logger.info(f"There is not chimeric contigs in `{fasta}`")

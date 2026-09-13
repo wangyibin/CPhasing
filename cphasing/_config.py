@@ -43,6 +43,13 @@ HCR_UPPER = 1.5
 MIN_CONTACTS = 25
 MIN_CIS_WEIGHT = 20
 MIN_WEIGHT = 2.0
+
+# Internal compatibility switch for Pore-C contig filtering.  When enabled,
+# filtering uses the support of the equivalent pairwise projection while
+# clustering continues to use the native, high-order clique expansion.  Set
+# this to False to restore the previous native Pore-C filtering behaviour.
+POREC_PAIRWISE_FILTER_PROJECTION = True
+
 INIT_RESOLUTION_1 = 1.0
 INIT_RESOLUTION_2 = 1.0
 MAX_RESOLUTION = 10.0
@@ -57,4 +64,3 @@ MIN_LENGTH = 10_000
 
 ## Plot
 COLORMAP = "redp1_r_half"
-

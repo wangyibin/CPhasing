@@ -62,20 +62,21 @@ passed to ALLHiC with `--resume`. With `fast`, it is used directly instead of
 HapHiC fast sorting. The `cphasing` scaffolding method does not currently accept
 reference-tour initialization.
 
-The final pipeline AGP is `4.scaffolding/groups.final.agp`. When
-mono-reference rename is enabled, the AGP before chromosome renaming is retained as
-`4.scaffolding/groups.unrename.agp`, and the renamed result is written to
-`4.scaffolding/groups.final.agp`.
+The final pipeline outputs include `4.scaffolding/groups.final.agp` and
+`4.scaffolding/groups.final.asm.fasta`. The top-level directory retains only
+final results, statistics, logs, and reproducibility scripts. Per-stage AGPs,
+rename/reverse lists, manifests, and stage FASTA files are kept in
+`4.scaffolding/intermediate/`. Resume supports both layouts.
 
 Step 4 uses one ordered AGP lineage rather than selecting independent outputs at
 the end:
 
 ```text
-groups.scaffolding.agp
-  -> groups.corrected.agp    (when chimeric correction is active)
-  -> groups.reassemble.agp   (when GFA reassembly is active)
-  -> groups.dup.agp          (when duplicated collapsed contigs are renamed)
-  -> groups.unrename.agp     (when mono-reference rename is active)
+intermediate/groups.scaffolding.agp
+  -> intermediate/groups.corrected.agp  (when chimeric correction is active)
+  -> intermediate/groups.reassemble.agp (when GFA reassembly is active)
+  -> intermediate/groups.dup.agp        (when duplicated collapsed contigs are renamed)
+  -> intermediate/groups.unrename.agp (when mono-reference rename is active)
   -> groups.final.agp        (the only downstream/public AGP)
 ```
 
@@ -131,7 +132,7 @@ whose object name equals its component ID is treated as an unanchored contig.
 The number excluded is recorded in the dotplot statistics/log output.
 
 When `--mono-ref` is active, the generated
-`6.curation/curation.cmd.sh` preserves the reference-derived chromosome order.
+`6.curation/curation.JBAT.cmd.sh` preserves the reference-derived chromosome order.
 It does not emit the contact-map `sort-chromosomes --rename` stage and uses
 `4.scaffolding/groups.final.agp` directly. Pipelines without `--mono-ref` retain
 the existing optional chromosome-sorting block.

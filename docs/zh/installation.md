@@ -169,6 +169,34 @@ tags:
         - [minimap2](https://github.com/lh3/minimap2)(>= v2.28, < v3)
     
 
+## 维护者：自动构建与发布
+
+GitHub Actions 的 **Build CPhasing Release** 会在推送 `v*` 标签时自动构建并发布。
+标签必须与 `cphasing/__init__.py` 中的完整版本一致，例如 `v0.3.4.r314`。
+在版本及代码已提交后执行：
+
+```bash
+git tag v0.3.4.r314
+git push origin v0.3.4.r314
+```
+
+也可以在 Actions 页面手动运行该 workflow：`artifacts` 仅生成可下载的构建产物，
+`draft` 创建草稿 Release，`publish` 直接发布；后两种模式需要填写匹配版本的标签。
+已有标签必须指向所选提交，已有 Release 不会被覆盖。
+
+两个原生 Linux runner 分别构建 x86-64 和 ARM64 的 `_chromap`、`libpqsio.so`，
+并下载对应架构的 `cphasing-rs` GitHub Release 二进制。组件源码提交、下载地址及
+SHA-256 固定在 `scripts/release-components.json`。下载或兼容性检查失败会停止打包，
+不会自动编译 cphasing-rs。
+两种架构全部通过运行检查及 SHA-256 校验后，发布以下附件：
+
+- `CPhasing.v0.3.4.r314.linux-64.tar.gz`
+- `CPhasing.v0.3.4.r314.linux-aarch64.tar.gz`
+- 每个安装包对应的 `.tar.gz.sha256` 文件。
+
+版本号随源码版本变化。安装包包含源码、上述原生组件及构建记录，不包含完整 Pixi 环境；
+用户首次激活仍需要联网安装运行依赖。ALLHiC 不在当前自动构建组件范围内，使用需要它的流程时需单独准备。
+
 ## 软件具体依赖包明细列表 (Detailed Software & Library Dependencies)
 ??? info "软件具体依赖包明细列表 (Detailed Software & Library Dependencies) (点击展开)"
     CPhasing 会自动解析并配置好全部底层依赖。以下列出主要依赖；完整版本与平台约束以 `pixi.toml` 为准。

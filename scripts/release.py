@@ -59,6 +59,13 @@ def release_identity(version, revision, arch, source_version):
     return normalized, 'CPhasing.v%s.%s' % (normalized, platform_name)
 
 
+def validate_release_tag(mode, tag, version):
+    if mode not in ('artifacts', 'draft', 'publish'):
+        raise ValueError('Choose artifacts, draft or publish as the release mode.')
+    if mode != 'artifacts' and tag != 'v' + version:
+        raise ValueError('Release tag must match the source version: v' + version)
+
+
 def project_version(root):
     text = (root / 'cphasing/__init__.py').read_text()
     match = re.search(r"^__version__\s*=\s*['\"]([^'\"]+)['\"]", text, re.MULTILINE)
@@ -221,6 +228,19 @@ def build_components(specs, work, stage, jobs, build_rust=True, build_chromap=Tr
     return info
 
 
+def build_release_components(specs, work, stage, jobs):
+    # Release bundles use published, checksum-pinned Rust binaries. Source builds
+    # remain available to the activation installer, but are not a silent fallback
+    # for failed Release downloads.
+    import native_release
+    info = native_release.install(specs['cphasing-rs'], architecture(), work, stage)
+    if info is None:
+        raise ValueError('No compatible cphasing-rs Release asset. Check the network and '
+                         'scripts/release-components.json, then retry.')
+    info.update(build_components(specs, work, stage, jobs, build_rust=False))
+    return info
+
+
 def verify_runtime(root, stage, arch, environment='default', app_root=None, rust_provider=None, component=None):
     expected = 62 if arch == 'x86_64' else 183
     names = {'chromap': ('bin/_chromap', 'lib/libpqsio.so'),
@@ -304,7 +324,7 @@ def main(argv=None):
         stage = work / name
         stage.mkdir()
         copy_runtime(ROOT, stage)
-        info.update(build_components(specs, work, stage, args.jobs))
+        info.update(build_release_components(specs, work, stage, args.jobs))
         verify_runtime(ROOT, stage, arch)
         info['sha256'] = {name: sha256(stage / name) for name in
                           ('bin/_chromap', 'bin/cphasing-rs', 'lib/libpqsio.so')}

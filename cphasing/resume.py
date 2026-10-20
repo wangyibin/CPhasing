@@ -114,6 +114,9 @@ def pipeline_specs(options, reference, contacts, version):
     for stage, names in STAGE_OPTIONS.items():
         config = {name: options[name] for name in names.split()}
         config["version"] = version
+        if stage == "3":
+            # Audit-only partitions must not be reused after enabling application.
+            config["allelic_split_policy"] = "apply-v1"
         config["enabled"] = enabled.get(stage, True)
         if stage in {"0.2", "filter", "0.3", "1", "2"}:
             config["reference"] = signature(reference)

@@ -1,4 +1,4 @@
-"""Optional Conda provider for activation; release archives always build source."""
+"""Optional Conda provider for activation; release archives use pinned assets."""
 import hashlib
 import json
 import os

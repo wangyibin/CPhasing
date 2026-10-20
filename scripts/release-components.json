@@ -17,7 +17,18 @@
     },
     "release": {
       "tag": "v0.3.6",
-      "assets": {}
+      "assets": {
+        "linux-64": {
+          "url": "https://github.com/wangyibin/cphasing-rs/releases/download/v0.3.6/cphasing-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "09a7adc15d927b8ef8c0da29ebdcddfbc9bf30dd784daf6040d481d0b6a184ca",
+          "binary": "cphasing-x86_64-unknown-linux-musl/cphasing-rs"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/wangyibin/cphasing-rs/releases/download/v0.3.6/cphasing-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "359e7c84cf892f4e04dd3799ce495fa95e88034b9b94d8e7a4c3d2c07ae4c53f",
+          "binary": "cphasing-aarch64-unknown-linux-musl/cphasing-rs"
+        }
+      }
     }
   }
 }

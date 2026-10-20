@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import native_release
 spec = importlib.util.spec_from_file_location('release_builder', ROOT / 'scripts/release.py')
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
@@ -99,6 +102,34 @@ cargo() {
                 release.verify_runtime(self.root, stage, 'x86_64', component=component)
             self.assertEqual(command.call_args.args[0][-1], component)
 
+    def test_release_tag_must_match_archive_version(self):
+        for mode in ('draft', 'publish'):
+            release.validate_release_tag(mode, 'v0.3.4.r314', '0.3.4.r314')
+            for tag in ('', 'v0.3.4', 'v0.3.3.r313', '0.3.4.r314', 'v0.3.4.r314\n'):
+                with self.subTest(mode=mode, tag=tag):
+                    with self.assertRaisesRegex(ValueError, 'source version'):
+                        release.validate_release_tag(mode, tag, '0.3.4.r314')
+        release.validate_release_tag('artifacts', '', '0.3.4.r314')
+        with self.assertRaisesRegex(ValueError, 'release mode'):
+            release.validate_release_tag('', '', '0.3.4.r314')
+
+    def test_release_uses_download_and_builds_only_chromap(self):
+        specs = release.components(ROOT / 'scripts/release-components.json')
+        with patch.object(native_release, 'install', return_value={'rust_release': {'tag': 'v0.3.6'}}), \
+             patch.object(release, 'build_components', return_value={'pqsio_commit': 'fixture'}) as build:
+            info = release.build_release_components(specs, self.root, self.root / 'stage', 2)
+        build.assert_called_once_with(specs, self.root, self.root / 'stage', 2, build_rust=False)
+        self.assertEqual(info['rust_release']['tag'], 'v0.3.6')
+        self.assertEqual(info['pqsio_commit'], 'fixture')
+
+    def test_release_download_failure_does_not_build_rust(self):
+        specs = release.components(ROOT / 'scripts/release-components.json')
+        with patch.object(native_release, 'install', return_value=None), \
+             patch.object(release, 'build_components') as build:
+            with self.assertRaisesRegex(ValueError, 'No compatible cphasing-rs Release asset'):
+                release.build_release_components(specs, self.root, self.root / 'stage', 2)
+        build.assert_not_called()
+
     def test_existing_release_naming(self):
         for arch, platform_name in [('x86_64', 'linux-64'), ('aarch64', 'linux-aarch64')]:
             version, name = release.release_identity(None, None, arch, '0.3.3.r313')
@@ -160,7 +191,7 @@ cargo() {
         output = self.root / 'release-artifacts'
         with patch.object(release, 'ROOT', self.root), \
              patch.object(release, 'architecture', return_value='x86_64'), \
-             patch.object(release, 'build_components', side_effect=self.fake_build), \
+             patch.object(release, 'build_release_components', side_effect=self.fake_build), \
              patch.object(release, 'command', side_effect=command), \
              patch.object(release.shutil, 'which', return_value='/fixture/tool'):
             args = ['--version', 'test', '--output-dir', str(output)]

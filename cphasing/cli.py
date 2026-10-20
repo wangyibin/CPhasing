@@ -145,7 +145,7 @@ PIPE_OPTION_GROUPS = [
         {
             "name": "Options of Input Files",
             "options": ["--fasta", "--gfa", "--porec-data", "--paf", "--porectable", 
-                            "--pairs", "--hic1", "--hic2", "--mono-ref"]
+                            "--pairs", "--hic1", "--hic2", "--mono-ref", "--meth-bed"]
         },
         {
             "name": "Options of Monoploid-reference Guidance",
@@ -168,7 +168,7 @@ PIPE_OPTION_GROUPS = [
             "options": [
                         # "--mapper-k", "--mapper-w", 
                         "--mapping-quality", "--aligner", "--mm2-params",
-                        "--meth-bed"]
+                        ]
         },
          {
             "name": "Options of Hi-C Mapper",
@@ -224,7 +224,7 @@ PIPE_OPTION_GROUPS = [
         },
         {
             "name": "Global Options",
-            "options": ["--preset", "--low-memory", "--threads", "--help"]
+            "options": ["--preset", "--threads", "--help"]
         }  
 ]
 
@@ -240,7 +240,7 @@ click.rich_click.OPTION_GROUPS = {
         },
         {
             "name": "Options of AGP Adjustment",
-            "options": ["--agp", "--only-adjust"]
+            "options": ["--agp", "--only-adjust", "--auto-copy"]
         },
         {
             "name": "Options of Heatmap",
@@ -1256,6 +1256,7 @@ def cli(verbose, quiet):
     help="Reduce memory usage. Only used in chimeric correct and hyperpartition, depend on input data size.",
     is_flag=True,
     default=False,
+    hidden=True
 )
 @click.option(
     "--output-hg",
@@ -1441,10 +1442,25 @@ def pipeline(fasta,
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
 
+    if steps:
+        if steps == "all":
+            steps = set(["0", "1", "2", "3", "4", "5"])
+
+        else:
+            steps = steps.strip().split(",")
+    else:
+        steps = set(map(str, [0, 1, 2, 3, 4]))
+
+    if skip_steps:
+        skip_steps = set(skip_steps.strip().split(","))
+    else:
+        skip_steps = set()
+
     if meth_bed:
-        from .mapper import validate_meth_inputs
+        from .mapper import validate_meth_pipeline
         try:
-            validate_meth_inputs(porec_data, meth_bed, aligner)
+            validate_meth_pipeline(porec_data, meth_bed, aligner, steps, skip_steps,
+                                   paf, porectable, pairs, hic1, hic2)
         except ValueError as exc:
             raise click.UsageError(str(exc)) from exc
 
@@ -1540,29 +1556,7 @@ def pipeline(fasta,
         edge_length = None
 
     
-    if steps:
-        if steps == "all":
-            steps = set(["0", "1", "2", "3", "4", "5"])
-
-        else:
-            steps = steps.strip().split(",")
-    else:
-        steps = set(map(str, [0, 1, 2, 3, 4]))
-
     binsize = binsize.lower()
-
-    if skip_steps:
-        skip_steps = set(skip_steps.strip().split(","))
-    else:
-        skip_steps = set()
-
-    if meth_bed:
-        from .mapper import validate_meth_pipeline
-        try:
-            validate_meth_pipeline(porec_data, meth_bed, aligner, steps, skip_steps,
-                                   paf, porectable, pairs, hic1, hic2)
-        except ValueError as exc:
-            raise click.UsageError(str(exc)) from exc
 
     today = datetime.now().strftime("%m-%d_%H_%M_%S")
     try:
@@ -4676,6 +4670,13 @@ def hypergraph(contacts,
 #     metavar='Float',
 #     show_default=True
 # )
+@click.option('--allelic-split-audit/--no-allelic-split-audit', default=True,
+              show_default=True,
+              help='Evaluate high-allelic-signal second-round groups and apply eligible splits.')
+@click.option('--allelic-split-threshold', type=click.FloatRange(0, 1), default=0.30,
+              show_default=True, help='Group minimizer proxy fraction triggering split audit.')
+@click.option('--allelic-split-max-contigs', type=click.IntRange(min=2), default=1000,
+              show_default=True, help='Maximum original contigs per binary audit candidate.')
 def hyperpartition(hypergraph, 
                     contigsizes, 
                     output,
@@ -4738,6 +4739,9 @@ def hyperpartition(hypergraph,
                     max_round, 
                     threads,
                     # chunksize
+                    allelic_split_audit=True,
+                    allelic_split_threshold=0.30,
+                    allelic_split_max_contigs=1000,
                     ):
     """
     Separate contigs into groups based on hypergraph (a: hp).
@@ -5131,6 +5135,9 @@ def hyperpartition(hypergraph,
                             pairwise_filter_projection=(
                                 porec and POREC_PAIRWISE_FILTER_PROJECTION
                             ),
+                            allelic_split_audit=allelic_split_audit,
+                            allelic_split_threshold=allelic_split_threshold,
+                            allelic_split_max_contigs=allelic_split_max_contigs,
                             )
     
   

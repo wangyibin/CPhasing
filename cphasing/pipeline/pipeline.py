@@ -1530,7 +1530,7 @@ def run(fasta,
         if "1" in steps:
             skip_steps.add("1")
             allele_table = None
-            logger.info("The mode is `phasing`, the step '1. alleles' will be intergated into '3. hyparpartion'.")
+            logger.info("The mode is `phasing`, the step '1. alleles' will be intergated into '3. hyperpartion'.")
         else:
             allele_table = None
     

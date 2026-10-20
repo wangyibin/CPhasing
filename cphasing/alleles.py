@@ -3,6 +3,8 @@
 
 
 import logging
+import json
+import math
 import os
 import os.path as op
 import sys
@@ -10,9 +12,10 @@ import re
 
 import pandas as pd
 import numpy as np
+from scipy import sparse
 
 from Bio import SeqIO
-from collections import defaultdict, OrderedDict
+from collections import Counter, defaultdict, OrderedDict
 from joblib import Parallel, delayed
 from itertools import combinations, permutations
 from io import StringIO
@@ -1280,3 +1283,430 @@ def filter_high_similarity_contigs(alleletable, contacts, min_values, output):
     res = set(res.values.flatten().tolist())
 
     print("\n".join(res), file=output)
+
+
+# Experimental scoring and application of high-allelic-signal group splits.
+# Scores are considered-minimizer chain proxies, not positional unions.
+def original(name):
+    return name.split('|')[0]
+
+
+def pair(a, b):
+    return tuple(sorted((a, b)))
+
+
+def read_evidence(names, allele_path, prune_path):
+    nodes = set(names)
+    counts, shared, blocked, trusted = {}, {}, set(), set()
+    for path in (allele_path, prune_path):
+        if not Path(path).is_file():
+            raise ValueError(f"Allelic split audit requires an existing table: {path}")
+    for line_number, line in enumerate(Path(prune_path).open(), 1):
+        if not line.strip() or line.startswith('#'):
+            continue
+        fields = line.split()
+        try:
+            a, b = fields[:2]
+            similarity, kind = float(fields[-2]), int(fields[-1])
+            if len(fields) < 4 or not math.isfinite(similarity):
+                raise ValueError()
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f"Malformed prune table {prune_path}:{line_number}") from exc
+        if a in nodes and b in nodes:
+            blocked.add(pair(a, b))
+            if kind == 0 and similarity >= .95 and original(a) != original(b):
+                trusted.add(pair(a, b))
+    for line_number, line in enumerate(Path(allele_path).open(), 1):
+        if not line.strip() or line.startswith('#'):
+            continue
+        fields = line.split()
+        try:
+            a, b = fields[2:4]
+            n1, n2, mass = map(int, fields[4:7])
+            if min(n1, n2, mass) < 0:
+                raise ValueError()
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f"Malformed allele table {allele_path}:{line_number}") from exc
+        for node, count in ((a, n1), (b, n2)):
+            if node in nodes:
+                if node in counts and counts[node] != count:
+                    raise ValueError(f"Inconsistent minimizer denominator for {node}")
+                counts[node] = count
+        key = pair(a, b)
+        if key in trusted:
+            shared[key] = max(shared.get(key, 0), mass)
+    if trusted - shared.keys():
+        raise ValueError("Trusted prune pairs are missing from the allele table")
+    # Counts can only be summed over nonoverlapping slices.
+    intervals = defaultdict(list)
+    for node in nodes:
+        if '|' in node:
+            try:
+                start, end = map(int, node.rsplit('|', 1)[1].split('_'))
+            except ValueError as exc:
+                raise ValueError(f"Invalid slice coordinates: {node}") from exc
+            if end <= start:
+                raise ValueError(f"Invalid slice coordinates: {node}")
+            intervals[original(node)].append((start, end))
+    for contig, spans in intervals.items():
+        spans.sort()
+        if contig in nodes or any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+            raise ValueError(f"Overlapping minimizer denominator intervals: {contig}")
+    return counts, shared, blocked
+
+
+def score_group(members, names, counts, shared):
+    fragments = [n for n in names if original(n) in members]
+    known = [n for n in fragments if n in counts]
+    denominator = sum(counts[n] for n in known)
+    strongest, participants, pairs = Counter(), set(), set()
+    endpoint_mass = Counter()
+    mass = 0
+    for (a, b), value in shared.items():
+        if original(a) in members and original(b) in members:
+            strongest[a] = max(strongest[a], value)
+            strongest[b] = max(strongest[b], value)
+            participants.update((original(a), original(b)))
+            pairs.add(pair(original(a), original(b)))
+            mass += 2 * value
+            endpoint_mass[original(a)] += value
+            endpoint_mass[original(b)] += value
+    return {
+        'score': sum(min(counts[n], v) for n, v in strongest.items()) / denominator
+        if denominator else None,
+        'denominator': denominator,
+        'denominator_coverage': len(known) / len(fragments) if fragments else 0,
+        'participating_contigs': len(participants), 'original_pairs': len(pairs),
+        'internal_endpoint_mass': mass,
+        'largest_contig_mass_fraction': max(endpoint_mass.values(), default=0) / mass if mass else 0,
+    }
+
+
+def weakest_mask(low, names, blocked, shared):
+    """Frozen triangle and three-hop rule evaluated in the full first group."""
+    idx = {n: i for i, n in enumerate(names)}
+    coo = sparse.triu(low, k=1).tocoo()
+    diagonal = low.diagonal()
+    weights = {pair(names[a], names[b]): float(w)
+               for a, b, w in zip(coo.row, coo.col, coo.data)
+               if w > 0 and pair(names[a], names[b]) not in blocked}
+    normalized = {p: w / math.sqrt((diagonal[idx[p[0]]] + 1) *
+                                  (diagonal[idx[p[1]]] + 1))
+                  for p, w in weights.items()}
+    adjacent = defaultdict(set)
+    for a, b in weights:
+        adjacent[a].add(b)
+        adjacent[b].add(a)
+    cuts = set()
+    for a, b in sorted(shared):
+        for c in adjacent[a] & adjacent[b]:
+            if original(c) not in {original(a), original(b)}:
+                cuts.update((pair(a, c), pair(b, c)))
+        for c in adjacent[a]:
+            for d in adjacent[c] & adjacent[b]:
+                if len({a, b, c, d}) != 4:
+                    continue
+                choices = [pair(u, v) for u, v in ((a, c), (c, d), (d, b))
+                           if original(u) != original(v)]
+                if choices:
+                    cuts.add(min(choices, key=lambda p: (normalized[p], p)))
+    return {p: normalized[p] for p in cuts}
+
+
+def binary_candidate(matrix, seed):
+    """Approximate binary modularity optimum, including nonempty weak splits."""
+    rng = np.random.default_rng(seed)
+    n = len(matrix)
+    offdiag = matrix.copy()
+    np.fill_diagonal(offdiag, 0)
+    _, vectors = np.linalg.eigh(matrix - np.diag(matrix.sum(axis=1)))
+    starts = [np.where(vectors[:, -1] >= 0, 1., -1.)]
+    starts.extend(rng.choice([-1., 1.], size=n) for _ in range(5))
+    best = None
+    for labels in starts:
+        if abs(labels.sum()) == n:
+            labels[rng.integers(n)] *= -1
+        field = offdiag @ labels
+        for _ in range(100 * n):
+            gains = -2 * labels * field
+            if sum(labels > 0) == 1:
+                gains[labels > 0] = -np.inf
+            if sum(labels < 0) == 1:
+                gains[labels < 0] = -np.inf
+            maximum = gains.max()
+            if maximum <= 1e-8:
+                break
+            choices = np.flatnonzero(np.isclose(gains, maximum, rtol=1e-12, atol=1e-10))
+            i = int(rng.choice(choices))
+            old = labels[i]
+            labels[i] = -old
+            field -= 2 * old * offdiag[:, i]
+        else:
+            raise ValueError("Allelic split optimizer did not converge")
+        value = float(labels @ matrix @ labels)
+        if best is None or value > best[0]:
+            best = (value, labels.copy())
+    return best[1]
+
+
+def audit_groups(names, groups, sizes, high, low, allele_path, prune_path,
+                 output_dir, threshold=.30, max_contigs=1000,
+                 levels=(0., .25, .5, .75, 1.), seeds=(42, 7, 19, 73, 101)):
+    """Write candidate partitions; groups and input matrices remain untouched.
+
+    groups maps local group labels to original contigs. high and low cover the
+    entire first-round graph, before pruning. sizes are original-contig lengths.
+    """
+    if not 0 <= threshold <= 1 or max_contigs < 2:
+        raise ValueError("Audit threshold must be in [0, 1] and max_contigs >= 2")
+    names = list(names)
+    flat = [n for members in groups.values() for n in members]
+    if len(flat) != len(set(flat)) or len(names) != len(set(names)):
+        raise ValueError("Allelic split groups or graph contain duplicate members")
+    if any(n not in sizes or sizes[n] <= 0 for n in flat):
+        raise ValueError("Original contig sizes are missing or nonpositive")
+    sizes = {n: int(sizes[n]) for n in flat}
+    counts, shared, blocked = read_evidence(names, allele_path, prune_path)
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    report = {'mode': 'audit', 'applied': False, 'threshold': threshold,
+              'scope': 'caller-provided groups; fixed first-round background',
+              'score_kind': 'strongest-partner considered-minimizer proxy',
+              'candidate_label_map': {f'g{i}': g for i, g in enumerate(groups, 1)},
+              'acceptance': 'Candidates generated; application is a separate policy step.',
+              'groups': {}}
+    for label, members in groups.items():
+        row = score_group(members, names, counts, shared)
+        row['status'] = ('unknown_denominator' if row['score'] is None else
+                         'incomplete_denominator' if row['denominator_coverage'] < .95 else
+                         'below_threshold' if row['score'] < threshold else
+                         'too_few_contigs' if len(members) < 2 else
+                         'size_limit' if len(members) > max_contigs else 'candidate')
+        report['groups'][label] = row
+    selected = [g for g, r in report['groups'].items() if r['status'] == 'candidate']
+    if selected:
+        high = high() if callable(high) else high
+        low = low() if callable(low) else low
+        if high.shape != (len(names), len(names)) or low.shape != high.shape:
+            raise ValueError("Allelic split matrices and node names have different sizes")
+        mask = weakest_mask(low, names, blocked, shared)
+        coo = sparse.triu(high, k=1).tocoo()
+        edges = [(names[a], names[b], float(w)) for a, b, w in
+                 zip(coo.row, coo.col, coo.data)
+                 if w > 0 and pair(names[a], names[b]) not in blocked]
+        degree = Counter()
+        for a, b, w in edges:
+            degree[original(a)] += w
+            degree[original(b)] += w
+        total_weight = sum(degree.values())
+        for group_number, label in enumerate(selected, 1):
+            row = report['groups'][label]
+            members = sorted(groups[label])
+            idx = {n: i for i, n in enumerate(members)}
+            if total_weight <= 0:
+                row['status'] = 'no_contacts'
+                continue
+            adjacency = np.zeros((len(members), len(members)))
+            eligible = []
+            for a, b, w in edges:
+                u, v = original(a), original(b)
+                if u in idx and v in idx:
+                    i, j = idx[u], idx[v]
+                    adjacency[i, j] += w
+                    adjacency[j, i] += w
+                    if pair(a, b) in mask:
+                        eligible.append((mask[pair(a, b)], pair(a, b), i, j, w))
+            eligible.sort(key=lambda x: (x[0], x[1]))
+            d = np.array([degree[n] for n in members])
+            raw = adjacency - np.outer(d, d) / total_weight
+            runs = []
+            for level in levels:
+                a, dd = adjacency.copy(), d.copy()
+                removed = 0.
+                count = int(math.ceil(level * len(eligible)))
+                for _, _, i, j, w in eligible[:count]:
+                    a[i, j] -= w
+                    a[j, i] -= w
+                    dd[i] -= w
+                    dd[j] -= w
+                    removed += w
+                remaining = total_weight - 2 * removed
+                if remaining <= 0:
+                    continue
+                edited = a - np.outer(dd, dd) / remaining
+                assignments = []
+                level_runs = []
+                for seed in seeds:
+                    labels = binary_candidate(edited, seed)
+                    children = [{n for n, i in idx.items() if labels[i] == sign}
+                                for sign in (1, -1)]
+                    child_rows = []
+                    for child in children:
+                        value = score_group(child, names, counts, shared)
+                        value['bp'] = sum(sizes[n] for n in child)
+                        child_rows.append(value)
+                    cross_mass = sum(2 * mass for (u, v), mass in shared.items()
+                                     if original(u) in idx and original(v) in idx and
+                                     labels[idx[original(u)]] != labels[idx[original(v)]])
+                    filename = f'group{group_number}.level{int(level * 100):03d}.seed{seed}.clusters.tsv'
+                    with (output / filename).open('w') as handle:
+                        # Use opaque labels: caller labels need not be safe filenames.
+                        for number, (g, ns) in enumerate(groups.items(), 1):
+                            outputs = children if g == label else [ns]
+                            for child_number, ns in enumerate(outputs, 1):
+                                handle.write(f'g{number}.s{child_number}\t{len(ns)}\t' +
+                                             ' '.join(sorted(ns)) + '\n')
+                    assignments.append(labels)
+                    offdiag = adjacency.copy()
+                    np.fill_diagonal(offdiag, 0)
+                    ambiguous = [n for n, i in idx.items()
+                                 if offdiag[i, labels == labels[i]].sum() <=
+                                 1.1 * offdiag[i, labels != labels[i]].sum()]
+                    level_runs.append({
+                        'level': level, 'seed': seed, 'children': child_rows,
+                        'max_child_score': max((c['score'] for c in child_rows
+                                                if c['score'] is not None), default=None),
+                        'weighted_child_score': sum(c['score'] * c['bp'] for c in child_rows) /
+                        sum(c['bp'] for c in child_rows)
+                        if all(c['score'] is not None for c in child_rows) else None,
+                        'deleted_edges': count, 'removed_weight': removed,
+                        'removed_internal_weight_fraction': 2 * removed / adjacency.sum()
+                        if adjacency.sum() else 0,
+                        'raw_cross_contact_fraction': adjacency[labels[:, None] != labels].sum() /
+                        adjacency.sum() if adjacency.sum() else 0,
+                        'raw_modularity_gain': float((labels @ raw @ labels - raw.sum()) /
+                                                     (2 * total_weight)),
+                        'edited_modularity_gain': float((labels @ edited @ labels - edited.sum()) /
+                                                        (2 * remaining)),
+                        'allele_mass_cross_fraction': cross_mass / row['internal_endpoint_mass']
+                        if row['internal_endpoint_mass'] else 0,
+                        'ambiguous_contigs': ambiguous, 'new_unplaced_bp': 0,
+                        'ambiguous_bp': sum(sizes[n] for n in ambiguous),
+                        'partition': filename, 'applied': False,
+                    })
+                agreement = []
+                bp = np.array([sizes[n] for n in members], dtype=float)
+                denom = bp.sum() ** 2 - np.square(bp).sum()
+                for left, right in combinations(assignments, 2):
+                    disagreement = ((left[:, None] == left) != (right[:, None] == right))
+                    agreement.append(1 - float(bp @ disagreement @ bp) / denom)
+                for value in level_runs:
+                    value['mean_pair_agreement'] = float(np.mean(agreement)) if agreement else None
+                runs.extend(level_runs)
+            row['candidates'] = runs
+    report['status'] = 'complete'
+    report['triggered_groups'] = len(selected)
+    (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+
+def audit_partition(names, clusters, fragment_sizes, original_sizes, high, low,
+                    allele_path, prune_path, output_dir, threshold=.30, max_contigs=1000):
+    """Project fragment assignments by largest assigned length, without mutation."""
+    support = defaultdict(Counter)
+    for group, indices in enumerate(clusters):
+        for i in indices:
+            support[original(names[i])][group] += fragment_sizes[i]
+    groups = defaultdict(set)
+    for name, weights in support.items():
+        groups[f'group{max(weights, key=weights.get) + 1}'].add(name)
+    return audit_groups(names, groups, original_sizes, high, low, allele_path,
+                        prune_path, output_dir, threshold, max_contigs)
+
+
+def select_candidate(row):
+    """Experimental acceptance policy; raw modularity is diagnostic, not a veto."""
+    eligible = []
+    for candidate in row.get('candidates', []):
+        children = candidate['children']
+        total = sum(c['bp'] for c in children)
+        if (len(children) == 2 and total > 0 and row['score'] is not None and
+                all(c['score'] is not None and c['denominator_coverage'] >= .95 and
+                    c['score'] <= .5 * row['score'] and
+                    c['bp'] >= max(10000000, .1 * total) for c in children) and
+                candidate['allele_mass_cross_fraction'] >= .5 and
+                candidate['edited_modularity_gain'] > 0 and
+                candidate.get('mean_pair_agreement') is not None and
+                candidate['mean_pair_agreement'] >= .9 and
+                candidate['new_unplaced_bp'] == 0):
+            eligible.append(candidate)
+    return min(eligible, key=lambda c: (c['max_child_score'], c['removed_weight'],
+                                        c['level'], c['seed'])) if eligible else None
+
+
+def apply_partition(names, clusters, fragment_sizes, report, output_dir):
+    """Apply reviewed-policy candidates to placed fragments, without member loss.
+
+    A contig's baseline owner is the largest assigned fragment length, matching
+    merge_split. Moving its already-placed slices together must not change any
+    other original contig's owner. Nothing unplaced is rescued here.
+    """
+    support = defaultdict(Counter)
+    placed = [i for group in clusters for i in group]
+    if len(placed) != len(set(placed)):
+        raise ValueError('Cannot apply split: fragment memberships overlap')
+    for group, indices in enumerate(clusters):
+        for i in indices:
+            support[original(names[i])][group] += fragment_sizes[i]
+    owner = {n: max(weights, key=weights.get) for n, weights in support.items()}
+    baseline = defaultdict(set)
+    for n, group in owner.items():
+        baseline[f'group{group + 1}'].add(n)
+    selections = {}
+    directory = Path(output_dir)
+    # Validate every selected partition before changing the returned membership.
+    for group, row in report['groups'].items():
+        selected = select_candidate(row)
+        row['application_status'] = 'no_eligible_candidate'
+        if selected is None:
+            continue
+        path = directory / selected['partition']
+        parsed = {}
+        for line in path.read_text().splitlines():
+            label, count, members = line.split('\t')
+            if label in parsed:
+                raise ValueError(f'Duplicate candidate label in {path}')
+            parsed[label] = set(members.split())
+            if len(parsed[label]) != int(count):
+                raise ValueError(f'Invalid candidate member count in {path}')
+        key = next(k for k, v in report['candidate_label_map'].items() if v == group)
+        children = [parsed.get(key + '.s1', set()), parsed.get(key + '.s2', set())]
+        if not all(children) or children[0] & children[1] or set.union(*children) != baseline[group]:
+            raise ValueError(f'Candidate does not preserve parent membership: {path}')
+        for opaque, actual in report['candidate_label_map'].items():
+            if actual != group and parsed.get(opaque + '.s1') != baseline[actual]:
+                raise ValueError(f'Candidate changes another group: {path}')
+        all_members = [n for ns in parsed.values() for n in ns]
+        if len(all_members) != len(set(all_members)) or set(all_members) != set(owner):
+            raise ValueError(f'Candidate adds or loses members: {path}')
+        selections[group] = (selected, children)
+    if selections:
+        destinations = {}
+        for n, group in owner.items():
+            label = f'group{group + 1}'
+            if label in selections:
+                children = selections[label][1]
+                destinations[n] = (group, 0 if n in children[0] else 1)
+            else:
+                destinations[n] = (group, 0)
+        merged = defaultdict(list)
+        for i in placed:
+            merged[destinations[original(names[i])]].append(i)
+        result = [merged[k] for k in sorted(merged)]
+        if sorted(i for ns in result for i in ns) != sorted(placed):
+            raise ValueError('Applied split did not preserve placed fragments')
+    else:
+        result = clusters
+    report['mode'] = 'apply'
+    report['scope'] = 'after second-round member refinement; before final split merging'
+    report['applied'] = bool(selections)
+    report['applied_groups'] = len(selections)
+    report['acceptance'] = ('Experimental: each child score <= half parent; coverage >=95%; '
+                            'each child >=10Mb and >=10% parent; allele mass across >=50%; '
+                            'edited modularity gain >0; seed agreement >=90%; no member loss.')
+    for group, (candidate, _) in selections.items():
+        candidate['applied'] = True
+        report['groups'][group]['application_status'] = 'applied'
+        report['groups'][group]['selected_partition'] = candidate['partition']
+    (directory / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+    return result

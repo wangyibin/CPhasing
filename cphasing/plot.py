@@ -2200,7 +2200,7 @@ def plot_heatmap(matrix, output,
                     yticks_as_hap=False,  
                     add_lines=False,
                     line_color='black',
-                    line_width=0.5,
+                    line_width=0.1,
                     line_style='--',
                     chromosomes=None, 
                     plot_cis_only=False,
@@ -3164,6 +3164,9 @@ def plot_heatmap_core(matrix,
             cbar.ax.ticklabel_format(style='sci', axis='y', scilimits=(-3, 3))
             try:
                 cbar.ax.yaxis.set_offset_position('right')
+                offset_text = cbar.ax.yaxis.get_offset_text()
+                offset_text.set_x(0.5)
+                offset_text.set_horizontalalignment('center')
                 cbar.ax.yaxis.get_offset_text().set_fontsize(int(tick_fontsize * 0.75))
             except Exception:
                 pass

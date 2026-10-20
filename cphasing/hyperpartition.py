@@ -175,9 +175,15 @@ class HyperPartition:
                     threads=4,
                     chunksize=None,
                     pairwise_filter_projection=False,
+                    allelic_split_audit=True,
+                    allelic_split_threshold=0.30,
+                    allelic_split_max_contigs=1000,
                     ):
         
         self.edges = edges
+        self.allelic_split_audit = allelic_split_audit
+        self.allelic_split_threshold = allelic_split_threshold
+        self.allelic_split_max_contigs = allelic_split_max_contigs
         self.contigsizes = contigsizes ## dataframe
   
         self.ultra_long = ultra_long
@@ -1326,7 +1332,9 @@ class HyperPartition:
                                 min_scaffold_length=10000, threshold=0.01, max_round=1, num=None,
                                 kprune_norm_method='cis', count_re=None, threads=1,
                                 cluster_method="louvain",
-                                pairwise_filter_projection=False):
+                                pairwise_filter_projection=False,
+                                allelic_split_audit=True, allelic_split_threshold=0.30,
+                                allelic_split_max_contigs=1000, original_sizes=None):
         """
         single function for incremental_partition.
         """
@@ -1634,10 +1642,45 @@ class HyperPartition:
                                                         min_weight=min_weight)
             
 
+        if allelic_split_audit:
+            from .alleles import audit_partition, apply_partition
+            import json
+
+            audit_dir = Path(output_dir) / 'allelic_split_audit' / f'first_group{num}'
+            audit_dir.mkdir(parents=True, exist_ok=True)
+            if alleletable:
+                try:
+                    audit_report = audit_partition(
+                        list(sub_vertices), new_K, sub_size_db, original_sizes or {},
+                        lambda: HyperGraph.clique_expansion_init(
+                            sub_H, cis_count=sub_cis_counts, min_weight=min_weight),
+                        lambda: HyperGraph.clique_expansion_init(
+                            sub_H, min_weight=min_weight, use_high_order=False),
+                        sub_alleletable,
+                        Path(output_dir) / 'kprune_workdir' / f'{num}.hypergraph.prune.table',
+                        audit_dir, allelic_split_threshold, allelic_split_max_contigs)
+                    new_K = apply_partition(
+                        list(sub_vertices), new_K, sub_size_db, audit_report, audit_dir)
+                except ValueError as exc:
+                    logger.warning(f"Allelic split audit skipped for first group {num}: {exc}")
+                    (audit_dir / 'report.json').write_text(json.dumps({
+                        'mode': 'audit', 'applied': False, 'status': 'skipped',
+                        'reason': str(exc)}, indent=2) + '\n')
+            else:
+                (audit_dir / 'report.json').write_text(json.dumps({
+                    'mode': 'audit', 'applied': False, 'status': 'skipped',
+                    'reason': 'An allele table with minimizer denominators is required; '
+                              'a prune table alone cannot supply the score.'}, indent=2) + '\n')
+
         sub_new2old_idx = dict(zip(range(len(K)), K))
         new_K = list(map(lambda x: list(map(lambda y: sub_new2old_idx[y], x)), new_K))
 
         new_K = sorted(new_K, key=lambda x: vertices_idx_sizes.reindex(x).dropna()['length'].sum(), reverse=True)
+        if allelic_split_audit and 'audit_report' in locals() and audit_report.get('applied'):
+            cluster_assignments = np.full(len(sub_vertices), -1, dtype=np.int64)
+            for group_index, members in enumerate(new_K):
+                for vertex in members:
+                    cluster_assignments[sub_old2new_idx[vertex]] = group_index
         logger.info(f"Subgroup {num} result {len(new_K)} groups.")
         
         return A, cluster_assignments, new_K
@@ -2262,7 +2305,10 @@ class HyperPartition:
                         self.min_scaffold_length, self.threshold, self.max_round, num,
                         self.kprune_norm_method, self.count_re,
                         sub_threads, self.cluster_method,
-                        self.pairwise_filter_projection))
+                        self.pairwise_filter_projection,
+                        self.allelic_split_audit, self.allelic_split_threshold,
+                        self.allelic_split_max_contigs,
+                        self.get_raw_contigsizes() if self.allelic_split_audit else None))
             
             # results.append(HyperPartition._incremental_partition(args[-1])
 

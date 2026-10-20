@@ -94,7 +94,6 @@ def ensure(root, environment='default', jobs=4):
         fcntl.flock(lock, fcntl.LOCK_EX)
         for component in COMPONENT_FILES:
             if component_ready(root, specs, arch, component, environment):
-                print('[CPhasing] Reusing installed ' + component + '.', flush=True)
                 continue
             provider = None
             print('[CPhasing] Installing ' + component + '.', flush=True)

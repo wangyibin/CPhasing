@@ -795,7 +795,7 @@ class CollapsedRescue:
     
     def rescue(self):
         """
-        Rescue the collapsed contigs into a group with Re-assignment logic.
+        Rescue missing collapsed copies while preserving existing placements.
         """
         vertices_idx = self.vertices_idx
         idx_to_vertices = self.idx_to_vertices
@@ -1206,11 +1206,6 @@ class CollapsedRescue:
                 map(lambda x: list(map(sub_old2new_idx.get, x)), current_groups_idx)
             )
 
-            groups_new_idx_db = {}
-            for i in range(len(groups_new_idx)):
-                for idx in groups_new_idx[i]:
-                    groups_new_idx_db[idx] = i
-
             sub_collapsed_contigs = self.collapsed_contigs.reindex(contigs).dropna(
                 axis=0
             )
@@ -1267,16 +1262,8 @@ class CollapsedRescue:
                     best_group_idx = np.argmax(group_scores)
                     primary_score = group_scores[best_group_idx]
 
-                
-                    original_g_idx = groups_new_idx_db.get(j)
-
                     if primary_score <= 0.01:
                         continue
-
-                    if original_g_idx is not None and best_group_idx != original_g_idx:
-                        logger.debug(
-                            f"Contig {idx_to_vertices[contigs_idx[j]]} re-assigned: Group {original_g_idx} -> {best_group_idx}"
-                        )
 
                     cn = int(round(sub_collapsed_contigs_cn_dict[j]))
                     if cn < 2:
@@ -1285,7 +1272,9 @@ class CollapsedRescue:
                     candidates = []
                     for idx, s in enumerate(group_scores):
                         
-                        if idx == best_group_idx:
+                        # Preserve existing placements; the best-scoring group
+                        # is still eligible if it does not already have a copy.
+                        if j in groups_new_idx[idx]:
                             continue
                         if s > 0.01:
                             candidates.append((idx, s))

@@ -393,19 +393,20 @@ class PQS:
                 or Path(path) != Path(self.path)):
             self.init_read(path)
 
-        if columns is None and column_names is None:
-            columns = list(range(len(self._metadata["columns"])))
-        elif columns is None and column_names is not None:
-            if 'mapq' in column_names:
-                if not self._metadata["is_with_mapq"]:
-                    column_names.remove('mapq')
-
-            columns = [self._metadata["columns"].index(col) for col in column_names]
-        elif columns is not None and column_names is not None:
-            logger.warning(
-                "Both columns and column_names are provided, column_names will be used."
-            )
-            columns = [self._metadata["columns"].index(col) for col in column_names]
+        # Legacy pairs metadata can declare read_idx although shards use
+        # read_id or omit the ID entirely. Use physical names, not metadata
+        # offsets; with no projection, read all actual columns.
+        if column_names is not None:
+            if columns is not None:
+                logger.warning(
+                    "Both columns and column_names are provided, column_names will be used."
+                )
+            columns = list(column_names)
+            if self._metadata["is_with_mapq"]:
+                if "mapq" not in columns:
+                    columns.append("mapq")
+            elif "mapq" in columns:
+                columns.remove("mapq")
         
         self._q0 = Path(path) / "q0"
         self._q1 = Path(path) / "q1"

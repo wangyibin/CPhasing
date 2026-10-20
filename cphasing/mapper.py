@@ -1219,10 +1219,10 @@ def validate_meth_inputs(reads, meth_bed, aligner="minimap2"):
 
 def validate_meth_pipeline(reads, meth_bed, aligner, steps, skip_steps,
                            paf=None, porec_table=None, pairs=None, hic1=None, hic2=None):
-    """Reject methylation options that would be bypassed by input selection."""
-    validate_meth_inputs(reads, meth_bed, aligner)
+    """Validate methylation inputs only when the mapper step is requested."""
     if "0" not in set(map(str, steps)) or "0" in set(map(str, skip_steps)):
-        raise ValueError("--meth-bed requires mapper step 0; remove --meth-bed when resuming downstream steps.")
+        return
+    validate_meth_inputs(reads, meth_bed, aligner)
     if any(value is not None for value in (paf, porec_table, pairs)):
         raise ValueError("--meth-bed cannot be combined with --paf, --porectable or --pairs; supply original BAM/SAM reads only.")
     if hic1 or hic2:

@@ -154,6 +154,7 @@ tests/
 # Keep selected regression tests while ignoring local test outputs.
 !/tests/
 /tests/*
+!/tests/test_allelic_split.py
 !/tests/test_release_packaging.py
 !/tests/test_gfa_reassemble_evidence.py
 

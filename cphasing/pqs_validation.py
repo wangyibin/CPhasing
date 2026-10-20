@@ -72,6 +72,11 @@ def validate_pqs(path, expected_format=None):
             if not isinstance(columns, list) or not all(isinstance(c, str) for c in columns):
                 raise ValueError("columns must be a list of column names")
             required.update(columns)
+        if contact_format == "pairs":
+            # Older pairs writers used read_id (or omitted read IDs) while
+            # declaring read_idx in metadata. Each row is already a contact;
+            # unlike concat/porec, pairs do not need IDs to group alignments.
+            required.discard("read_idx")
         counts = None
         counts_path = path / "_metadata_counts"
         if counts_path.exists():

@@ -163,6 +163,38 @@ tags:
         - [minimap2](https://github.com/lh3/minimap2)(>= v2.28, < v3)
     
 
+## Maintainers: automated releases
+
+The **Build CPhasing Release** GitHub Actions workflow builds and publishes on
+`v*` tag pushes. The tag must match the full version in `cphasing/__init__.py`.
+After committing the version and source changes, for example:
+
+```bash
+git tag v0.3.4.r314
+git push origin v0.3.4.r314
+```
+
+Alternatively, run the workflow manually from Actions with `artifacts` (downloadable
+build artifacts only), `draft`, or `publish`. The latter two require a matching
+release tag. Existing tags must point to the selected commit; existing Releases
+are not overwritten.
+
+Native Linux x86-64 and ARM64 runners build `_chromap` and `libpqsio.so`, and
+download the matching `cphasing-rs` GitHub Release binary. Source commits, asset
+URLs and SHA-256 checksums are pinned in `scripts/release-components.json`.
+Download or compatibility failures stop packaging instead of compiling cphasing-rs.
+Both builds
+must pass runtime and SHA-256 checks before publication. Asset names follow:
+
+- `CPhasing.v0.3.4.r314.linux-64.tar.gz`
+- `CPhasing.v0.3.4.r314.linux-aarch64.tar.gz`
+- A corresponding `.tar.gz.sha256` file for each archive.
+
+The version follows the source version. Archives contain runtime source, these
+native components, and build metadata, but not the full Pixi environment. First
+activation still requires network access. ALLHiC is not built by this workflow;
+install it separately for workflows that require it.
+
 ## Detailed Software & Library Dependencies
 ??? info "Detailed Software & Library Dependencies (Click to expand)"
     CPhasing automatically resolves all dependencies. The main dependencies are listed below; `pixi.toml` is the source of truth for all versions and platform constraints.

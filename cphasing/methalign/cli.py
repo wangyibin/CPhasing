@@ -51,7 +51,7 @@ logger = logging.getLogger(__name__)
 #     pass
 
 
-@cli.command(cls=RichCommand, epilog=__epilog__, short_help='Refine the alignments by methylation signal.')
+@cli.command(cls=RichCommand, epilog=__epilog__, no_args_is_help=True, short_help='Refine the alignments by methylation signal.')
 @click.help_option('-h', '--help', '-help')
 @click.argument(
     'fasta',

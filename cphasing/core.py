@@ -2788,8 +2788,10 @@ class Pairs2:
         return chunk
 
     def process_chunk(self, chunk, bin_offset_db, binsize):
-        bin1_id = (chunk['pos1'] // binsize) + chunk['chrom1'].map_elements(bin_offset_db.get)
-        bin2_id = (chunk['pos2'] // binsize) + chunk['chrom2'].map_elements(bin_offset_db.get)
+        bin1_id = (chunk['pos1'] // binsize) + chunk['chrom1'].map_elements(
+            bin_offset_db.get, return_dtype=pl.Int64)
+        bin2_id = (chunk['pos2'] // binsize) + chunk['chrom2'].map_elements(
+            bin_offset_db.get, return_dtype=pl.Int64)
         chunk = chunk.with_columns([
             bin1_id.alias('bin1_id'),
             bin2_id.alias('bin2_id')
@@ -2868,15 +2870,21 @@ class Pairs2:
         bin_offset = bin_offset.shift(1).fillna(0).astype(int)
         bin_offset_db = bin_offset.to_dict()
     
-        iterator = self.process_chunk_to_cool(bin_offset_db, binsize)
-        
-        with adaptive_cooler_storage(bins) as storage_dtypes:
+        pixels = self.process_chunk_to_cool(bin_offset_db, binsize)
+
+        def pixel_batches():
+            # Bound compression buffers without copying the full pixel table.
+            # Yield one empty batch for the original single-thread writer too.
+            for start in range(0, max(len(pixels), 1), 1_000_000):
+                yield pixels.iloc[start:start + 1_000_000]
+
+        with adaptive_cooler_storage(bins, threads=self.threads) as storage_dtypes:
             logger.info(
                 "Cooler storage dtypes: bin IDs=%s, coordinates=%s",
                 storage_dtypes["bin_id"].name,
                 storage_dtypes["coordinate"].name,
             )
-            create(str(output), bins, iterator,
+            create(str(output), bins, pixel_batches(),
                    triucheck=False, dupcheck=False, boundscheck=False,)
         
         logger.info(f"Successful output cooler file into `{output}`.")

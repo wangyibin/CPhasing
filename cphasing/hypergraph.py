@@ -642,11 +642,12 @@ class Extractor:
                  min_quality=1, hcr_bed=None, hcr_invert=False,
                  threads=4, edge_length=2e6, split_length=None, 
                  split_contig_boundarys=None, max_q0_ratio=0.0,
-                 low_memory=True, log_dir="logs"):
+                 low_memory=True, log_dir="logs", pairs_shard_reader=None):
         self.pairs_pathes = listify(pairs_pathes)
         self.contig_idx = contig_idx
         self.contigsizes = contigsizes
         max_length = max(self.contigsizes.values())
+        self.pairs_shard_reader = pairs_shard_reader
         if max_length < 2**32 / 2:
             self.pos_dtype = pl.UInt32
         else:
@@ -926,24 +927,28 @@ class Extractor:
                                  edge_length=self.edge_length, 
                                  split_length=self.split_length,
                                  split_contig_boundarys=self.split_contig_boundarys,
-                                 max_q0_ratio=self.max_q0_ratio)
+                                 max_q0_ratio=self.max_q0_ratio,
+                                 shard_reader=self.pairs_shard_reader)
                 
 
                 if self.preloaded_hcr_df is not None:
                     keep_pos = bool(self.edge_length or self.split_length)
                     res = Extractor._filter_pairs_hcr(res, self.preloaded_hcr_df, self.hcr_invert, self.contig_idx_df, split_to_orig_df=self.split_to_orig_df, split_to_orig_idx_df=self.split_to_orig_idx_df, keep_pos=keep_pos)
 
+                if res is None:
+                    res = pl.DataFrame(schema={"chrom1": pl.Int64, "chrom2": pl.Int64, "mapq": pl.Int8})
                 res = res.with_row_count("col")
+                quality_columns = [pl.col("mapq")] if p._metadata.get("is_with_mapq", True) else []
                 df1 = res.select([
                     pl.col("chrom1").alias("row"),
                     pl.col("col"),
-                    pl.col("mapq")
+                    *quality_columns,
                 ])
             
                 df2 = res.select([
                     pl.col("chrom2").alias("row"),
                     pl.col("col"),
-                    pl.col("mapq")
+                    *quality_columns,
                 ])
 
                 res = pl.concat([df1, df2]).sort("row")
@@ -1508,14 +1513,17 @@ def process_concat_pqs_shard(shard, contig_idx, contigsizes,
                              edge_length=2e6, split_length=None,
                              split_contig_boundarys=None, hcr_df=None,
                              hcr_invert=False, mapping_df=None,
-                             mapping_df_len=None, split_map=None, dense_read_ids=False):
+                             mapping_df_len=None, split_map=None, dense_read_ids=False,
+                             shard_reader=None, shard_timings=None):
     """Load and aggregate one complete-read concat PQS shard."""
     needs_position = bool(edge_length or split_length or hcr_df is not None)
     columns = ["read_idx", "chrom", "mapping_quality"]
     if needs_position:
         columns[2:2] = ["start", "end"]
 
-    df = pl.read_parquet(shard, columns=columns)
+    reader = shard_reader if shard_reader is not None else pl.read_parquet
+    df = reader(shard, columns=columns)
+    started = shard_timings.start() if shard_timings is not None else None
     if min_quality > 0:
         df = df.filter(pl.col("mapping_quality") >= min_quality)
 
@@ -1537,7 +1545,7 @@ def process_concat_pqs_shard(shard, contig_idx, contigsizes,
         # Subsequent read/contig aggregation does not depend on row order.
         df = df.drop(["pos", "end_bed"])
 
-    return process_pore_c_table(
+    result = process_pore_c_table(
         df,
         contig_idx,
         contigsizes,
@@ -1551,10 +1559,13 @@ def process_concat_pqs_shard(shard, contig_idx, contigsizes,
         split_map=split_map,
         dense_read_ids=dense_read_ids,
     )
+    if shard_timings is not None:
+        shard_timings.record("ordinary_filter_aggregate", started)
+    return result
 
-def _process_concat_pqs_shard_dense(*args):
+def _process_concat_pqs_shard_dense(*args, **kwargs):
     """Filter read order and assign dense local IDs using one read table."""
-    return process_concat_pqs_shard(*args, dense_read_ids=True)
+    return process_concat_pqs_shard(*args, dense_read_ids=True, **kwargs)
 
 
 class HyperExtractor:
@@ -1593,7 +1604,9 @@ class HyperExtractor:
                             hcr_invert=False,
                             threads=4,
                             is_parquet=False,
-                            log_dir="logs"):
+                            log_dir="logs",
+                            concat_shard_reader=None,
+                            concat_shard_timings=None):
     
         self.pore_c_table_pathes = listify(pore_c_table_pathes)
         self.contig_idx = contig_idx
@@ -1633,6 +1646,8 @@ class HyperExtractor:
         self.is_parquet = is_parquet
         self.is_concat_pqs = False
         self.concat_hcr_df = None
+        self.concat_shard_reader = concat_shard_reader
+        self.concat_shard_timings = concat_shard_timings
 
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -1965,6 +1980,8 @@ class HyperExtractor:
                     self.mapping_df,
                     self.mapping_df_len,
                     self.split_map,
+                    shard_reader=self.concat_shard_reader,
+                    shard_timings=self.concat_shard_timings,
                 )
                 for shard in self.pore_c_tables
             )
@@ -1989,6 +2006,7 @@ class HyperExtractor:
                                         self.split_contig_boundarys,
                                         self.mapping_df, self.mapping_df_len, self.split_map)]
 
+        assembly_started = self.concat_shard_timings.start() if self.concat_shard_timings is not None else None
         if len(res) < 1:
             raise ValueError("No pore-c reads are retained, please check the pore-c table.")
 
@@ -2050,6 +2068,8 @@ class HyperExtractor:
         gc.collect()
 
         
+        if self.concat_shard_timings is not None:
+            self.concat_shard_timings.record("ordinary_graph_assemble", assembly_started)
         number_of_contigs = len(self.contig_idx)
         if len(edges.col) == 0:
             logger.error("No valid hyperedges found after all filters. Check your min_order and mapping_quality.")

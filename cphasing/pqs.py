@@ -1020,7 +1020,7 @@ class PQS:
 
             pandas_conversion_seconds = 0.0
             cooler_started = perf_counter()
-            with adaptive_cooler_storage(bins) as storage_dtypes:
+            with adaptive_cooler_storage(bins, threads=self.threads) as storage_dtypes:
                 logger.debug(
                     "Cooler storage dtypes: bin IDs=%s, coordinates=%s",
                     storage_dtypes["bin_id"].name,
@@ -1065,7 +1065,8 @@ class PQS:
     def to_hg_df(self, chunks, contig_idx, 
                  min_mapq=1, edge_length=0,
                  split_length=None, split_contig_boundarys=None,
-                 bed=None, hcr_binsize=10000, max_q0_ratio=2.0):
+                 bed=None, hcr_binsize=10000, max_q0_ratio=2.0,
+                 shard_reader=None):
         from intervaltree import IntervalTree
         pl.enable_string_cache()
         contigsizes = self.contigsizes_db
@@ -1179,13 +1180,16 @@ class PQS:
                              self.schema, split_length, split_contig_boundarys, is_with_mapq, 1.0))
 
 
+        # Joint rescue shares raw frames before the original graph filters.
+        # Its reducer lives in this process, so callback workers use threads.
+        parallel_options = {"backend": "threading"} if shard_reader is not None else {}
         try:
-            results = Parallel(n_jobs=self.threads, return_as='generator')(
-                delayed(process_chunk_hg)(*arg) for arg in args
+            results = Parallel(n_jobs=self.threads, return_as='generator', **parallel_options)(
+                delayed(process_chunk_hg)(*arg, shard_reader=shard_reader) for arg in args
             )
         except TypeError:
-            results = Parallel(n_jobs=self.threads)(
-                delayed(process_chunk_hg)(*arg) for arg in args
+            results = Parallel(n_jobs=self.threads, **parallel_options)(
+                delayed(process_chunk_hg)(*arg, shard_reader=shard_reader) for arg in args
             )
 
 
@@ -1512,15 +1516,16 @@ def process_chunk_hg(chunk_name, bed_dict, contigsizes,
                      contig_idx, min_mapq, edge_length, schema,
                      split_length=None, split_contig_boundarys=None,
                      is_with_mapq=True,
-                     q0_only_sample_prob=1.0):
+                     q0_only_sample_prob=1.0, shard_reader=None):
     pl.enable_string_cache()
     os.environ["POLARS_MAX_THREADS"] = "1"
     if not Path(chunk_name).exists():
         return None
     
     
-    columns = ["chrom1", "pos1", "chrom2", "pos2", "mapq"]
-    chunk = pl.scan_parquet(chunk_name).select(columns)
+    columns = ["chrom1", "pos1", "chrom2", "pos2"] + (["mapq"] if is_with_mapq else [])
+    chunk = (pl.scan_parquet(chunk_name).select(columns) if shard_reader is None else
+             shard_reader(chunk_name, columns=columns).lazy())
     chunk_name = Path(chunk_name).stem
 
 
@@ -1572,7 +1577,7 @@ def process_chunk_hg(chunk_name, bed_dict, contigsizes,
                     & ((pl.col("pos2") < edge_length)
                        | (pl.col("pos2") > (pl.col("length2") - edge_length)))
                 )
-            ).select(["chrom1", "pos1", "chrom2", "pos2", "mapq"])
+            ).select(columns)
         )
 
     if bed_dict:

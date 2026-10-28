@@ -462,7 +462,7 @@ class CollapsedRescue:
                     collapsed_contigs, allelic_similarity: float=.85,
                     min_contacts=5, min_cis_weight=20, min_weight=2,
                     only_unplaced_rescue=False, threads=10,
-                    disable_conflict_check=True):
+                    disable_conflict_check=True, joint_evidence=None, joint_max_groups=0):
         
         self.HG = HG 
         self.clustertable = clustertable
@@ -483,6 +483,8 @@ class CollapsedRescue:
             raise ValueError("threads must be greater than or equal to 1")
         self.threads = threads
         self.disable_conflict_check = disable_conflict_check
+        self.joint_evidence = joint_evidence
+        self.joint_max_groups = joint_max_groups
 
         self.log_dir = "logs"
         Path(self.log_dir).mkdir(exist_ok=True)
@@ -797,6 +799,7 @@ class CollapsedRescue:
         """
         Rescue missing collapsed copies while preserving existing placements.
         """
+        original_groups = {g: list(nodes) for g, nodes in self.clustertable.data.items()}
         vertices_idx = self.vertices_idx
         idx_to_vertices = self.idx_to_vertices
 
@@ -1206,9 +1209,12 @@ class CollapsedRescue:
                 map(lambda x: list(map(sub_old2new_idx.get, x)), current_groups_idx)
             )
 
-            sub_collapsed_contigs = self.collapsed_contigs.reindex(contigs).dropna(
-                axis=0
-            )
+            # Keep CN values aligned with the vertices that survived rescue
+            # filtering. Filtering only the index list pairs later vertices
+            # with the CN of an earlier, excluded contig.
+            sub_collapsed_contigs = self.collapsed_contigs.reindex(
+                [c for c in contigs if c in vertices_idx]
+            ).dropna(axis=0)
             sub_collapsed_contigs_idx_new = [
                 sub_old2new_idx.get(vertices_idx.get(idx))
                 for idx in sub_collapsed_contigs.index
@@ -1373,19 +1379,31 @@ class CollapsedRescue:
                     #         )
                     #         rescued_count += 1
             for k, idx_list in enumerate(groups_new_idx):
-                converted_names = [idx_to_vertices[contigs_idx[i]] for i in idx_list]
+                # The rescue graph controls evidence for additional copies,
+                # not membership of the input clusters. In particular, its
+                # contact/end-window filters can exclude previously placed
+                # contigs which must remain in their original groups.
+                converted_names = list(groups[k]) + [
+                    idx_to_vertices[contigs_idx[i]] for i in idx_list
+                ]
                 
               
                 if global_name_map and k < len(global_name_map[hap_group]):
                     g_name = global_name_map[hap_group][k]
                 else:
                     g_name = f"{hap_group}g{k+1}"
-                jrrrt6iol=6
                 new_cluster_data[g_name] = list(
                     OrderedDict.fromkeys(converted_names)
                 ) 
 
 
+        if self.joint_evidence is not None:
+            from .collapse_joint import apply_joint_rescue
+            new_cluster_data = apply_joint_rescue(
+                original_groups, new_cluster_data, self.joint_evidence,
+                self.collapsed_contigs["CN"].to_dict(), "collapsed.rescue.joint",
+                max_groups=self.joint_max_groups,
+            )
         self.clustertable.data = new_cluster_data
 
         new_contigs_all = self.clustertable.contigs

@@ -46,6 +46,12 @@ from .core import (
     PruneTable
 )
 from .kprune import KPruneHyperGraph
+from .allelic_conflicts import (
+    internal_pairs,
+    original_owners,
+    pairs_from_file,
+    pairs_from_frame,
+)
 from .utilities import (
     list_flatten, 
     run_cmd, 
@@ -1467,6 +1473,18 @@ class HyperPartition:
         
         sub_A = HyperGraph.normalize_adjacency_matrix(sub_A, sub_NW)
 
+        def reject_resolution(candidate, previous, value):
+            old_owners = original_owners(previous, sub_vertices, sub_size_db)
+            new_owners = original_owners(candidate, sub_vertices, sub_size_db)
+            lost = set(old_owners) - set(new_owners)
+            if lost:
+                logger.warning(
+                    "FirstGroup%s: rejected resolution %.3g: %d previously "
+                    "placed contigs lost. Keeping the previous partition "
+                    "for target-count merging.", num, value, len(lost))
+                return True
+            return False
+
 
         # sub_allelic_factor_df = sub_prune_pair_df[
         #     (sub_prune_pair_df['type'] == 0)][['contig1', 'contig2', 'similarity']]
@@ -1486,7 +1504,7 @@ class HyperPartition:
 
         if resolution < 0.0 and k != 0:
             tmp_resolution = init_resolution
-            raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A, sub_NW, 
+            raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A.copy(), sub_NW,
                                             sub_P_allelic_idx, 
                                             sub_P_weak_idx,
                                             allelic_factor,
@@ -1510,8 +1528,9 @@ class HyperPartition:
                 while result_K_length < k:
                     if tmp_resolution > MAX_RESOLUTION or auto_round > 50:
                         break
+                    previous = raw_A, A, cluster_assignments, new_K
                     # logger.info(f"Automaticly to search best resolution ... {tmp_resolution}")
-                    raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A, sub_NW, 
+                    raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A.copy(), sub_NW,
                                                         sub_P_allelic_idx, 
                                                         sub_P_weak_idx,
                                                         allelic_factor,
@@ -1526,6 +1545,9 @@ class HyperPartition:
                                     lambda x: sub_vertices_new_idx_sizes.reindex(x).sum().values[0] \
                                         >= min_scaffold_length, new_K)
                     )
+                    if reject_resolution(new_K, previous[3], tmp_resolution):
+                        raw_A, A, cluster_assignments, new_K = previous
+                        break
                 
                     new_K = list(map(list, new_K))
                     tmp_resolution += 0.2  
@@ -1542,8 +1564,8 @@ class HyperPartition:
                     if tmp_resolution < 0.01 or auto_round > 50:
                         break
                     # logger.info(f"Automaticly to search best resolution ... {tmp_resolution}")
-                    old_K = new_K
-                    raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A, sub_NW, 
+                    previous = raw_A, A, cluster_assignments, new_K
+                    raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A.copy(), sub_NW,
                                                         sub_P_allelic_idx, 
                                                         sub_P_weak_idx,
                                                         allelic_factor,
@@ -1560,7 +1582,10 @@ class HyperPartition:
                     )
                     new_K = list(map(list, new_K))
                     if len(new_K) < k:
-                        new_K = old_K
+                        raw_A, A, cluster_assignments, new_K = previous
+                        break
+                    if reject_resolution(new_K, previous[3], tmp_resolution):
+                        raw_A, A, cluster_assignments, new_K = previous
                         break
 
                     tmp_resolution -= 0.1
@@ -1573,7 +1598,7 @@ class HyperPartition:
              
         else:
             logger.debug(f"Using specified resolution: {resolution}")
-            raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A, sub_NW, 
+            raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A.copy(), sub_NW,
                                                     sub_P_allelic_idx, 
                                                     sub_P_weak_idx,
                                                     allelic_factor,
@@ -2277,6 +2302,7 @@ class HyperPartition:
             
         Path("kprune_workdir").mkdir(exist_ok=True)
         current_dir = Path.cwd()
+        second_round_prune_paths = []
 
         for num, sub_k in enumerate(self.K, 1):
             sub_threads = max(2, int((len(sub_k) / total_contig_count) * self.threads))
@@ -2289,6 +2315,10 @@ class HyperPartition:
                 if num in self.exclude_group_to_second:
                     self.exclude_groups.append(sub_k)
                     continue
+
+            if self.alleletable and sub_group_number != 1 and len(sub_k) > 1:
+                second_round_prune_paths.append(
+                    current_dir / 'kprune_workdir' / f'{num}.hypergraph.prune.table')
     
             # sub_raw_k = raw_K[num - 1]
             args.append((
@@ -2335,6 +2365,16 @@ class HyperPartition:
             _, self.cluster_assignments, results = zip(*results)
         else:
             _, self.cluster_assignments, results = [], [], []
+
+        # Worker-local prune tables are not installed on the parent. Retain
+        # their source-level evidence for the final, post-merge output check.
+        self._reliable_allelic_pairs = pairs_from_frame(
+            self.prune_pair_df, self.idx_to_vertices, self.allelic_similarity)
+        for path in second_round_prune_paths:
+            if path.is_file():
+                for pair, weight in pairs_from_file(path, self.allelic_similarity).items():
+                    self._reliable_allelic_pairs[pair] = max(
+                        self._reliable_allelic_pairs.get(pair, 0), weight)
         
         if 'args' in locals():
             del args
@@ -2532,7 +2572,7 @@ class HyperPartition:
                     if overlap1 > min_allelic_overlap or overlap2 > min_allelic_overlap:
                         flag_matrix[i, j] = 0
                         overlap_matrix[i, j] = max(overlap1, overlap2)
-            
+
             rows = []
             cols = []
             for gid, group in enumerate(K_tuples):
@@ -2594,8 +2634,11 @@ class HyperPartition:
                     res[(i, j)] = Q
             
             i1, i2 = max(res,  key=lambda x: res[x])
-            if max(res) == 0 or max(res) == 2**64:
-                continue
+            if res[(i1, i2)] == -2**64:
+                logger.warning(
+                    "All remaining merges exceed the allelic overlap threshold; "
+                    "continuing the original merging method toward %d groups. "
+                    "Review the final allelic-conflict report.", k)
 
 
             group1 = K[i1]
@@ -2948,6 +2991,10 @@ class HyperPartition:
                                 (prune_pair_df['similarity'] >= allelic_similarity)][['contig1', 'contig2']]
         P_allelic_idx = [tmp_df['contig1'], tmp_df['contig2']]
         allelic_idx_set = set(map(tuple, tmp_df.values))
+        allelic_neighbors = defaultdict(set)
+        for a, b in allelic_idx_set:
+            allelic_neighbors[a].add(b)
+            allelic_neighbors[b].add(a)
         # A = sub_raw_A.tolil()
         # A[P_allelic_idx[0], P_allelic_idx[1]] = 0
         # A = A.tocsr()
@@ -2973,27 +3020,27 @@ class HyperPartition:
                 values = np.zeros(shape=(2, len(K)))
                 A_mis = A[mis, :]
                 for k in range(values.shape[1]):
-                    values[:, k] = A_mis[:, list(removed_missassembly_groups[k])].sum()
+                    values[:, k] = np.asarray(
+                        A_mis[:, list(removed_missassembly_groups[k])].sum(axis=1)
+                    ).ravel()
 
                 values_argmax = values.argmax(axis=1)
-                res = values_argmax == j
-                # logger.debug(np.array(list(map(idx_to_vertices.get, mis)))[~res])
-                if res.all():
-                    continue
-                
-                if not res.any():
-                    corrected_idx[mis[0]] = values_argmax[~res][0]
-                    corrected_idx[mis[1]] = values_argmax[~res][0]
-                    continue
-               
-                corrected_idx[mis[~res][0]] = values_argmax[~res][0]
+                for row, destination in enumerate(values_argmax):
+                    # Do not relocate unsupported or tied contigs by argmax's
+                    # arbitrary preference for the first group.
+                    if destination != j and values[row, destination] > values[row, j]:
+                        corrected_idx[mis[row]] = int(destination)
                 
                 
-        logger.debug(f"Corrected {len(corrected_idx)} misassemblies.")
+        corrected_count = 0
         for idx in corrected_idx:
+            if allelic_neighbors[idx].intersection(K[corrected_idx[idx]]):
+                continue
             logger.debug(" ".join(map(str, [idx, corrected_idx[idx], raw_group_idx_db[idx]])))
             K[raw_group_idx_db[idx]].remove(idx)
             K[corrected_idx[idx]].append(idx)
+            corrected_count += 1
+        logger.debug(f"Corrected {corrected_count} misassemblies.")
         
         return K
 
@@ -4409,6 +4456,7 @@ class HyperPartition:
         else:
             clusters = [c for c in clusters if c and len(c) > 0]
 
+        output_groups = {}
         with open(output, 'w') as out:
             try:
                 db = defaultdict(lambda :1)
@@ -4417,6 +4465,7 @@ class HyperPartition:
                 for i, chr_idx in enumerate(self.inc_chr_idx):
                     group = clusters[i]
                     hap_idx = db[chr_idx]
+                    output_groups[f'Chr{chr_idx + 1:0>2}g{hap_idx}'] = group
 
                     print(f'Chr{chr_idx + 1:0>2}g{hap_idx}\t{len(group)}\t{" ".join(group)}', 
                         file=out)
@@ -4425,12 +4474,38 @@ class HyperPartition:
                     last_chr_idx = chr_idx + 1
                 else:
                     for i, group in enumerate(clusters[output_group_number:]):
+                        output_groups[f'Chr{i + 1 + last_chr_idx:0>2}'] = group
                         print(f'Chr{i + 1 + last_chr_idx:0>2}\t{len(group)}\t{" ".join(group)}', 
                             file=out)
 
             except AttributeError:
                 for i, group in enumerate(clusters, 1):
+                    output_groups[f'Chr{i:0>2}'] = group
                     print(f'Chr{i:0>2}\t{len(group)}\t{" ".join(group)}', 
                         file=out)
 
         logger.info(f"Successful output hyperpartition results in `{output}`.")
+        if secondary and merge and hasattr(self, '_reliable_allelic_pairs'):
+            self._report_final_allelic_conflicts(output, output_groups)
+
+    def _report_final_allelic_conflicts(self, output, groups):
+        """Audit the exact written membership, after slice restoration/relinking."""
+        import csv
+
+        owners = {name.split('|')[0]: group for group, members in groups.items()
+                  for name in members}
+        conflicts = internal_pairs(owners, self._reliable_allelic_pairs)
+        destination = Path(str(output) + '.allelic_conflicts.tsv')
+        with destination.open('w', newline='') as stream:
+            writer = csv.writer(stream, delimiter='\t')
+            writer.writerow(['group', 'contig1', 'contig2', 'shared_minimizers'])
+            for (a, b), weight in sorted(conflicts.items()):
+                writer.writerow([owners[a], a, b, int(weight)])
+        if conflicts:
+            logger.warning(
+                "Final partition contains %d reliable allelic conflicts after "
+                "restoring original contigs. Review `%s`; these assignments "
+                "remain unresolved.", len(conflicts), destination)
+        else:
+            logger.info("Final partition has no reliable allelic conflicts; report: `%s`.",
+                        destination)

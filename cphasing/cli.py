@@ -181,6 +181,7 @@ PIPE_OPTION_GROUPS = [
         {
             "name": "Options of collapsed rescue",
             "options": ["--collapsed-rescue", "--collapsed-contigs", 
+                        "--joint-rescue", "--joint-rescue-evidence",
                         "--disable-gfa-collapsed", "--disable-conflict-check", "--cn-offset"]
         },
         {
@@ -771,6 +772,8 @@ def cli(verbose, quiet):
     which meaning that generate n1 groups in the first round partition
     and generate n2 groups in the second round partition. 
     Also, you can set `-n 8:0` to set the second round partition to automatical mode.
+    A positive n2 also caps joint-rescue groups per chromosome family; n2=0 leaves
+    joint group count automatic while retaining the rescue CN cutoff of 4.
      The n2 parameter also can be set a file, which containing two columns, 
       the firse column repersent the group index from `first.clusters.txt`, and the 
        second column repersent the n2 groups in each n1 group. [default: 0]
@@ -1054,7 +1057,7 @@ def cli(verbose, quiet):
 @click.option(
     "--enable-misassembly-remove",
     "enable_misassembly_remove",
-    help="enable misassembly after second round partition.",
+    help="Correct allelic contig assignments after second round partition.",
     is_flag=True,
     default=False,
     show_default=True
@@ -1117,6 +1120,19 @@ def cli(verbose, quiet):
     default=None,
     show_default=True,
     hidden=True,
+)
+@click.option(
+    "--joint-rescue/--no-joint-rescue",
+    default=True,
+    show_default=True,
+    help="Jointly group collapsed-rescue copies before scaffolding. Supports Hi-C pairs PQS "
+         "or native concat PQS with complete global read IDs. Use --no-joint-rescue for legacy rescue.",
+)
+@click.option(
+    "--joint-rescue-evidence",
+    type=click.Path(exists=True, file_okay=False, resolve_path=True),
+    default=None,
+    help="Reuse a verified joint-rescue contact cache; otherwise build it from the input PQS.",
 )
 @click.option(
     "--disable-gfa-collapsed",
@@ -1384,7 +1400,7 @@ def pipeline(fasta,
             output_hg,
             outdir,
             threads,
-            meth_bed=None):
+            meth_bed=None, joint_rescue=True, joint_rescue_evidence=None):
     """
     A pipeline of diploid or polyploid phasing and scaffolding (a: pipe).\n
     Also support for haploid scaffolding.
@@ -1626,6 +1642,8 @@ def pipeline(fasta,
             blacklist=blacklist,
             collapsed_rescue=collapsed_rescue,
             collapsed_contigs=collapsed_contigs,
+            joint_rescue=joint_rescue,
+            joint_rescue_evidence=joint_rescue_evidence,
             disable_gfa_collapsed=disable_gfa_collapsed,
             disable_gfa_scaffolding=disable_gfa_scaffolding,
             gfa_min_contact_count=gfa_min_contact_count,
@@ -4590,9 +4608,9 @@ def hypergraph(contacts,
 @click.option(
     "--enable-misassembly-remove",
     "enable_misassembly_remove",
-    help="ensable misassembly after second round partition.",
+    help="Correct allelic contig assignments after second round partition.",
     is_flag=True,
-    default=True,
+    default=False,
     show_default=True
 )
 @click.option(
@@ -5079,7 +5097,7 @@ def hyperpartition(hypergraph,
     if not prunetable and not alleletable and not fasta:
         logger.info("Not implement the allelic and cross-allelic reweight algorithm, because no allelic information or fasta provided.")
     
-    is_remove_misassembly = False if enable_misassembly_remove else True
+    is_remove_misassembly = enable_misassembly_remove
     mapq_filter_1_to_2 = True if first_cluster else False
     hp = HyperPartition(hypergraph, 
                             contigsizes,
@@ -5408,6 +5426,28 @@ def from_depth(depth, cn_offset, main_peak):
     show_default=True
 )
 @click.option(
+    "--joint-rescue/--no-joint-rescue",
+    default=True,
+    show_default=True,
+    help="Jointly group candidate blocks and resolve copy competition before writing "
+         "clusters. Supports native concat PQS or Hi-C pairs PQS; --no-joint-rescue keeps legacy assignments.",
+)
+@click.option(
+    "--joint-rescue-evidence",
+    type=click.Path(exists=True, file_okay=False, resolve_path=True),
+    default=None,
+    help="Reuse a verified joint-rescue contact cache instead of rebuilding it.",
+)
+@click.option(
+    "--joint-rescue-max-groups",
+    type=click.IntRange(min=0),
+    default=0,
+    show_default=True,
+    help="Maximum groups per chromosome family after joint rescue; 0 leaves the group count "
+         "automatic. Independent of the --ploidy CN filter. At the cap, retain candidate "
+         "copies in their proposal groups.",
+)
+@click.option(
     '--disable-conflict-check',
     help="Disable the conflict check of rescued contigs, which may cause more contigs be rescued but also may cause more mis-rescue.",
     is_flag=True,
@@ -5444,7 +5484,8 @@ def rescue(hypergraph, contigsizes, clustertable,
                     min_quality, alleletable, allelic_similarity,
                     min_contacts, min_weight, min_cis_weight, 
                     only_rescue_unplaced, disable_conflict_check,
-                    use_cn, cn_offset, threads):
+                    use_cn, cn_offset, threads, joint_rescue=True, joint_rescue_evidence=None,
+                    joint_rescue_max_groups=0):
     """
 
     """
@@ -5455,6 +5496,15 @@ def rescue(hypergraph, contigsizes, clustertable,
     from .hypergraph import HyperExtractor, Extractor
     from .pqs import PQS
     from .utilities import read_chrom_sizes, needs_cache_rebuild
+    if joint_rescue_evidence and not joint_rescue:
+        raise click.UsageError("--joint-rescue-evidence cannot be used with --no-joint-rescue")
+    if joint_rescue_max_groups and not joint_rescue:
+        raise click.UsageError("--joint-rescue-max-groups cannot be used with --no-joint-rescue")
+    if joint_rescue and bool(porec) == bool(pairs):
+        raise click.UsageError(
+            "Joint rescue requires native concat PQS with --porec or Hi-C pairs PQS with --pairs. "
+            "Choose one input flag; use --no-joint-rescue for .hg input."
+        )
     contigsizes = read_chrom_sizes(contigsizes)
     if contigsizes.empty:
         logger.error("The contigsizes file is empty. please input correct file")
@@ -5464,14 +5514,37 @@ def rescue(hypergraph, contigsizes, clustertable,
 
     contig_idx = defaultdict(None, dict(zip(contigs, range(len(contigs)))))
 
-    hypergraph_path = (
-        f"{Path(hypergraph).stem}.q{min_quality}"
-        ".hg"
-    )
+    hypergraph_path = f"{Path(hypergraph).stem}.q{min_quality}.hg"
+    rebuild_hypergraph = needs_cache_rebuild(hypergraph_path, hypergraph) if porec or pairs else False
+    rescue_edges = None
+    joint_evidence = None
+    if joint_rescue:
+        from .collapse_contacts import prepare_evidence, prepare_evidence_and_hypergraph
+        from .collapse_joint import validate_group_limit, validate_groups
+        joint_clusters = ClusterTable(clustertable)
+        try:
+            validate_groups(joint_clusters.data, contigsizes["length"].to_dict())
+            validate_group_limit(joint_clusters.data, joint_rescue_max_groups)
+            if rebuild_hypergraph:
+                joint_evidence, rescue_edges = prepare_evidence_and_hypergraph(
+                    hypergraph, contigsizes["length"].to_dict(), alleletable,
+                    "collapsed.rescue.joint", contig_idx, min_quality=min_quality,
+                    threads=threads, cache=joint_rescue_evidence,
+                )
+            else:
+                joint_evidence = prepare_evidence(
+                    hypergraph, contigsizes["length"].to_dict(), alleletable,
+                    "collapsed.rescue.joint", cache=joint_rescue_evidence,
+                )
+        except (ValueError, OSError, KeyError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
     cn_info = Path(hypergraph) / "cn.info"
     copy_numbers = PQS(path=hypergraph)._load_cn_info() if use_cn else {}
     if porec:
-        if needs_cache_rebuild(hypergraph_path, hypergraph):
+        if rescue_edges is not None:
+            hypergraph = rescue_edges
+        elif rebuild_hypergraph:
             logger.info(f"Load raw hypergraph from porec table `{hypergraph}`")
             
             he = HyperExtractor(hypergraph, contig_idx, contigsizes.to_dict()['length'], 
@@ -5482,7 +5555,9 @@ def rescue(hypergraph, contigsizes, clustertable,
                                                 type=HyperEdges, dec_hook=numpy_dec_hook)
 
     elif pairs:
-        if needs_cache_rebuild(hypergraph_path, hypergraph):
+        if rescue_edges is not None:
+            hypergraph = rescue_edges
+        elif rebuild_hypergraph:
             logger.info(f"Load raw hypergraph from pairs file `{hypergraph}`")
             he = Extractor(hypergraph, contig_idx, contigsizes.to_dict()['length'], 
                            min_quality=min_quality, threads=threads)
@@ -5541,9 +5616,16 @@ def rescue(hypergraph, contigsizes, clustertable,
         only_unplaced_rescue=only_rescue_unplaced,
         disable_conflict_check=disable_conflict_check,
         threads=threads,
+        joint_evidence=joint_evidence,
+        joint_max_groups=joint_rescue_max_groups,
     )
     cr.filter_hypergraph()
-    cr.rescue()
+    try:
+        cr.rescue()
+    except (ValueError, RuntimeError) as exc:
+        if not joint_rescue:
+            raise
+        raise click.ClickException(str(exc)) from exc
 
 @collapse.command(cls=RichCommand, epilog=__epilog__, no_args_is_help=True, short_help="Process the pairs.gz or pairs.pqs file for collapsed contigs")
 @click.argument(

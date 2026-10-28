@@ -1336,11 +1336,19 @@ def adjust_matrix_slow(matrix, agp, outprefix=None, chromSize=None, threads=4):
     
 #     return map_array, new_bins_df
 
+def _bin_id_dtype(nbins):
+    """Choose a signed integer type for contiguous bin IDs in [0, nbins)."""
+    if not 0 <= nbins <= 2**63:
+        raise ValueError("Bin count must be between 0 and 2**63 for signed 64-bit bin IDs.")
+    return pl.Int32 if nbins <= 2**31 else pl.Int64
+
+
 def build_bin_mapping(cool, agp_df, bin_size, coarsen_factor=1):
-    target_bin_size = bin_size * coarsen_factor
+    target_bin_size = int(bin_size) * int(coarsen_factor)
     
     contig_bins = cool.bins()[['chrom', 'start', 'end']][:]
     n_old_bins = len(contig_bins)
+    old_bin_dtype = _bin_id_dtype(n_old_bins)
     
     agp_df = agp_df.copy()
     chrom_lengths = agp_df.groupby(agp_df.index)['end'].max().to_dict()
@@ -1351,16 +1359,19 @@ def build_bin_mapping(cool, agp_df, bin_size, coarsen_factor=1):
     sorted_chroms = list(dict.fromkeys(agp_df.index))
     
     for chrom in sorted_chroms:
-        length = chrom_lengths[chrom]
-        n_bins = int(np.ceil(length / target_bin_size))
+        length = int(chrom_lengths[chrom])
+        n_bins = (length + target_bin_size - 1) // target_bin_size
         chrom_offset[chrom] = current_max_bin
-        starts = np.arange(0, length, target_bin_size, dtype=np.int64) 
-        ends = np.clip(starts + target_bin_size, 0, length).astype(np.int64)
+        # Generate by count to avoid rounding the range length at large coordinates.
+        starts = np.arange(n_bins, dtype=np.int64) * target_bin_size
+        # Clip the increment before adding, avoiding overflow near Int64.max.
+        ends = starts + np.minimum(target_bin_size, length - starts)
         chrom_df = pd.DataFrame({'chrom': chrom, 'start': starts, 'end': ends})
         new_bins_list.append(chrom_df)
         current_max_bin += n_bins
         
     new_bins_df = pd.concat(new_bins_list, ignore_index=True)
+    new_bin_dtype = _bin_id_dtype(len(new_bins_df))
     
     if contig_bins['chrom'].dtype == 'object':
         contig_bins['chrom'] = contig_bins['chrom'].astype('category')
@@ -1387,7 +1398,7 @@ def build_bin_mapping(cool, agp_df, bin_size, coarsen_factor=1):
         agp_tig_start = row.tig_start - 1  # 0-based
         agp_tig_end = row.tig_end
 
-        old_bin_ids_all = np.arange(old_start_id, old_end_id + 1)
+        old_bin_ids_all = np.arange(int(old_start_id), int(old_end_id) + 1, dtype=np.int64)
         tig_starts_all = contig_starts[old_start_id : old_end_id+1]
         tig_ends_all = contig_ends[old_start_id : old_end_id+1]
 
@@ -1422,10 +1433,10 @@ def build_bin_mapping(cool, agp_df, bin_size, coarsen_factor=1):
     map_pl = pl.DataFrame(
         map_data,
         schema={
-            'old': pl.Int32,
-            'new': pl.Int32,
+            'old': old_bin_dtype,
+            'new': new_bin_dtype,
             'source_contig': pl.String,
-            'copy_index': pl.Int32,
+            'copy_index': _bin_id_dtype(len(agp_df)),
         },
         orient='row',
     )
@@ -1478,9 +1489,10 @@ def process_chunk(chunk_df, map_pl, temp_path, chunk_idx, bin_dtype, count_dtype
     if chunk_pl.height == 0:
         return False
 
+    old_bin_dtype = map_pl.schema['old']
     chunk_pl = chunk_pl.with_columns([
-        pl.col('bin1_id').cast(pl.Int32),
-        pl.col('bin2_id').cast(pl.Int32)
+        pl.col('bin1_id').cast(old_bin_dtype),
+        pl.col('bin2_id').cast(old_bin_dtype)
     ])
 
     bin1_map = map_pl.rename({
@@ -1541,6 +1553,51 @@ def process_chunk(chunk_df, map_pl, temp_path, chunk_idx, bin_dtype, count_dtype
 
     return True
 
+
+def _aggregate_matrix_chunks(temp_path, nbins):
+    """Aggregate mapped pixels with valid bin IDs in [0, nbins)."""
+    if nbins < 1:
+        raise ValueError("Matrix aggregation requires a positive number of target bins.")
+
+    pixels = pl.scan_parquet(Path(temp_path) / "*.parquet")
+    if nbins <= 2**32:
+        # The largest pair key is nbins**2 - 1. Widen before multiplying;
+        # a sorted integer key has the same order as (bin1_id, bin2_id).
+        key_dtype = pl.UInt32 if nbins <= 2**16 else pl.UInt64
+        radix = pl.lit(nbins, dtype=key_dtype)
+        aggregated = None
+        try:
+            schema = pixels.collect_schema()
+            aggregated = (
+                pixels.select(
+                    (pl.col('bin1_id').cast(key_dtype) * radix
+                     + pl.col('bin2_id').cast(key_dtype)).alias('_bin_pair'),
+                    pl.col('count'),
+                )
+                .group_by('_bin_pair').agg(pl.col('count').sum())
+                .sort('_bin_pair').collect(streaming=False)
+            )
+            return aggregated.select(
+                (pl.col('_bin_pair') // radix).cast(schema['bin1_id']).alias('bin1_id'),
+                (pl.col('_bin_pair') % radix).cast(schema['bin2_id']).alias('bin2_id'),
+                pl.col('count'),
+            )
+        except Exception as e:
+            del aggregated
+            logger.warning(
+                "Integer-key aggregation failed (%s), falling back to two-column aggregation.", e
+            )
+
+    # Larger bin domains cannot be encoded losslessly in a UInt64 pair key.
+    query = (pixels.group_by(['bin1_id', 'bin2_id'])
+             .agg(pl.col('count').sum()).sort(['bin1_id', 'bin2_id']))
+    try:
+        return query.collect(streaming=True)
+    except Exception as e:
+        logger.warning(f"Streaming aggregation failed ({e}), falling back to standard collection.")
+        return query.collect()
+
+
 def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
                   coarsen_factor=1, auto_copy=True):
 
@@ -1584,8 +1641,7 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
     # if (new_bins_df['end'] <= new_bins_df['start']).any():
     #     new_bins_df = new_bins_df[new_bins_df['end'] > new_bins_df['start']].reset_index(drop=True)
 
-    max_bin_id = new_bins_df['end'].max()
-    bin_dtype = pl.Int32 if max_bin_id < 2**32 / 2 else pl.Int64
+    bin_dtype = map_array.schema['new']
 
     logger.info("Loading and aggregating pixels (Chunked Processing)...")
     
@@ -1642,20 +1698,7 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
                               schema={'bin1_id': bin_dtype, 'bin2_id': bin_dtype, 'count': count_dtype})
     else:
         logger.info(f"Processed {chunk_idx} chunks. Starting global aggregation...")
-        
-        try:
-            agg_df = pl.scan_parquet(temp_path / "*.parquet") \
-                .group_by(['bin1_id', 'bin2_id']) \
-                .agg(pl.col('count').sum()) \
-                .sort(['bin1_id', 'bin2_id']) \
-                .collect(streaming=True)
-        except Exception as e:
-            logger.warning(f"Streaming aggregation failed ({e}), falling back to standard collection.")
-            agg_df = pl.scan_parquet(temp_path / "*.parquet") \
-                .group_by(['bin1_id', 'bin2_id']) \
-                .agg(pl.col('count').sum()) \
-                .sort(['bin1_id', 'bin2_id']) \
-                .collect()
+        agg_df = _aggregate_matrix_chunks(temp_path, len(new_bins_df))
 
     temp_dir.cleanup()
     
@@ -2089,6 +2132,57 @@ def _load_png_backend():
     return importlib.import_module("pymupdf"), importlib.import_module("pyvips")
 
 
+def _save_heatmap_pdf(figure, output, dpi):
+    """Keep image pixels out of the tight-bbox layout pass, not the final draw."""
+    from contextlib import ExitStack
+    from matplotlib.backend_bases import RendererBase
+    from matplotlib.image import AxesImage
+
+    images = figure.findobj(match=AxesImage)
+    if not images:
+        return figure.savefig(output, dpi=dpi, bbox_inches="tight")
+
+    # Recognize the installed Matplotlib's disabled drawing callback. If the
+    # backend does not use it, draw normally rather than assume a pass count.
+    probe = RendererBase()
+    disable = getattr(probe, "_draw_disabled", None)
+    disabled_code = None
+    if disable is not None:
+        normal_code = getattr(probe.draw_image, "__code__", None)
+        with disable():
+            code = getattr(probe.draw_image, "__code__", None)
+        if code is not normal_code:
+            disabled_code = code
+    if disabled_code is None:
+        return figure.savefig(output, dpi=dpi, bbox_inches="tight")
+
+    missing = object()
+    original_draw = figure.draw
+
+    def replace_draw(stack, artist, draw):
+        previous = vars(artist).get("draw", missing)
+        artist.draw = draw
+        if previous is missing:
+            stack.callback(delattr, artist, "draw")
+        else:
+            stack.callback(setattr, artist, "draw", previous)
+
+    def draw(renderer):
+        callback = getattr(renderer, "draw_image", None)
+        if getattr(callback, "__code__", None) is not disabled_code:
+            return original_draw(renderer)
+        # Leave image visibility and bounds intact for layout. Restore every
+        # instance method even if drawing fails; never patch Matplotlib classes.
+        with ExitStack() as stack:
+            for image in images:
+                replace_draw(stack, image, lambda renderer: None)
+            return original_draw(renderer)
+
+    with ExitStack() as stack:
+        replace_draw(stack, figure, draw)
+        return figure.savefig(output, dpi=dpi, bbox_inches="tight")
+
+
 def _pdf_to_png(pdf, output, dpi, backend):
     mupdf, vips = backend
     output = Path(output)
@@ -2123,7 +2217,10 @@ def save_heatmap_outputs(figure, output, dpi):
     pdfs = [p for p in outputs if Path(p).suffix.lower() == ".pdf"]
 
     def save(path):
-        figure.savefig(path, dpi=dpi, bbox_inches="tight")
+        if Path(path).suffix.lower() == ".pdf":
+            _save_heatmap_pdf(figure, path, dpi)
+        else:
+            figure.savefig(path, dpi=dpi, bbox_inches="tight")
         logger.info("Successful, plotted the heatmap into `%s`", path)
 
     backend = None
@@ -2173,7 +2270,7 @@ def save_heatmap_outputs(figure, output, dpi):
             prefix=".cphasing-pdf-", dir=Path(pngs[0]).parent
         ) as tmp:
             pdf = Path(tmp) / "heatmap.pdf"
-            figure.savefig(pdf, dpi=dpi, bbox_inches="tight")
+            _save_heatmap_pdf(figure, pdf, dpi)
             convert(pdf)
 
 

@@ -246,6 +246,22 @@ def _collapsed_rescue_contact_input(hg_input, input_param):
     return f"../{hg_input}", input_param
 
 
+def _collapsed_rescue_limit_args(group_spec, joint_rescue=True):
+    """Separate the CN cutoff from a positive second-round group target.
+
+    group_spec is the parsed pipeline -n value: a positive n2 supplies both
+    limits; n2=0 keeps the CN cutoff at 4 and leaves group count automatic.
+    Single-round specs retain their existing CN cutoff of 2.
+    """
+    second = group_spec[1] if group_spec and len(group_spec) > 1 else None
+    cn_limit = (second or 4) if second is not None else 2
+    args = ["-n", str(cn_limit)]
+    if joint_rescue:
+        group_limit = second if isinstance(second, int) and second > 0 else 0
+        args.extend(["--joint-rescue-max-groups", str(group_limit)])
+    return args
+
+
 def _porec_pipeline_name(path=None):
     """Canonical pipeline link name for a Pore-C input."""
     return "input.concat.pqs" if _is_concat_pqs(path) else "input.porec.gz"
@@ -455,7 +471,7 @@ def _prepare_pipeline_contacts(paf, porec, pairs, contigsizes, mapping_quality,
         output = mapper_dir / "input.pairs.pqs"
         pairs = convert(
             ["cphasing-rs", "concat2pairs", str(porec), str(Path(contigsizes).absolute()),
-             "-o", str(output), "-q", str(mapping_quality)],
+             "-o", str(output), "-q", str(mapping_quality), "--threads", str(threads)],
             [porec, contigsizes], output, "pairs",
         )
     elif pairs is not None and not pairs.is_dir():
@@ -1344,9 +1360,13 @@ def run(fasta,
         output_hg=False,
         outdir="cphasing_output",
         threads=4,
-        meth_bed=None):
+        meth_bed=None, joint_rescue=True, joint_rescue_evidence=None):
 
     from ..resume import PipelineResume, pipeline_specs, snapshot_options, signature
+    if joint_rescue_evidence and not joint_rescue:
+        raise ValueError("--joint-rescue-evidence cannot be used with --no-joint-rescue")
+    if joint_rescue_evidence:
+        joint_rescue_evidence = str(Path(joint_rescue_evidence).absolute())
     steps = set(map(str, steps))
     skip_steps = set(map(str, skip_steps))
     resume_options = snapshot_options(locals())
@@ -2737,7 +2757,7 @@ def run(fasta,
                 f"../{contigsizes}",
                 _output_cluster,
                 collapsed_contigs,
-                "-n", str(_n[1] if _n[1] else 4) if _n and len(_n) > 1 else "2",
+                *_collapsed_rescue_limit_args(_n, joint_rescue),
                 "-at", actual_allele_table,
                 "-mw", str(min_weight),
                 "-q",  str(min_quality2),
@@ -2751,6 +2771,10 @@ def run(fasta,
 
             if disable_conflict_check:
                 collapsed_rescue_args.append("--disable-conflict-check")
+
+            collapsed_rescue_args.append("--joint-rescue" if joint_rescue else "--no-joint-rescue")
+            if joint_rescue_evidence:
+                collapsed_rescue_args.extend(["--joint-rescue-evidence", joint_rescue_evidence])
 
             if cn_offset:
                 collapsed_rescue_args.extend(["--cn-offset", str(cn_offset)])

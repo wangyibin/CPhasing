@@ -43,3 +43,11 @@ If you use C-Phasing in your work, please cite:
 
 ## For Hi-C data
 For Hi-C data, users may also consider using our alternative software, [**HapHiC** (https://github.com/zengxiaofei/HapHiC)](https://github.com/zengxiaofei/HapHiC), which is specifically designed for Hi-C data and has demonstrated strong performance across multiple projects.
+
+## Community and Support
+
+Have questions or ideas about C-Phasing? Join our community to get help, share your experience, and discuss workflows.
+
+- **GitHub Issues**: [Report bugs or request features](https://github.com/wangyibin/CPhasing/issues).
+- **Discord**: [Join the C-Phasing community](https://discord.gg/BrMxYWU5N5) for questions and discussions.
+- **QQ group（中文交流群）**: **1131539600**，欢迎交流使用经验、讨论问题和提出建议。

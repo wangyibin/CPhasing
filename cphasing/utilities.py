@@ -482,9 +482,30 @@ def adaptive_storage_dtypes(bins):
     }
 
 
+def _infer_cooler_binsize(bins):
+    """Infer bin size without a Pandas operation for every chromosome.
+
+    Like Cooler, exclude the last bin of each observed chromosome, even
+    when rows are interleaved.  Singleton chromosomes provide no evidence
+    of a fixed bin size.  Keep Cooler's handling of unusual column dtypes
+    and missing or non-finite coordinates.
+    """
+    starts = bins["start"].to_numpy()
+    ends = bins["end"].to_numpy()
+    if (starts.dtype.kind not in "iuf" or ends.dtype.kind not in "iuf"
+            or not np.isfinite(starts).all() or not np.isfinite(ends).all()):
+        return cooler.util.get_binsize(bins)
+
+    keep = bins["chrom"].duplicated(keep="last") & bins["chrom"].notna()
+    widths = (ends - starts)[keep.to_numpy()]
+    if not len(widths):
+        return None
+    return widths[0] if np.all(widths == widths[0]) else None
+
+
 @contextmanager
-def adaptive_cooler_storage(bins):
-    """Apply compact integer dtypes while Cooler creates a file.
+def adaptive_cooler_storage(bins, threads=1):
+    """Apply compact dtypes, bin-size inference and optional parallel writing.
 
     Cooler exposes pixel dtypes through ``create_cooler`` but currently
     hard-codes bin coordinates and chromosome lengths to int32.  CPhasing
@@ -492,6 +513,7 @@ def adaptive_cooler_storage(bins):
     context and restores every value after creation.
     """
     from cooler.create import _create
+    from .cooler_io import parallel_cooler_writer
 
     selected = adaptive_storage_dtypes(bins)
     bin_id_dtype = selected["bin_id"].type
@@ -503,6 +525,7 @@ def adaptive_cooler_storage(bins):
             "CHROMSIZE_DTYPE": _create.CHROMSIZE_DTYPE,
             "COORD_DTYPE": _create.COORD_DTYPE,
             "PIXEL_DTYPES": _create.PIXEL_DTYPES,
+            "get_binsize": _create.get_binsize,
         }
         _create.BIN_DTYPE = bin_id_dtype
         _create.CHROMSIZE_DTYPE = coordinate_dtype
@@ -511,8 +534,10 @@ def adaptive_cooler_storage(bins):
             (name, bin_id_dtype if name in {"bin1_id", "bin2_id"} else dtype)
             for name, dtype in _create.PIXEL_DTYPES
         )
+        _create.get_binsize = _infer_cooler_binsize
         try:
-            yield selected
+            with parallel_cooler_writer(threads):
+                yield selected
         finally:
             for name, value in original.items():
                 setattr(_create, name, value)
@@ -2230,10 +2255,33 @@ def binnify(chromsizes, binsize, trim_length=0):
 
     """
 
+    binsize = int(binsize)
+    if (not trim_length and 0 < binsize <= 2**53 and len(chromsizes)
+            and chromsizes.index.is_unique):
+        ordered = sorted(chromsizes.items(), key=lambda x: x[0])
+        lengths = np.array([length for _, length in ordered])
+        # Beyond float64's exact integer range, preserve the original ceil
+        # semantics below.  Keep the empty-table dtypes unchanged as well.
+        if (lengths.dtype.kind in "iu" and np.all(lengths >= 0)
+                and np.all(lengths <= 2**53)):
+            lengths = lengths.astype(np.int64, copy=False)
+            counts = lengths // binsize + (lengths % binsize != 0)
+            total = sum(counts.tolist())
+            if 0 < total <= np.iinfo(np.intp).max:
+                offsets = np.cumsum(counts) - counts
+                starts = (np.arange(total, dtype=np.int64)
+                          - np.repeat(offsets, counts)) * binsize
+                ends = np.minimum(starts + binsize, np.repeat(lengths, counts))
+                codes = chromsizes.index.get_indexer([chrom for chrom, _ in ordered])
+                chroms = pd.Categorical.from_codes(
+                    np.repeat(codes, counts),
+                    categories=list(chromsizes.index), ordered=True,
+                )
+                return pd.DataFrame({"chrom": chroms, "start": starts, "end": ends})
+
     chrom_list = []
     start_list = []
     end_list = []
-    binsize = int(binsize)
     for chrom, clen in sorted(chromsizes.items(), key=lambda x: x[0]):
         n_bins = int(np.ceil(clen / binsize))
         binedges = np.arange(0, (n_bins + 1)) * binsize

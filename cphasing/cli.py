@@ -181,7 +181,7 @@ PIPE_OPTION_GROUPS = [
         {
             "name": "Options of collapsed rescue",
             "options": ["--collapsed-rescue", "--collapsed-contigs", 
-                        "--joint-rescue", "--joint-rescue-evidence",
+                        "--joint-rescue", "--joint-rescue-evidence", "--rescue-reassign",
                         "--disable-gfa-collapsed", "--disable-conflict-check", "--cn-offset"]
         },
         {
@@ -1135,6 +1135,13 @@ def cli(verbose, quiet):
     help="Reuse a verified joint-rescue contact cache; otherwise build it from the input PQS.",
 )
 @click.option(
+    "--rescue-reassign/--no-rescue-reassign",
+    default=True,
+    show_default=True,
+    help="Correct supported cross-chromosome assignments before collapsed rescue. "
+         "Uses native PQS contacts and requires joint rescue.",
+)
+@click.option(
     "--disable-gfa-collapsed",
     "disable_gfa_collapsed",
     is_flag=True,
@@ -1400,7 +1407,7 @@ def pipeline(fasta,
             output_hg,
             outdir,
             threads,
-            meth_bed=None, joint_rescue=True, joint_rescue_evidence=None):
+            meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True):
     """
     A pipeline of diploid or polyploid phasing and scaffolding (a: pipe).\n
     Also support for haploid scaffolding.
@@ -1644,6 +1651,7 @@ def pipeline(fasta,
             collapsed_contigs=collapsed_contigs,
             joint_rescue=joint_rescue,
             joint_rescue_evidence=joint_rescue_evidence,
+            rescue_reassign=rescue_reassign,
             disable_gfa_collapsed=disable_gfa_collapsed,
             disable_gfa_scaffolding=disable_gfa_scaffolding,
             gfa_min_contact_count=gfa_min_contact_count,
@@ -5439,6 +5447,14 @@ def from_depth(depth, cn_offset, main_peak):
     help="Reuse a verified joint-rescue contact cache instead of rebuilding it.",
 )
 @click.option(
+    "--rescue-reassign/--no-rescue-reassign",
+    default=True,
+    show_default=True,
+    help="Correct existing cross-chromosome assignments using fixed anchors and source "
+         "contact windows. With ambiguous haplotype support, place one best-supported copy. "
+         "Inactive with --no-joint-rescue or --only-rescue-unplaced.",
+)
+@click.option(
     "--joint-rescue-max-groups",
     type=click.IntRange(min=0),
     default=0,
@@ -5485,17 +5501,21 @@ def rescue(hypergraph, contigsizes, clustertable,
                     min_contacts, min_weight, min_cis_weight, 
                     only_rescue_unplaced, disable_conflict_check,
                     use_cn, cn_offset, threads, joint_rescue=True, joint_rescue_evidence=None,
-                    joint_rescue_max_groups=0):
+                    joint_rescue_max_groups=0, rescue_reassign=True):
     """
 
     """
     import msgspec
-    from .collapse import CollapsedRescue
+    from .collapse import (
+        CollapsedRescue, prepare_evidence, prepare_evidence_and_hypergraph,
+        reassign_placements, validate_group_limit, validate_groups,
+    )
     from .core import AlleleTable, ClusterTable 
     from .algorithms.hypergraph import HyperEdges, HyperGraph, numpy_dec_hook
     from .hypergraph import HyperExtractor, Extractor
     from .pqs import PQS
     from .utilities import read_chrom_sizes, needs_cache_rebuild
+    source_contacts = hypergraph
     if joint_rescue_evidence and not joint_rescue:
         raise click.UsageError("--joint-rescue-evidence cannot be used with --no-joint-rescue")
     if joint_rescue_max_groups and not joint_rescue:
@@ -5519,8 +5539,6 @@ def rescue(hypergraph, contigsizes, clustertable,
     rescue_edges = None
     joint_evidence = None
     if joint_rescue:
-        from .collapse_contacts import prepare_evidence, prepare_evidence_and_hypergraph
-        from .collapse_joint import validate_group_limit, validate_groups
         joint_clusters = ClusterTable(clustertable)
         try:
             validate_groups(joint_clusters.data, contigsizes["length"].to_dict())
@@ -5603,6 +5621,17 @@ def rescue(hypergraph, contigsizes, clustertable,
     
     collapsed_contigs = collapsed_contigs[collapsed_contigs["CN"] <= ploidy]
 
+    reassignment = None
+    if joint_rescue and rescue_reassign and not only_rescue_unplaced:
+        try:
+            reassignment = reassign_placements(
+                ct.data, joint_evidence, collapsed_contigs["CN"].to_dict(),
+                source_contacts, "collapsed.rescue.reassignment",
+            )
+            ct.data = reassignment.groups
+        except (ValueError, RuntimeError, OSError, KeyError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
     cr = CollapsedRescue(
         HG=hypergraph,
         clustertable=ct,    
@@ -5618,10 +5647,13 @@ def rescue(hypergraph, contigsizes, clustertable,
         threads=threads,
         joint_evidence=joint_evidence,
         joint_max_groups=joint_rescue_max_groups,
+        fixed_assignments=reassignment.fixed_assignments if reassignment else None,
     )
     cr.filter_hypergraph()
     try:
         cr.rescue()
+        if reassignment:
+            reassignment.verify_final(ct.data)
     except (ValueError, RuntimeError) as exc:
         if not joint_rescue:
             raise

@@ -76,6 +76,90 @@ class EmptyHyperGraph:
         return np.empty((0, 0))
 
 
+@pytest.mark.parametrize("cn,fixed,expected", [(2, False, {"linkg2", "linkg7"}),
+                                               (3, False, {"linkg2", "linkg7", "linkg11"}),
+                                               (4, True, {"linkg2", "linkg7"})])
+def test_preplaced_copies_share_one_vertex_and_obey_total_cn(tmp_path, monkeypatch, cn, fixed, expected):
+    monkeypatch.chdir(tmp_path)
+    names = ["shared", "a", "b", "c", "d"]
+    rows, cols = [], []
+    for i, contacts in enumerate((30, 20, 40, 10), 1):
+        for _ in range(contacts):
+            edge = len(cols) // 2
+            rows.extend([0, i])
+            cols.extend([edge, edge])
+    sizes = dict.fromkeys(names, 1000)
+    edges = hypergraph_module.HyperEdges(
+        idx=dict(zip(names, range(len(names)))), row=np.array(rows), col=np.array(cols),
+        count=np.ones(len(rows), dtype=np.uint32), contigsizes=sizes, mapq=[])
+    groups = {"linkg2": ["shared", "a"], "linkg7": ["shared", "b"],
+              "linkg11": ["c"], "linkg20": ["d"]}
+    clusters = ClusterTable.from_dict(groups)
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters, alleletable=None,
+        contigsizes=pd.DataFrame({"length": sizes}),
+        collapsed_contigs=pd.DataFrame({"depth": [20], "CN": [cn]}, index=["shared"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, threads=1,
+        fixed_assignments={"shared": ["linkg2", "linkg7"]} if fixed else None)
+    rescue.filter_hypergraph()
+    rescue.rescue()
+    assert clusters.data.keys() == groups.keys()
+    assert {g for g, nodes in clusters.data.items() if "shared" in nodes} == expected
+    assert all(nodes.count("shared") <= 1 for nodes in clusters.data.values())
+
+
+@pytest.mark.parametrize("already_placed", [True, False])
+def test_rescue_cannot_add_alleles_to_protected_targets(tmp_path, monkeypatch, already_placed):
+    from scipy.sparse import csr_matrix
+    from cphasing.collapse import ContactEvidence
+
+    monkeypatch.chdir(tmp_path)
+    names = ["fixed", "a", "mate", "b"]
+    rows, cols = [], []
+    for first, second, contacts in [(0, 1, 30), (2, 0, 50), (2, 1, 40), (2, 3, 10)]:
+        for _ in range(contacts):
+            edge = len(cols) // 2
+            rows.extend([first, second])
+            cols.extend([edge, edge])
+    sizes = dict.fromkeys(names, 1000)
+    edges = hypergraph_module.HyperEdges(
+        idx=dict(zip(names, range(len(names)))), row=np.array(rows), col=np.array(cols),
+        count=np.ones(len(rows), dtype=np.uint32), contigsizes=sizes, mapq=[])
+    groups = {"linkg2": ["fixed", "a"], "linkg7": ["b"] + (["mate"] if already_placed else [])}
+    clusters = ClusterTable.from_dict(groups)
+    evidence = ContactEvidence(names, sizes, {s: csr_matrix(np.ones((4, 4))) for s in ("fit", "heldout")},
+                               {s: np.ones(4) for s in ("fit", "heldout")},
+                               {"fixed": {"mate"}, "mate": {"fixed"}})
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters, alleletable=None,
+        contigsizes=pd.DataFrame({"length": sizes}),
+        collapsed_contigs=pd.DataFrame({"depth": [20], "CN": [2]}, index=["mate"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, threads=1,
+        disable_conflict_check=True, joint_evidence=evidence,
+        fixed_assignments={"fixed": ["linkg2"]})
+    rescue.filter_hypergraph()
+    rescue.rescue()
+    assert "mate" not in clusters.data["linkg2"]
+    assert "mate" in clusters.data["linkg7"]
+
+
+def test_single_haplotype_families_keep_names_and_do_not_rescue_across_families(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sizes = {"a": 1000, "b": 1000}
+    edges = hypergraph_module.HyperEdges(idx={"a": 0, "b": 1}, row=np.array([0, 1]),
+                                          col=np.array([0, 0]), count=np.ones(2), contigsizes=sizes, mapq=[])
+    groups = {"alphag7": ["a"], "betag9": ["b"]}
+    clusters = ClusterTable.from_dict(groups)
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters, alleletable=None,
+        contigsizes=pd.DataFrame({"length": sizes}),
+        collapsed_contigs=pd.DataFrame({"depth": [20], "CN": [2]}, index=["a"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, threads=1)
+    rescue.filter_hypergraph()
+    rescue.rescue()
+    assert clusters.data == groups
+
+
 @pytest.mark.parametrize("min_contacts,min_cis_weight", [(5, 0), (1, 10)])
 @pytest.mark.parametrize("unphased", [False, True])
 def test_rescue_preserves_members_excluded_from_rescue_graph(
@@ -326,7 +410,7 @@ def test_joint_finalizer_runs_before_cluster_and_duplicate_export(tmp_path, monk
         proposals["Chr1g3"] = ["collapsed"]
         return proposals
 
-    monkeypatch.setattr("cphasing.collapse_joint.apply_joint_rescue", finalize)
+    monkeypatch.setattr("cphasing.collapse.apply_joint_rescue", finalize)
     rescue = CollapsedRescue(HG=hypergraph_module.HyperGraph(edges), clustertable=clusters,
         alleletable=None, contigsizes=pd.DataFrame({"length": sizes}),
         collapsed_contigs=pd.DataFrame({"depth": [20], "CN": [2]}, index=["collapsed"]),

@@ -154,6 +154,7 @@ tests/
 # Keep selected regression tests while ignoring local test outputs.
 !/tests/
 /tests/*
+!/tests/test_rescue_reassignment.py
 !/tests/test_allelic_split.py
 !/tests/test_hyperpartition_conflicts.py
 !/tests/test_release_packaging.py
@@ -171,6 +172,9 @@ tests/
 !/tests/test_joint_rescue_contacts.py
 !/tests/test_collapsed_rescue.py
 !/tests/test_pipeline_collapsed_rescue_input.py
+
+# Reassignment audit output, written in the rescue working directory.
+collapsed.rescue.reassignment/
 
 /vendor
 /share/cphasing/build 

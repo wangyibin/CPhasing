@@ -9,7 +9,7 @@ from polars.testing import assert_frame_equal, assert_series_equal
 import pytest
 from scipy.sparse import coo_matrix, csr_matrix, triu
 
-from cphasing.collapse_contacts import (
+from cphasing.collapse import (
     COLUMNS, RescueTimings, _previous_read_end, _strict_upper_csr, clean, load_conflicts, mark_ids, molecule_incidence, prepare_evidence,
     prepare_evidence_and_hypergraph, project_molecules, split_ids, validate_source,
 )
@@ -47,6 +47,48 @@ def test_whole_molecule_counts_unique_contigs_and_fractional_edges(tmp_path):
     np.testing.assert_array_equal(np.array(metadata["exposure"]["fit"])+metadata["exposure"]["heldout"], [2, 2, 1])
     assert split_ids(np.array([0, 1])).tolist() == [True, True]
     assert (tmp_path / "joint/evidence_source.json").is_file()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reassignment_windows_keep_complete_molecules_and_deduplicate_sources(tmp_path, reverse):
+    from cphasing.collapse import reassignment_windows
+
+    rows = []
+    def alignment(read, node, start, read_start, quality=60, reason="pass"):
+        rows.append(dict(read_idx=read, chrom=node, start=start, end=start+90,
+                         read_start=read_start, read_end=read_start+90,
+                         mapping_quality=quality, filter_reason=reason))
+    # Several fragments in the same source window / anchor contribute only once.
+    for node, start, read_start in [("a", 0, 0), ("a", 200, 100),
+                                   ("b", 0, 200), ("b", 200, 300)]:
+        alignment(0, node, start, read_start)
+    rows.append(dict(rows[-1]))  # Exact repeated alignment is also deduplicated.
+    alignment(1, "a", 20000, 0)
+    alignment(1, "b", 0, 100)
+    alignment(1, "c", 0, 150)  # Non-anchor overlap must reject the whole molecule.
+    alignment(2, "a", 9960, 0)  # midpoint 10005 -> window 1
+    alignment(2, "b", 0, 100)
+    alignment(3, "a", 30000, 0, quality=255)
+    alignment(3, "b", 0, 100)
+    alignment(4, "a", 30000, 0)
+    alignment(4, "b", 0, 100, reason="fail")
+    alignment(4, "c", 0, 200)
+    alignment(5, "a", 30000, 0)
+    alignment(5, "b", 0, 100, quality=0)
+    alignment(5, "c", 0, 200)
+    alignment(6, "a", 3000490, 0)  # Invalid midpoint shares the terminal partial bin.
+    alignment(6, "a", 3000200, 100)
+    alignment(6, "b", 0, 200)
+    source = tmp_path / "windows.concat.pqs"
+    sizes = make_pqs(source, frames=[pl.DataFrame(rows[::-1] if reverse else rows)])
+    sizes["a"] = 3000500
+    (source / "_contigsizes").write_text("".join(f"{n}\t{s}\n" for n, s in sizes.items()))
+    counts = reassignment_windows(source, sizes, ["a"], {"a": "self", "b": "target"},
+                                  ["self", "target"])["a"]
+    assert counts[0, 1] == counts[1, 1] == 1
+    assert counts[300, 1] == 1
+    assert counts.sum() == 3
+    assert counts[:, 0].sum() == 0
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -168,12 +210,12 @@ def test_strict_upper_preserves_large_column_indices():
 
 
 def test_joint_projection_matches_original_upper_extraction_exactly(monkeypatch):
-    from cphasing import collapse_contacts
+    from cphasing import collapse
 
     rng = np.random.default_rng(93)
     H = csr_matrix((rng.random((37, 91)) < .15).astype(np.float32))
     actual = project_molecules(H)
-    monkeypatch.setattr(collapse_contacts, "_strict_upper_csr", lambda counts: triu(counts, k=1, format="csr"))
+    monkeypatch.setattr(collapse, "_strict_upper_csr", lambda counts: triu(counts, k=1, format="csr"))
     expected = project_molecules(H)
     assert actual.dtype == expected.dtype == np.float64
     for name in ("indptr", "indices", "data"):
@@ -306,7 +348,7 @@ def test_previous_read_end_matches_original_window_for_random_molecules(dtype):
 
 
 def test_clean_preserves_overlap_boundary_nested_intervals_and_other_filters(monkeypatch):
-    from cphasing import collapse_contacts
+    from cphasing import collapse
 
     molecules = {
         1: [(0, 100), (90, 180)],  # Exactly 10 bp is allowed.
@@ -330,7 +372,7 @@ def test_clean_preserves_overlap_boundary_nested_intervals_and_other_filters(mon
     rows += [rows[0].copy(), next(row.copy() for row in rows if row["read_idx"] == 9)]
     frame = pl.DataFrame(rows).sample(fraction=1., shuffle=True, seed=29)
     actual, rejected = clean(frame)
-    monkeypatch.setattr(collapse_contacts, "_previous_read_end", reference_previous_read_end)
+    monkeypatch.setattr(collapse, "_previous_read_end", reference_previous_read_end)
     expected, expected_rejected = clean(frame)
     assert rejected == expected_rejected == 2
     assert sorted(actual["read_idx"].unique().to_list()) == [1, 4, 5, 6, 7]
@@ -378,7 +420,7 @@ def test_cache_reuse_checks_source_and_checksums(tmp_path, monkeypatch):
     sizes = make_pqs(source)
     first = prepare_evidence(source, sizes, None, tmp_path / "first")
     cache = tmp_path / "first/evidence"
-    monkeypatch.setattr("cphasing.collapse_contacts.build_cache", lambda *a: pytest.fail("Unexpected cache rebuild"))
+    monkeypatch.setattr("cphasing.collapse.build_cache", lambda *a: pytest.fail("Unexpected cache rebuild"))
     second = prepare_evidence(source, sizes, None, tmp_path / "second", cache)
     assert (first.matrices["heldout"] != second.matrices["heldout"]).nnz == 0
     with (cache / "metadata.json").open("a") as stream:
@@ -428,7 +470,7 @@ def test_rescue_cli_builds_joint_evidence_by_default_and_can_disable(tmp_path, m
     from click.testing import CliRunner
     from cphasing import cli, collapse
     from cphasing.algorithms import hypergraph as hg_module
-    from cphasing.collapse_joint import ContactEvidence
+    from cphasing.collapse import ContactEvidence
 
     monkeypatch.chdir(tmp_path)
     source = tmp_path / "source.concat.pqs"

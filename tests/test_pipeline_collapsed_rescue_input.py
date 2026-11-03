@@ -28,11 +28,13 @@ def test_pipeline_cli_joint_rescue_default_and_opt_out(tmp_path, monkeypatch):
     captured = []
     monkeypatch.setattr(pipeline, "run", lambda *args, **kwargs: captured.append(kwargs))
     runner = CliRunner()
-    for flags, expected in [([], True), (["--no-joint-rescue"], False)]:
+    for flags, expected, reassign in [([], True, True), (["--no-joint-rescue"], False, True),
+                                     (["--no-rescue-reassign"], True, False)]:
         result = runner.invoke(cli.pipeline, ["-f", str(fasta), "-pct", str(contacts),
                                              "--outdir", str(tmp_path), *flags])
         assert result.exit_code == 0, result.output or repr(result.exception)
         assert captured[-1]["joint_rescue"] == expected
+        assert captured[-1]["rescue_reassign"] == reassign
         assert captured[-1]["collapsed_rescue"] is False
 
 
@@ -50,6 +52,14 @@ def test_joint_toggle_and_evidence_change_invalidate_partition_dependencies(tmp_
     def specs():
         return pipeline_specs(snapshot_options(options), source, [], "test")
     before = specs()
+    from cphasing.collapse import POLICY
+    assert before["3"]["config"]["rescue_reassignment_policy"] == POLICY
+    options["rescue_reassign"] = False
+    disabled = specs()
+    assert disabled["3"]["config"] != before["3"]["config"]
+    assert "rescue_reassignment_policy" not in disabled["3"]["config"]
+    assert disabled["2"] == before["2"] and "3" in disabled["4"]["deps"]
+    options["rescue_reassign"] = True
     options["joint_rescue"] = False
     after = specs()
     assert before["3"]["config"] != after["3"]["config"]
@@ -77,6 +87,7 @@ def test_pipeline_limits_reach_rescue_without_changing_cn_cutoff(tmp_path, monke
     from cphasing.algorithms.hypergraph import HyperEdges
     import numpy as np
 
+    monkeypatch.chdir(tmp_path)
     source = tmp_path / "input.pairs.pqs"
     source.mkdir()
     names = ["cn2", "cn4", "cn5", "cn12", "cn13"]
@@ -100,7 +111,7 @@ def test_pipeline_limits_reach_rescue_without_changing_cn_cutoff(tmp_path, monke
 
     monkeypatch.setattr(collapse, "CollapsedRescue", Rescue)
     monkeypatch.setattr("cphasing.utilities.needs_cache_rebuild", lambda *a: True)
-    monkeypatch.setattr("cphasing.collapse_contacts.prepare_evidence_and_hypergraph", lambda *a, **k: (object(), graph))
+    monkeypatch.setattr("cphasing.collapse.prepare_evidence_and_hypergraph", lambda *a, **k: (object(), graph))
     result = CliRunner().invoke(cli.rescue, [str(source), str(sizes), str(clusters), str(collapsed),
                                              "--pairs", *_collapsed_rescue_limit_args(groups)])
     assert result.exit_code == 0, result.output or repr(result.exception)
@@ -124,7 +135,7 @@ def test_group_limit_is_checked_before_loading_raw_contacts(tmp_path, monkeypatc
     sizes.write_text("a\t1000\n")
     clusters.write_text("".join(f"Chr01g{i}\t1\ta\n" for i in range(1, 6)))
     collapsed.write_text("a\t20\t2\n")
-    monkeypatch.setattr("cphasing.collapse_contacts.prepare_evidence_and_hypergraph",
+    monkeypatch.setattr("cphasing.collapse.prepare_evidence_and_hypergraph",
                         lambda *a, **k: pytest.fail("Group overflow must be checked before graph construction"))
     result = CliRunner().invoke(cli.rescue, [str(source), str(sizes), str(clusters), str(collapsed),
                                              "--pairs", "--joint-rescue-max-groups", "4"])

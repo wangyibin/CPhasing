@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 
-from cphasing.collapse_joint import (
+from cphasing.collapse import (
     Block, ContactEvidence, Parameters, JointParameters, PartitionProblem,
     allocate, apply_joint_rescue, constrained_components, joint_partition,
     pair_evidence, propose_joint,

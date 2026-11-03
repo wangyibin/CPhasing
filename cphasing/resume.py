@@ -85,7 +85,7 @@ STAGE_OPTIONS = {
          "min_weight min_cis_weight min_quality1 min_quality2 min_contacts min_length cluster_method "
          "enable_misassembly_remove disable_recluster_by_linkage refine collapsed_rescue "
          "collapsed_contigs disable_conflict_check kprune_norm_method output_hg min_scaffold_length "
-         "joint_rescue joint_rescue_evidence "
+         "joint_rescue joint_rescue_evidence rescue_reassign "
          "hcr_bed hcr_invert alleles_kmer_size alleles_window_size alleles_minimum_similarity "
          "alleles_diff_thres alleles_trim_length",
     "4": "scaffolding_method enable_haplotype_cluster gfa disable_gfa_scaffolding gfa_min_contact_count "
@@ -118,9 +118,13 @@ def pipeline_specs(options, reference, contacts, version):
         if stage == "3":
             # Audit-only partitions must not be reused after enabling application.
             config["allelic_split_policy"] = "apply-v1"
-            config["allelic_conflict_policy"] = "legacy-target-count-with-audit-v1"
+            # Recompute partitions made with the contig-loss resolution guard.
+            config["allelic_conflict_policy"] = "legacy-target-count-with-audit-v2"
             if options["joint_rescue"]:
                 config["joint_rescue_group_policy"] = "positive-n2-cap-v1"
+                if options["rescue_reassign"]:
+                    from .collapse import POLICY
+                    config["rescue_reassignment_policy"] = POLICY
         config["enabled"] = enabled.get(stage, True)
         if stage in {"0.2", "filter", "0.3", "1", "2"}:
             config["reference"] = signature(reference)

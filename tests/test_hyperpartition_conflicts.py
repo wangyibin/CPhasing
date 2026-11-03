@@ -108,11 +108,13 @@ class TestPartitionResolution(unittest.TestCase):
         self.assertEqual(owners[0], owners[1])
         self.assertEqual(len(result[2]), 2)
 
-    def test_rejects_apparent_improvement_by_dropping_contigs(self):
-        result, _, matrices = self.run_partition(
+    def test_downward_search_accepts_requested_count_after_contig_filtering(self):
+        result, calls, matrices = self.run_partition(
             [[0, 2], [1, 3], [4, 5]], [[0, 2], [4, 5]])
-        self.assertIs(result[0], matrices[0])
-        self.assertEqual(sorted(i for ns in result[2] for i in ns), list(range(6)))
+        self.assertEqual(calls, [1, .9])
+        self.assertIs(result[0], matrices[1])
+        self.assertEqual(sorted(i for ns in result[2] for i in ns), [0, 2, 4, 5])
+        self.assertEqual(len(result[2]), 2)
 
     def test_weak_match_does_not_block_resolution_selection(self):
         table = prune_frame([(0, 1), (1, 0)])
@@ -131,16 +133,28 @@ class TestPartitionResolution(unittest.TestCase):
         self.assertEqual(result[1], 2)
         self.assertEqual(len(result[2]), 3)
 
+    def test_upward_search_accepts_requested_count_after_contig_filtering(self):
+        result, calls, matrices = self.run_partition(
+            [[0, 2, 4], [1, 3, 5]], [[0, 1], [2], [4, 5]], target=3)
+        self.assertEqual(calls, [1, 1.2])
+        self.assertIs(result[0], matrices[1])
+        self.assertEqual(sorted(i for ns in result[2] for i in ns), [0, 1, 2, 4, 5])
+        self.assertEqual(len(result[2]), 3)
+
     def test_zero_target_keeps_automatic_group_count(self):
         result, calls, _ = self.run_partition(
             [[0, 2], [1, 3], [4, 5]], [[0, 1, 2, 3], [4, 5]], target=0)
         self.assertEqual(calls, [-1])
         self.assertEqual(len(result[2]), 3)
 
-    def test_undershoot_restores_matrix_with_partition(self):
-        result, _, matrices = self.run_partition(
+    def test_undershoot_merges_previous_partition_with_last_matrix(self):
+        result, calls, matrices = self.run_partition(
             [[0, 2], [1, 3], [4, 5]], [[0, 1, 2, 3, 4, 5]])
-        self.assertIs(result[0], matrices[0])
+        self.assertEqual(calls, [1, .9])
+        self.assertIs(result[0], matrices[1])
+        self.assertEqual(result[1], 2)
+        self.assertEqual(len(result[2]), 2)
+        self.assertEqual(sorted(i for ns in result[2] for i in ns), list(range(6)))
 
     def test_original_merging_reaches_four_without_losing_members(self):
         for count in (5, 6, 7):
@@ -148,7 +162,7 @@ class TestPartitionResolution(unittest.TestCase):
                 matrix = sparse.csr_matrix(np.ones((count, count), dtype=np.float32))
                 sizes = pd.DataFrame({'length': [100] * count})
                 conflicts = {(i, j) for i in range(count) for j in range(i + 1, count)}
-                with self.assertLogs('cphasing.hyperpartition', level='WARNING'):
+                with self.assertNoLogs('cphasing.hyperpartition', level='WARNING'):
                     result = HyperPartition._merge(
                         matrix, [[i] for i in range(count)], sizes, 4,
                         allelic_idx_set=conflicts, min_allelic_overlap=.3)
@@ -326,7 +340,7 @@ class TestCorrectionCLI(unittest.TestCase):
             options.update(mode='phasing', steps={'3', '4', '5'}, skip_steps=set())
             specs = pipeline_specs(snapshot_options(options), fasta, [], 'test')
             self.assertEqual(specs['3']['config']['allelic_conflict_policy'],
-                             'legacy-target-count-with-audit-v1')
+                             'legacy-target-count-with-audit-v2')
 
 
 if __name__ == '__main__':

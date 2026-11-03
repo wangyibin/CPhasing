@@ -48,7 +48,6 @@ from .core import (
 from .kprune import KPruneHyperGraph
 from .allelic_conflicts import (
     internal_pairs,
-    original_owners,
     pairs_from_file,
     pairs_from_frame,
 )
@@ -1473,18 +1472,6 @@ class HyperPartition:
         
         sub_A = HyperGraph.normalize_adjacency_matrix(sub_A, sub_NW)
 
-        def reject_resolution(candidate, previous, value):
-            old_owners = original_owners(previous, sub_vertices, sub_size_db)
-            new_owners = original_owners(candidate, sub_vertices, sub_size_db)
-            lost = set(old_owners) - set(new_owners)
-            if lost:
-                logger.warning(
-                    "FirstGroup%s: rejected resolution %.3g: %d previously "
-                    "placed contigs lost. Keeping the previous partition "
-                    "for target-count merging.", num, value, len(lost))
-                return True
-            return False
-
 
         # sub_allelic_factor_df = sub_prune_pair_df[
         #     (sub_prune_pair_df['type'] == 0)][['contig1', 'contig2', 'similarity']]
@@ -1504,7 +1491,7 @@ class HyperPartition:
 
         if resolution < 0.0 and k != 0:
             tmp_resolution = init_resolution
-            raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A.copy(), sub_NW,
+            raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A, sub_NW,
                                             sub_P_allelic_idx, 
                                             sub_P_weak_idx,
                                             allelic_factor,
@@ -1528,9 +1515,8 @@ class HyperPartition:
                 while result_K_length < k:
                     if tmp_resolution > MAX_RESOLUTION or auto_round > 50:
                         break
-                    previous = raw_A, A, cluster_assignments, new_K
                     # logger.info(f"Automaticly to search best resolution ... {tmp_resolution}")
-                    raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A.copy(), sub_NW,
+                    raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A, sub_NW,
                                                         sub_P_allelic_idx, 
                                                         sub_P_weak_idx,
                                                         allelic_factor,
@@ -1545,9 +1531,6 @@ class HyperPartition:
                                     lambda x: sub_vertices_new_idx_sizes.reindex(x).sum().values[0] \
                                         >= min_scaffold_length, new_K)
                     )
-                    if reject_resolution(new_K, previous[3], tmp_resolution):
-                        raw_A, A, cluster_assignments, new_K = previous
-                        break
                 
                     new_K = list(map(list, new_K))
                     tmp_resolution += 0.2  
@@ -1564,8 +1547,8 @@ class HyperPartition:
                     if tmp_resolution < 0.01 or auto_round > 50:
                         break
                     # logger.info(f"Automaticly to search best resolution ... {tmp_resolution}")
-                    previous = raw_A, A, cluster_assignments, new_K
-                    raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A.copy(), sub_NW,
+                    old_K = new_K
+                    raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A, sub_NW,
                                                         sub_P_allelic_idx, 
                                                         sub_P_weak_idx,
                                                         allelic_factor,
@@ -1582,10 +1565,7 @@ class HyperPartition:
                     )
                     new_K = list(map(list, new_K))
                     if len(new_K) < k:
-                        raw_A, A, cluster_assignments, new_K = previous
-                        break
-                    if reject_resolution(new_K, previous[3], tmp_resolution):
-                        raw_A, A, cluster_assignments, new_K = previous
+                        new_K = old_K
                         break
 
                     tmp_resolution -= 0.1
@@ -1598,7 +1578,7 @@ class HyperPartition:
              
         else:
             logger.debug(f"Using specified resolution: {resolution}")
-            raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A.copy(), sub_NW,
+            raw_A, A, cluster_assignments, new_K = IRMM(sub_H, sub_A, sub_NW,
                                                     sub_P_allelic_idx, 
                                                     sub_P_weak_idx,
                                                     allelic_factor,
@@ -2634,11 +2614,6 @@ class HyperPartition:
                     res[(i, j)] = Q
             
             i1, i2 = max(res,  key=lambda x: res[x])
-            if res[(i1, i2)] == -2**64:
-                logger.warning(
-                    "All remaining merges exceed the allelic overlap threshold; "
-                    "continuing the original merging method toward %d groups. "
-                    "Review the final allelic-conflict report.", k)
 
 
             group1 = K[i1]

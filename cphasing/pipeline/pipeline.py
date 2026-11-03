@@ -467,6 +467,13 @@ def _prepare_pipeline_contacts(paf, porec, pairs, contigsizes, mapping_quality,
             ["cphasing-rs", "paf2concat", str(paf), "-q", "0", "-o", str(output),
              "--threads", str(threads)], [paf], output, "concat",
         )
+    if porec is not None and not porec.is_dir():
+        output = mapper_dir / "input.concat.pqs"
+        porec = convert(
+            ["cphasing-rs", "concat2pqs", str(porec), str(Path(contigsizes).absolute()),
+             "-o", str(output), "--threads", str(threads)],
+            [porec, contigsizes], output, "concat",
+        )
     if pairs is None and porec is not None:
         output = mapper_dir / "input.pairs.pqs"
         pairs = convert(
@@ -1360,7 +1367,7 @@ def run(fasta,
         output_hg=False,
         outdir="cphasing_output",
         threads=4,
-        meth_bed=None, joint_rescue=True, joint_rescue_evidence=None):
+        meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True):
 
     from ..resume import PipelineResume, pipeline_specs, snapshot_options, signature
     if joint_rescue_evidence and not joint_rescue:
@@ -2773,6 +2780,7 @@ def run(fasta,
                 collapsed_rescue_args.append("--disable-conflict-check")
 
             collapsed_rescue_args.append("--joint-rescue" if joint_rescue else "--no-joint-rescue")
+            collapsed_rescue_args.append("--rescue-reassign" if rescue_reassign else "--no-rescue-reassign")
             if joint_rescue_evidence:
                 collapsed_rescue_args.extend(["--joint-rescue-evidence", joint_rescue_evidence])
 

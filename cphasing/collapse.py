@@ -10,6 +10,11 @@ import shutil
 import sys
 import warnings
 import io
+import ast
+import csv
+import hashlib
+import json
+import math
 
 import cooler 
 import numpy as np
@@ -27,14 +32,21 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
 from sklearn.mixture import GaussianMixture
 from collections import Counter, defaultdict, OrderedDict
-from itertools import product
-from scipy.sparse import triu
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass, replace
+from itertools import combinations, product
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import coo_matrix, csr_matrix, load_npz, save_npz, triu
+from scipy.sparse.csgraph import connected_components
 from pandarallel import pandarallel 
 from pathlib import Path
+from threading import Lock, get_ident
+from time import perf_counter
 
 try:
     from .algorithms.hypergraph import extract_incidence_matrix2, HyperGraph
     from .core import Tour
+    from .pqs_validation import validate_pqs
     from .utilities import (run_cmd, list_flatten, read_fasta,
                             get_contig_size_from_fasta, 
                             read_chrom_sizes, xopen)
@@ -454,6 +466,1539 @@ class CollapseContigs:
         
         pass 
 
+# Joint collapsed-copy grouping before scaffolding.
+#
+# Scores and default thresholds reproduce the POJ joint-rescue experiment.
+# Original placements and each source's copy inventory are fixed. Contact splits
+# are both used for selection; these provisional groups are not a phase posterior.
+
+def family(group):
+    stem, separator, number = group.rpartition("g")
+    if not separator or not stem or not number.isdigit():
+        raise ValueError(
+            f"Joint rescue needs phased group names such as Chr01g1; got {group!r}. "
+            "Use phased clusters or disable joint grouping with --no-joint-rescue."
+        )
+    return stem
+
+
+@dataclass(frozen=True)
+class Parameters:
+    neighbors: int = 5
+    relative_edge: float = 0.1
+    min_fit_contact: float = 3.0
+    min_block_bp: int = 2_000_000
+    min_group_bp: int = 10_000_000
+    min_contigs: int = 3
+    min_internal_contact: float = 5.0
+    max_cross_density: float = 0.1
+    max_bridge_ratio: float = 0.5
+    min_merge_ratio: float = 0.2
+    connectivity: str = "strict"
+
+
+@dataclass
+class Block:
+    key: str
+    donor: str
+    nodes: tuple
+    bp: int
+    metrics: dict
+    status: str
+
+
+def constrained_components(nodes, edges, conflicts):
+    """Greedy maximum-affinity forest with component-wide cannot-link checks."""
+    nodes = sorted(nodes)
+    bundles = {n: {n} for n in nodes}
+    owner = {n: n for n in nodes}
+    accepted = []
+    for score, a, b in sorted(edges, key=lambda e: (-e[0], e[1], e[2])):
+        left, right = owner[a], owner[b]
+        if left == right:
+            continue
+        x, y = bundles[left], bundles[right]
+        if any(conflicts.get(n, set()) & y for n in x):
+            continue
+        keep, drop = sorted((left, right))
+        bundles[keep] |= bundles.pop(drop)
+        for n in bundles[keep]:
+            owner[n] = keep
+        accepted.append((score, a, b))
+    return [tuple(sorted(ns)) for _, ns in sorted(bundles.items())], accepted
+
+
+def reciprocal_edges(nodes, contact, weight, params):
+    """Unique-source edges, independent of input order; exclude self contacts."""
+    n = len(nodes)
+    eligible = np.asarray(weight, float).copy()
+    eligible[np.asarray(contact) < params.min_fit_contact] = 0.0
+    np.fill_diagonal(eligible, 0.0)
+    neighbor_sets = []
+    for i in range(n):
+        order = sorted(range(n), key=lambda j: (-eligible[i, j], nodes[j]))
+        best = max(eligible[i], default=0.0)
+        neighbor_sets.append({j for j in order[:params.neighbors]
+                              if eligible[i, j] > 0 and eligible[i, j] >= params.relative_edge * best})
+    return [(float(eligible[i, j]), nodes[i], nodes[j]) for i in range(n)
+            for j in sorted(neighbor_sets[i]) if i < j and i in neighbor_sets[j]]
+
+
+class ContactEvidence:
+    def __init__(self, names, sizes, matrices, exposure, conflicts):
+        self.names = list(names)
+        if len(set(self.names)) != len(self.names) or not self.names:
+            raise ValueError("Joint-rescue evidence needs distinct, nonempty source names")
+        if any(n not in sizes or sizes[n] <= 0 for n in self.names):
+            raise ValueError("Joint-rescue evidence has missing or nonpositive contig lengths")
+        self.index = {n: i for i, n in enumerate(names)}
+        self.sizes = sizes
+        self.matrices = matrices
+        length = np.array([sizes[n] for n in names], float)
+        self.exposure = {}
+        self.raw_exposure = {}
+        for split in ("fit", "heldout"):
+            values = np.asarray(exposure[split], float)
+            matrix = matrices[split]
+            if (matrix.shape != (len(names), len(names))
+                    or values.shape != (len(names),)
+                    or not np.all(np.isfinite(values)) or np.any(values < 0)
+                    or not np.all(np.isfinite(matrix.data)) or np.any(matrix.data < 0)):
+                raise ValueError(f"Invalid joint-rescue {split} contacts or exposure")
+            self.raw_exposure[split] = values.copy()
+            self.exposure[split] = values + 0.1 * values.sum() / length.sum() * length
+        self.conflicts = conflicts
+
+    def ids(self, nodes):
+        return np.array([self.index[n] for n in nodes], dtype=int)
+
+    def contact(self, left, right, split):
+        return self.matrices[split][self.ids(left)][:, self.ids(right)].toarray()
+
+    def normalized(self, left, right, split):
+        counts = self.contact(left, right, split)
+        expo = self.exposure[split]
+        denominator = np.sqrt(expo[self.ids(left), None] * expo[None, self.ids(right)])
+        return np.divide(counts, denominator, out=np.zeros_like(counts, dtype=float), where=denominator > 0)
+
+    def components(self, nodes, params):
+        nodes = sorted(nodes)
+        if not nodes:
+            return [], []
+        counts = self.contact(nodes, nodes, "fit")
+        weights = self.normalized(nodes, nodes, "fit")
+        # A masked allele edge must not consume a nearest-neighbor slot.
+        local = {n: i for i, n in enumerate(nodes)}
+        for a in nodes:
+            for b in self.conflicts.get(a, set()):
+                if b in local:
+                    weights[local[a], local[b]] = 0.0
+        edges = reciprocal_edges(nodes, counts, weights, params)
+        components, _ = constrained_components(nodes, edges, self.conflicts)
+        owner = {n: i for i, component in enumerate(components) for n in component}
+        # Preserve all discovery edges inside a compatible component. A spanning
+        # forest is an arbitrary subset: losing one tree edge in heldout reads
+        # does not imply disconnection when another discovery edge still joins it.
+        supported = [(s, a, b) for s, a, b in edges if owner[a] == owner[b]]
+        if params.connectivity == "core":
+            # Partition a fit component into repeatedly observed contact cores.
+            # Unsupported leaves remain singleton proposals, not deleted copies.
+            heldout = self.contact(nodes, nodes, "heldout")
+            supported = [(s, a, b) for s, a, b in supported
+                         if heldout[local[a], local[b]] > 0]
+            components, _ = constrained_components(nodes, supported, self.conflicts)
+        return components, supported
+
+    def assess(self, nodes, anchors, edges, params):
+        metrics = {}
+        reasons = []
+        if len(nodes) < params.min_contigs:
+            reasons.append("too_few_contigs")
+        if sum(self.sizes[n] for n in nodes) < params.min_block_bp:
+            reasons.append("short_block")
+        if not anchors:
+            reasons.append("no_existing_backbone")
+        ids, aid = self.ids(nodes), self.ids(anchors)
+        for split in ("fit", "heldout"):
+            within = self.contact(nodes, nodes, split)
+            np.fill_diagonal(within, 0.0)
+            cross = self.contact(nodes, anchors, split)
+            exp = self.exposure[split]
+            exposure_internal = float(exp[ids].sum() ** 2 - np.square(exp[ids]).sum())
+            internal = float(within.sum() / 2)
+            density = float(within.sum() / exposure_internal) if exposure_internal > 0 else 0.0
+            exposure_cross = float(exp[ids].sum() * exp[aid].sum())
+            cross_density = float(cross.sum() / exposure_cross) if exposure_cross > 0 else 0.0
+            cross_ratio = cross_density / density if density > 0 else float("inf")
+            normalized = self.normalized(nodes, nodes, split)
+            np.fill_diagonal(normalized, 0.0)
+            within_max = float(normalized.max()) if normalized.size else 0.0
+            cross_norm = self.normalized(nodes, anchors, split)
+            cross_max = float(cross_norm.max()) if cross_norm.size else 0.0
+            bridge = cross_max / within_max if within_max > 0 else float("inf")
+            metrics.update({f"{split}_internal_contact": internal,
+                            f"{split}_cross_density_ratio": cross_ratio,
+                            f"{split}_bridge_ratio": bridge})
+            if internal < params.min_internal_contact:
+                reasons.append(split + "_low_contact")
+            if cross_ratio > params.max_cross_density:
+                reasons.append(split + "_backbone_density")
+            if bridge > params.max_bridge_ratio:
+                reasons.append(split + "_backbone_bridge")
+        # Retain the fixed discovery graph; heldout edges cannot propose a new topology.
+        local = {n: i for i, n in enumerate(nodes)}
+        heldout_graph = np.zeros((len(nodes), len(nodes)), dtype=bool)
+        heldout = self.contact(nodes, nodes, "heldout")
+        for _, a, b in edges:
+            if a in local and b in local and heldout[local[a], local[b]] > 0:
+                heldout_graph[local[a], local[b]] = True
+                heldout_graph[local[b], local[a]] = True
+        components = connected_components(heldout_graph, directed=False, return_labels=False) if nodes else 0
+        metrics["heldout_components"] = int(components)
+        if components != 1:
+            reasons.append("heldout_disconnected")
+        return metrics, sorted(set(reasons))
+
+    def discover(self, original, proposals, params):
+        result = []
+        for group in sorted(proposals):
+            anchors = sorted(original.get(group, []))
+            extra = sorted(set(proposals[group]) - set(anchors))
+            components, edges = self.components(extra, params)
+            for i, nodes in enumerate(components, 1):
+                metrics, reasons = self.assess(nodes, anchors, edges, params)
+                result.append(Block(f"{group}.b{i}", group, nodes,
+                                    sum(self.sizes[n] for n in nodes), metrics,
+                                    ";".join(reasons) if reasons else "candidate"))
+        return result
+
+
+def validate_group_limit(groups, max_groups):
+    """The cap counts groups within each family, independently of contig CN."""
+    if max_groups < 0:
+        raise ValueError("Joint-rescue max groups must be nonnegative; use 0 for automatic grouping")
+    if max_groups:
+        counts = Counter(family(group) for group in groups)
+        for fam, count in sorted(counts.items()):
+            if count > max_groups:
+                raise ValueError(
+                    f"Joint-rescue input already has {count} groups in {fam}, exceeding "
+                    f"--joint-rescue-max-groups {max_groups}. Repartition the input or use "
+                    "--joint-rescue-max-groups 0; original groups cannot be dropped or merged automatically."
+                )
+
+
+def allocate(original, proposals, bundles, sizes, params, max_groups=0):
+    validate_group_limit(proposals, max_groups)
+    result = {g: list(ns) for g, ns in proposals.items()}
+    inventory = Counter(n for ns in proposals.values() for n in ns)
+    if not all(set(ns) <= set(proposals.get(g, [])) for g, ns in original.items()):
+        raise ValueError("Rescue proposal inventory removed an original member")
+    assignment = {(n, g): g for g, ns in proposals.items() for n in ns}
+    decisions = []
+    counters = defaultdict(int)
+    group_counts = Counter(family(group) for group in result)
+    for group in result:
+        counters[family(group)] = max(counters[family(group)], int(group.rsplit("g", 1)[1]))
+    for bundle in sorted(bundles, key=lambda bs: min(b.key for b in bs)):
+        members = [(n, b.donor) for b in bundle for n in b.nodes]
+        total_bp = sum(sizes[n] for n, _ in members)
+        accepted = total_bp >= params.min_group_bp and len(members) >= params.min_contigs
+        fam = family(bundle[0].donor)
+        limited = accepted and max_groups > 0 and group_counts[fam] >= max_groups
+        status = "retained_small_bundle"
+        group = ""
+        if accepted:
+            if any(family(b.donor) != fam for b in bundle):
+                raise ValueError("Cross-family bundle")
+            if len({n for n, _ in members}) != len(members):
+                raise ValueError("A bundle collapses two distinct source copies")
+            if any(n in original.get(donor, []) for n, donor in members):
+                raise ValueError("Attempt to move an original member")
+        if limited:
+            status = "retained_group_limit"
+        elif accepted:
+            counters[fam] += 1
+            group = f"{fam}g{counters[fam]}"
+            group_counts[fam] += 1
+            result[group] = sorted(n for n, _ in members)
+            for n, donor in members:
+                if n in original.get(donor, []):
+                    raise ValueError("Attempt to move an original member")
+                result[donor].remove(n)
+                assignment[n, donor] = group
+            status = "new_candidate_group"
+        decisions.append({"new_group": group, "blocks": ";".join(b.key for b in bundle),
+                          "contigs": len(members), "length_bp": total_bp,
+                          "status": status})
+    if Counter(n for ns in result.values() for n in ns) != inventory:
+        raise AssertionError("Copy inventory changed")
+    if not all(set(ns) <= set(result[g]) for g, ns in original.items()):
+        raise AssertionError("Original membership changed")
+    validate_group_limit(result, max_groups)
+    return result, assignment, decisions
+
+
+
+@dataclass(frozen=True)
+class JointParameters:
+    background_quantile: float = 0.75
+    within_fold: float = 4.0
+    min_fit_cross: float = 5.0
+    min_heldout_cross: float = 2.0
+    ambiguity_fraction: float = 0.05
+    solver_seconds: float = 30.0
+
+
+def background_rates(evidence, groups, multiplicity, quantile):
+    """Aggregate each original source once per background group, before fitting."""
+    labels = sorted(groups)
+    rows, cols, data = [], [], []
+    for j, group in enumerate(labels):
+        for node in groups[group]:
+            rows.append(evidence.index[node])
+            cols.append(j)
+            data.append(1.0 / multiplicity.get(node, 1))
+    mapping = coo_matrix((data, (rows, cols)), shape=(len(evidence.names), len(labels))).tocsr()
+    samples = defaultdict(lambda: defaultdict(list))
+    details = []
+    for split in ("fit", "heldout"):
+        contact = (mapping.T @ evidence.matrices[split] @ mapping).toarray()
+        exposure = np.asarray(mapping.T @ evidence.exposure[split]).ravel()
+        for i, left in enumerate(labels):
+            for j in range(i+1, len(labels)):
+                right = labels[j]
+                if family(left) != family(right):
+                    continue
+                denominator = exposure[i] * exposure[j]
+                if denominator <= 0:
+                    continue
+                density = float(contact[i, j] / denominator)
+                samples[family(left)][split].append(density)
+                details.append(dict(family=family(left), left=left, right=right, split=split,
+                                    weighted_contacts=float(contact[i, j]), density=density))
+    background = {fam: {split: float(np.quantile(values[split], quantile))
+                       for split in ("fit", "heldout")} for fam, values in samples.items()}
+    return background, details
+
+
+def pair_evidence(evidence, blocks, reference_groups, parameters):
+    """Batch scores; candidate placement decisions never feed back into scoring."""
+    multiplicity = Counter(n for b in blocks for n in b.nodes)
+    background, bg_rows = background_rates(evidence, reference_groups, multiplicity,
+                                          parameters.background_quantile)
+    scores, forbidden, audit = {}, set(), []
+    for left, right in combinations(sorted(blocks, key=lambda b: b.key), 2):
+        if family(left.donor) != family(right.donor):
+            continue
+        pair = (left.key, right.key)
+        x, y = set(left.nodes), set(right.nodes)
+        repeated = x & y
+        alleles = {tuple(sorted((u, v))) for u in x for v in evidence.conflicts.get(u, set()) & y}
+        reason = []
+        if repeated:
+            reason.append("same_source_copy_competition")
+        if alleles:
+            reason.append("strong_allele_conflict")
+        row = dict(left=left.key, right=right.key, family=family(left.donor),
+                   shared_source_contigs=len(repeated), strong_allele_pairs=len(alleles),
+                   hard_constraint=";".join(reason))
+        if reason:
+            forbidden.add(pair)
+            scores[pair] = 0.0
+            row["gain"] = 0.0
+            audit.append(row)
+            continue
+        gains = []
+        counts = {}
+        for split, fraction in (("fit", .8), ("heldout", .2)):
+            weights_x = np.array([1.0/multiplicity[n] for n in left.nodes])
+            weights_y = np.array([1.0/multiplicity[n] for n in right.nodes])
+            contact = evidence.contact(left.nodes, right.nodes, split)
+            observed = float(weights_x @ contact @ weights_y)
+            counts[split] = observed
+            exp = evidence.exposure[split]
+            exposure = float(weights_x @ exp[evidence.ids(left.nodes)]) * float(
+                weights_y @ exp[evidence.ids(right.nodes)])
+            bg = background.get(family(left.donor), {}).get(split, 0.0)
+            expected = bg * exposure
+            gain = (observed * math.log(parameters.within_fold)
+                    - (parameters.within_fold-1) * expected) / fraction
+            # No estimable background means no evidence-based merge proposal.
+            if bg <= 0:
+                gain = 0.0
+            gains.append(gain)
+            row.update({split+"_cross_contact": observed, split+"_background_expected": expected,
+                        split+"_enrichment": observed/expected if expected > 0 else None,
+                        split+"_gain": gain})
+        value = min(gains)
+        if counts["fit"] < parameters.min_fit_cross or counts["heldout"] < parameters.min_heldout_cross:
+            value = min(value, 0.0)
+        scores[pair] = value
+        row["gain"] = value
+        audit.append(row)
+    return scores, forbidden, audit, background, bg_rows, multiplicity
+
+
+class PartitionProblem:
+    """Correlation clustering: binary co-membership with triangle constraints."""
+
+    def __init__(self, names, scores, forbidden, seconds=30):
+        self.names = sorted(names)
+        if len(self.names) > 60:
+            raise ValueError(
+                "Joint rescue found more than 60 candidate blocks in one family; "
+                "the exact solver limit was exceeded. Proposals are retained; "
+                "omit --joint-rescue to use the original assignment."
+            )
+        self.pairs = list(combinations(self.names, 2))
+        self.index = {p: i for i, p in enumerate(self.pairs)}
+        self.weights = np.array([scores.get(p, 0.0) for p in self.pairs], float)
+        self.forbidden = {tuple(sorted(p)) for p in forbidden}
+        self.seconds = seconds
+        rows, cols, values = [], [], []
+        count = 0
+        for a, b, c in combinations(self.names, 3):
+            triangle = [self.index[a, b], self.index[a, c], self.index[b, c]]
+            for negative in range(3):
+                for j, column in enumerate(triangle):
+                    rows.append(count)
+                    cols.append(column)
+                    values.append(-1.0 if j == negative else 1.0)
+                count += 1
+        matrix = coo_matrix((values, (rows, cols)), shape=(count, len(self.pairs))).tocsc()
+        self.constraints = LinearConstraint(matrix, np.full(count, -np.inf), np.ones(count))
+
+    def solve(self, force=None):
+        if not self.pairs:
+            return [[n] for n in self.names], {}, 0.0
+        if force is None and not np.any(self.weights > 0):
+            return [[n] for n in self.names], dict.fromkeys(self.pairs, 0), 0.0
+        lower, upper = np.zeros(len(self.pairs)), np.ones(len(self.pairs))
+        for pair in self.forbidden:
+            if pair in self.index:
+                upper[self.index[pair]] = 0.0
+        if force is not None:
+            pair, value = force
+            index = self.index[tuple(sorted(pair))]
+            if value > upper[index]:
+                return None
+            lower[index] = upper[index] = value
+        scale = max(1.0, float(np.abs(self.weights).max()))
+        solution = milp(-self.weights/scale, integrality=np.ones(len(self.pairs)),
+                        bounds=Bounds(lower, upper), constraints=self.constraints,
+                        options={"time_limit": self.seconds, "mip_rel_gap": 1e-9})
+        if solution.status == 2:
+            return None
+        if solution.status != 0 or solution.x is None:
+            raise RuntimeError(f"Joint partition did not reach optimum: {solution.message}")
+        values = np.rint(solution.x).astype(int)
+        if not np.allclose(values, solution.x, atol=1e-6):
+            raise RuntimeError("Nonintegral joint partition returned by solver")
+        chosen = dict(zip(self.pairs, values.tolist()))
+        owner = {n: n for n in self.names}
+        for (a, b), joined in chosen.items():
+            if joined:
+                keep, drop = sorted((owner[a], owner[b]))
+                owner = {n: keep if root == drop else root for n, root in owner.items()}
+        bundles = defaultdict(list)
+        for n in self.names:
+            bundles[owner[n]].append(n)
+        result = [v for _, v in sorted(bundles.items())]
+        # Independently check the equivalence relation and all cannot-links.
+        assert all(joined == int(owner[a] == owner[b]) for (a, b), joined in chosen.items())
+        assert not any(owner[a] == owner[b] for a, b in self.forbidden if a in owner and b in owner)
+        return result, chosen, float(self.weights @ values)
+
+
+def joint_partition(blocks, scores, forbidden, parameters, alternatives=True):
+    grouped = defaultdict(list)
+    by_key = {b.key: b for b in blocks}
+    for block in blocks:
+        grouped[family(block.donor)].append(block.key)
+    bundles, objective_rows, competition = [], [], []
+    for fam, names in sorted(grouped.items()):
+        problem = PartitionProblem(names, scores, forbidden, parameters.solver_seconds)
+        solved = problem.solve()
+        if solved is None:
+            raise RuntimeError("All-singleton partition should always be feasible")
+        parts, selected, objective = solved
+        bundles.extend([[by_key[k] for k in part] for part in parts])
+        objective_rows.append(dict(family=fam, blocks=len(names), provisional_components=len(parts),
+                                   objective=objective, optimal=True))
+        if not alternatives:
+            continue
+        for pair, value in selected.items():
+            if pair in problem.forbidden:
+                continue
+            counterfactual = problem.solve((pair, 1-value))
+            if counterfactual is None:
+                continue
+            alt_parts, _, alt_objective = counterfactual
+            gap = max(0.0, objective-alt_objective)
+            magnitude = sum(abs(w) for p, w in zip(problem.pairs, problem.weights)
+                            if set(p) & set(pair))
+            relative = float(gap/max(magnitude, 1e-12))
+            competition.append(dict(family=fam, left=pair[0], right=pair[1], selected_together=bool(value),
+                                    optimum=objective, alternative=alt_objective, gap=gap,
+                                    relative_gap=relative, ambiguous=bool(relative < parameters.ambiguity_fraction),
+                                    alternative_components="|".join(";".join(p) for p in alt_parts)))
+    return bundles, objective_rows, competition
+
+
+def propose_joint(evidence, original, proposals, reference_groups, parameters, alternatives=False,
+                  max_groups=0):
+    validate_groups(original, evidence.sizes)
+    validate_groups(proposals, evidence.sizes)
+    validate_group_limit(proposals, max_groups)
+    if set(original) != set(proposals):
+        raise ValueError("Joint rescue must receive the same original and proposed group names")
+    discovery = replace(Parameters(), connectivity="core")
+    blocks = evidence.discover(original, proposals, discovery)
+    eligible = [b for b in blocks if b.status == "candidate"]
+    scores, forbidden, pairs, background, bg_rows, multiplicity = pair_evidence(
+        evidence, eligible, reference_groups, parameters)
+    bundles, objectives, competition = joint_partition(eligible, scores, forbidden, parameters, alternatives)
+    result, assignment, decisions = allocate(original, proposals, bundles, evidence.sizes, discovery,
+                                             max_groups=max_groups)
+    return dict(groups=result, assignment=assignment, decisions=decisions, blocks=blocks,
+                eligible=eligible, pairs=pairs, background=background, background_pairs=bg_rows,
+                objectives=objectives, competition=competition, multiplicity=multiplicity)
+
+
+def validate_groups(groups, sizes):
+    if not groups:
+        raise ValueError("Joint rescue needs at least one phased cluster")
+    for group, nodes in groups.items():
+        family(group)
+        if len(nodes) != len(set(nodes)):
+            raise ValueError(f"Repeated source contig within joint-rescue group {group}")
+        missing = [n for n in nodes if n not in sizes]
+        if missing:
+            raise ValueError(f"Unknown contig in joint-rescue group {group}: {missing[0]}")
+
+
+def write_clusters(path, groups):
+    with Path(path).open("w") as stream:
+        for group, nodes in groups.items():
+            print(group, len(nodes), " ".join(nodes), sep="\t", file=stream)
+
+
+def write_table(path, rows, empty_fields):
+    fields = list(dict.fromkeys(k for row in rows for k in row)) or empty_fields
+    with Path(path).open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def apply_joint_rescue(original, proposals, evidence, copy_numbers, output_dir, max_groups=0):
+    """Finalize rescue proposals without dropping copies or moving anchors."""
+    destination = Path(output_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    # Preserve the proposal inventory even if exact optimization cannot finish.
+    write_clusters(destination / "proposals.clusters.txt", proposals)
+    write_clusters(destination / "original.clusters.txt", original)
+    inventory = Counter(n for ns in proposals.values() for n in ns)
+    original_inventory = Counter(n for ns in original.values() for n in ns)
+    for n, count in inventory.items():
+        budget = max(original_inventory[n], copy_numbers.get(n, 1))
+        if not np.isfinite(budget) or count > budget:
+            raise ValueError(f"Rescue proposal for {n} has {count} copies, exceeding CN {budget}")
+    parameters = JointParameters()
+    result = propose_joint(evidence, original, proposals, original, parameters, alternatives=True,
+                            max_groups=max_groups)
+    final, assignment = result["groups"], result["assignment"]
+    blocks = {(n, b.donor): b for b in result["blocks"] for n in b.nodes}
+    decisions = {k: r["status"] for r in result["decisions"] for k in r["blocks"].split(";")}
+    ledger = []
+    for group, nodes in proposals.items():
+        for n in nodes:
+            new = assignment[n, group]
+            block = blocks.get((n, group))
+            status = ("original" if n in original[group] else
+                      "moved_to_candidate_group" if new != group else "retained_rescue_proposal")
+            ledger.append(dict(copy_id=f"{n}@{group}", contig=n, old_group=group, new_group=new,
+                               length_bp=evidence.sizes[n], status=status,
+                               block=block.key if block else "",
+                               reason=decisions.get(block.key, block.status) if block else "original"))
+    write_clusters(destination / "final.clusters.txt", final)
+    write_table(destination / "copy_ledger.tsv", ledger, ["copy_id", "contig", "old_group", "new_group"])
+    for name, rows, empty in [
+        ("group_decisions", result["decisions"], ["new_group", "blocks", "status"]),
+        ("pair_scores", result["pairs"], ["left", "right", "gain"]),
+        ("copy_competition", result["competition"], ["left", "right", "ambiguous"]),
+        ("solver_objectives", result["objectives"], ["family", "objective", "optimal"]),
+        ("background_pairs", result["background_pairs"], ["family", "left", "right", "split", "density"]),
+    ]:
+        write_table(destination / f"{name}.tsv", rows, empty)
+    write_table(destination / "block_decisions.tsv", [
+        dict(block=b.key, donor=b.donor, contigs=len(b.nodes), length_bp=b.bp, status=b.status, **b.metrics)
+        for b in result["blocks"]
+    ], ["block", "donor", "contigs", "length_bp", "status"])
+    moved = [r for r in ledger if r["old_group"] != r["new_group"]]
+    summary = dict(algorithm="joint-rescue-v1", parameters=asdict(parameters),
+                   discovery_parameters=asdict(replace(Parameters(), connectivity="core")),
+                   original_groups=len(original), trial_groups=len(final),
+                   new_candidate_groups=len(final)-len(original), candidate_blocks=len(result["eligible"]),
+                   trial_copy_count=sum(inventory.values()), unique_contigs=len(inventory),
+                   extra_copy_count=sum(v-1 for v in inventory.values()),
+                   moved_copy_count=len(moved), moved_copy_bp=sum(r["length_bp"] for r in moved),
+                   ambiguous_pair_decisions=sum(r["ambiguous"] for r in result["competition"]),
+                   all_copies_preserved=True, original_members_preserved=True, cn_bounds_satisfied=True,
+                   max_groups_per_family=max_groups,
+                   group_counts=dict(sorted(Counter(family(group) for group in final).items())),
+                   group_limit_retained_bundles=sum(r["status"] == "retained_group_limit" for r in result["decisions"]),
+                   all_partitions_optimal=all(r["optimal"] for r in result["objectives"]),
+                   background=result["background"],
+                   limitations=["Provisional groups, not confirmed chromosome or haplotype identities",
+                                "Both molecule splits enter discovery and optimization",
+                                "Original groups and the proposal copy inventory remain fixed"])
+    (destination / "summary.json").write_text(json.dumps(summary, indent=2)+"\n")
+    logger.info("Joint rescue: %d candidate blocks -> %d new groups; preserved all %d copies (%d ambiguous decisions)",
+                summary["candidate_blocks"], summary["new_candidate_groups"], summary["trial_copy_count"],
+                summary["ambiguous_pair_decisions"])
+    if summary["group_limit_retained_bundles"]:
+        logger.info("Joint-rescue group cap %d: retained %d candidate bundles at their proposal placements",
+                    max_groups, summary["group_limit_retained_bundles"])
+    return final
+
+
+# Whole-molecule evidence for joint rescue, independent of rescued copies.
+
+RECIPE = "joint-rescue-q1-whole-molecule-v1"
+PAIRS_RECIPE = "joint-rescue-pairs-q1-row-ordinal-v1"
+OUTPUTS = ("metadata.json", "fit_upper.npz", "heldout_upper.npz")
+COLUMNS = ["read_idx", "chrom", "start", "end", "read_start", "read_end",
+           "mapping_quality", "filter_reason"]
+
+
+class RescueTimings:
+    """Optional wall-clock spans; concurrent worker spans are not CPU seconds."""
+
+    def __init__(self):
+        self.origin = perf_counter()
+        self.main_thread = get_ident()
+        self.events = []
+        self.lock = Lock()
+
+    def start(self):
+        return perf_counter()
+
+    def record(self, stage, started):
+        ended = perf_counter()
+        event = (stage, get_ident(), started-self.origin, ended-self.origin)
+        with self.lock:
+            self.events.append(event)
+
+    @contextmanager
+    def step(self, stage):
+        started = self.start()
+        try:
+            yield
+        finally:
+            self.record(stage, started)
+
+    def write(self, path, **sections):
+        grouped = defaultdict(list)
+        for stage, thread, start, end in self.events:
+            grouped[stage].append((start, end, thread))
+        stages = {}
+        for stage, spans in grouped.items():
+            durations = [end-start for start, end, _ in spans]
+            active, previous_end = 0.0, float("-inf")
+            for start, end, _ in sorted(spans):
+                active += max(0.0, end-max(start, previous_end))
+                previous_end = max(previous_end, end)
+            stages[stage] = dict(calls=len(spans), elapsed_sum_seconds=sum(durations),
+                elapsed_max_seconds=max(durations), active_wall_seconds=active,
+                worker_elapsed_seconds=sum(end-start for start, end, thread in spans
+                                           if thread != self.main_thread))
+        report = dict(clock="perf_counter", main_thread=self.main_thread,
+            note="Elapsed spans include waiting. Worker times overlap and are not CPU time. "
+                 "active_wall_seconds is the interval union for each stage; stages also overlap.",
+            sections=sections, stages=stages,
+            event_columns=["stage", "thread", "start_seconds", "end_seconds"], events=self.events)
+        Path(path).write_text(json.dumps(report, indent=2)+"\n")
+        logger.info("Rescue timing report: %s", path)
+        for stage, row in sorted(stages.items(), key=lambda item: -item[1]["elapsed_sum_seconds"]):
+            logger.info("Rescue timing %s: summed elapsed %.3fs, active wall %.3fs (%d calls)",
+                        stage, row["elapsed_sum_seconds"], row["active_wall_seconds"], row["calls"])
+
+
+def timing_step(timings, stage):
+    return timings.step(stage) if timings is not None else nullcontext()
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def source_metadata(source):
+    """Read format flags without evaluating Polars types in legacy metadata."""
+    tree = ast.parse((Path(source) / "_metadata").read_text(), mode="eval").body
+    fields = {ast.literal_eval(k): v for k, v in zip(tree.keys, tree.values)}
+    defaults = dict(format=None, is_with_mapq=True, complete_groups=False, read_idx_scope="global")
+    return {key: ast.literal_eval(fields.get(key, ast.Constant(default)))
+            for key, default in defaults.items()}
+
+
+def validate_source(source, sizes=None):
+    """Require source contacts, with complete molecule coordinates for Pore-C."""
+    source = Path(source)
+    valid = validate_pqs(source)
+    if not valid.valid or valid.contact_format not in {"concat", "porec", "pairs"}:
+        raise ValueError(
+            "Joint rescue requires native concat/porec PQS or Hi-C pairs PQS input. "
+            "Convert text contacts to PQS, or use --no-joint-rescue for text or .hg input. "
+            f"Input: {source}; {valid.error or valid.contact_format}"
+        )
+    metadata = source_metadata(source)
+    is_pairs = valid.contact_format == "pairs"
+    if not is_pairs and (metadata["complete_groups"] is not True or metadata["read_idx_scope"] != "global"):
+        raise ValueError(
+            "Joint rescue requires complete_groups=True and read_idx_scope='global' "
+            "in PQS metadata. Rebuild the native PQS with complete molecules, "
+            "or use --no-joint-rescue."
+        )
+    if sizes is not None:
+        source_sizes = {n: int(length) for n, length in
+                        (line.split() for line in (source / "_contigsizes").read_text().splitlines()
+                         if line.strip())}
+        if source_sizes != sizes:
+            raise ValueError("Joint-rescue contig sizes differ from the input PQS; use matching source contigs")
+    def order(path):
+        return (0, int(path.stem)) if path.stem.isdigit() else (1, path.name)
+    partition = "q0" if is_pairs and not metadata["is_with_mapq"] else "q1"
+    shards = sorted((source / partition).glob("*.parquet"), key=order)
+    if is_pairs:
+        return shards  # validate_pqs has already checked both pair endpoints.
+    for shard in shards:
+        missing = set(COLUMNS) - set(pl.read_parquet_schema(shard))
+        if missing:
+            raise ValueError(
+                f"Joint-rescue PQS shard {shard} lacks molecule columns {sorted(missing)}. "
+                "Rebuild the native PQS with read coordinates and filter annotations, "
+                "or use --no-joint-rescue."
+            )
+    return shards
+
+
+def split_ids(ids):
+    """Stable 80/20 split by original numeric read ID, before copy expansion."""
+    with np.errstate(over="ignore"):
+        x = np.asarray(ids, dtype=np.uint64) + np.uint64(0x9E3779B97F4A7C15)
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        x ^= x >> np.uint64(31)
+    return x % np.uint64(5) == 0
+
+
+def mark_ids(seen, ids):
+    """Reject split molecules; a bounded bitmap avoids retaining all read IDs."""
+    ids = np.unique(np.asarray(ids, dtype=np.uint64))
+    if not len(ids):
+        return seen
+    if ids[-1] > 1_000_000_000:
+        raise ValueError("Joint-rescue read IDs exceed the bitmap limit; renumber native PQS IDs or use --no-joint-rescue")
+    size = int(ids[-1] // np.uint64(8)) + 1
+    if size > len(seen):
+        seen = np.pad(seen, (0, size-len(seen)))
+    offsets = (ids >> np.uint64(3)).astype(np.int64)
+    masks = (np.uint64(1) << (ids & np.uint64(7))).astype(np.uint8)
+    if np.any(seen[offsets] & masks):
+        raise ValueError("A read occurs in multiple PQS shards; joint rescue needs complete, globally unique molecules")
+    np.bitwise_or.at(seen, offsets, masks)
+    return seen
+
+
+def _previous_read_end(frame):
+    """Shift each read's prefix maximum; read groups must be contiguous."""
+    ends, ids = frame["read_end"], frame["read_idx"]
+    if (not frame.is_empty() and ends.dtype.is_integer() and ids.dtype.is_integer()
+            and not ends.null_count() and not ids.null_count() and ends.min() >= 0):
+        read_ids = ids.to_numpy()
+        first = np.empty(frame.height, dtype=bool)
+        first[0] = True
+        first[1:] = read_ids[1:] != read_ids[:-1]
+        codes = np.cumsum(first, dtype=np.uint64)
+        codes -= np.uint64(1)
+        bits = int(ends.max()).bit_length()
+        if bits <= 64 and int(codes[-1]) <= (2**64 - 1) >> bits:
+            # A later read's high bits exceed every earlier read's code.
+            # One global prefix maximum therefore resets at each boundary,
+            # while the low bits retain the exact within-read maximum.
+            codes <<= np.uint64(bits)
+            codes |= ends.to_numpy().astype(np.uint64, copy=False)
+            np.maximum.accumulate(codes, out=codes)
+            codes &= np.uint64((1 << bits) - 1)
+            previous = pl.Series("previous_end", codes).cast(ends.dtype).shift(1)
+            return previous.set(pl.Series(first), None)
+    # Preserve the original null, signed-coordinate and oversized-input behavior.
+    return frame.select(
+        pl.col("read_end").cum_max().shift(1).over("read_idx").alias("previous_end")).to_series()
+
+
+def clean(frame, timings=None):
+    with timing_step(timings, "quality_filter"):
+        frame = frame.filter((pl.col("mapping_quality") >= 1) & (pl.col("mapping_quality") < 255)
+                             & (pl.col("filter_reason") == "pass"))
+    with timing_step(timings, "alignment_deduplicate"):
+        frame = frame.unique(subset=["read_idx", "chrom", "start", "end", "read_start", "read_end"])
+    with timing_step(timings, "molecule_order_filter"):
+        counts = frame.group_by("read_idx").len().filter((pl.col("len") >= 2) & (pl.col("len") <= 50))
+        frame = frame.join(counts.select("read_idx"), on="read_idx", how="semi")
+    with timing_step(timings, "read_coordinate_sort"):
+        frame = frame.sort(["read_idx", "read_start", "read_end"])
+    with timing_step(timings, "overlap_window"):
+        frame = frame.with_columns(_previous_read_end(frame))
+    with timing_step(timings, "overlap_find_bad"):
+        bad = frame.filter(pl.col("previous_end")-pl.col("read_start").cast(pl.Int64) > 10).select("read_idx").unique()
+    with timing_step(timings, "overlap_exclude"):
+        return frame.join(bad, on="read_idx", how="anti").with_columns(pl.col("chrom").cast(pl.String)), bad.height
+
+
+def molecule_incidence(frame, contig_idx, sizes, mapping_df, timings=None):
+    """Reuse the Pore-C loader, retaining original IDs and binary membership."""
+    from .hypergraph import process_pore_c_table
+
+    with timing_step(timings, "joint_contig_aggregation"):
+        if not set(frame["chrom"].unique()) <= contig_idx.keys():
+            raise ValueError("Unknown source contig in joint-rescue PQS evidence")
+        nodes = process_pore_c_table(frame, contig_idx, sizes, min_order=1, max_order=50,
+                                    edge_length=None, mapping_df=mapping_df, dense_read_ids=False)
+    with timing_step(timings, "incidence_build"):
+        # Split by the original IDs, not the dense column indices needed by sparse H.
+        read_ids, columns = np.unique(nodes["read_idx"].to_numpy(), return_inverse=True)
+        H = csr_matrix((np.ones(nodes.height, dtype=np.float32),
+                        (nodes["chrom_idx"].to_numpy(), columns)),
+                       shape=(len(contig_idx), len(read_ids)))
+    return H, read_ids
+
+
+def _strict_upper_csr(counts):
+    """Extract col > row directly from CSR, preserving triu's canonical output."""
+    if not isinstance(counts, csr_matrix):
+        return triu(counts, k=1, format="csr")
+    if counts.nnz == 0:
+        return csr_matrix(counts.shape, dtype=counts.dtype)
+    row_counts = np.diff(counts.indptr)
+    rows = np.repeat(np.arange(counts.shape[0], dtype=counts.indices.dtype), row_counts)
+    keep = counts.indices > rows
+    nonempty = np.flatnonzero(row_counts)
+    indptr = np.zeros(counts.shape[0] + 1, dtype=counts.indptr.dtype)
+    # Skip empty rows: reduceat would otherwise count the next row's first item.
+    indptr[nonempty + 1] = np.add.reduceat(keep, counts.indptr[nonempty], dtype=indptr.dtype)
+    np.cumsum(indptr, out=indptr)
+    upper = csr_matrix((counts.data[keep], counts.indices[keep], indptr), shape=counts.shape)
+    # Match triu(..., format="csr") for unsorted indices and duplicate entries.
+    # Keep explicit zeros; weighting and batch accumulation happen afterwards.
+    upper.sum_duplicates()
+    return upper
+
+
+def project_molecules(H, timings=None):
+    """Use the unchanged clique kernel, applying joint weights in float64."""
+    with timing_step(timings, "projection_prepare"):
+        H = H.tocsc()
+        degrees = np.diff(H.indptr)
+        matrix = csr_matrix((H.shape[0], H.shape[0]), dtype=np.float64)
+        active_degrees = np.unique(degrees[degrees >= 2])
+    for degree in active_degrees:
+        with timing_step(timings, "projection_prepare"):
+            columns = np.flatnonzero(degrees == degree)
+        # The public kernel uses float32. Unit-weight counts are exact up to
+        # 2**24; batch larger inputs before applying 1/(d-1) in float64.
+        for start in range(0, len(columns), 2**24):
+            with timing_step(timings, "clique_expansion"):
+                counts = HyperGraph.clique_expansion_init(
+                    H[:, columns[start:start + 2**24]], min_weight=0, use_high_order=False)
+            with timing_step(timings, "projection_upper_triangle"):
+                upper = _strict_upper_csr(counts)
+            with timing_step(timings, "projection_cast_float64"):
+                upper = upper.astype(np.float64)
+            with timing_step(timings, "projection_weight"):
+                upper.data /= int(degree) - 1
+            with timing_step(timings, "projection_accumulate"):
+                matrix += upper
+    return matrix
+
+
+def load_conflicts(alleletable, similarity=.85):
+    conflicts = defaultdict(set)
+    if alleletable is None:
+        logger.warning("Joint rescue has no allele table; only identical-source copy conflicts are available")
+        return conflicts
+    with Path(alleletable).open() as stream:
+        for number, line in enumerate(stream, 1):
+            f = line.split()
+            if not f or f[0].startswith("#"):
+                continue
+            try:
+                a, b = f[2:4]
+                n1, n2, shared = map(int, f[4:7])
+                strong = float(f[7]) >= similarity and min(n1, n2) > 0 and shared/min(n1, n2) >= .5
+            except (ValueError, IndexError) as exc:
+                raise ValueError(f"Malformed allele2 record in {alleletable}, line {number}") from exc
+            if a != b and strong:
+                conflicts[a].add(b)
+                conflicts[b].add(a)
+    return conflicts
+
+
+def reassignment_windows(source, sizes, candidates, anchors, families, window_bp=10000):
+    """Count candidate-window contacts to fixed source anchors, before duplication.
+
+    Pore-C counts each (molecule, candidate window, anchor source) once. Filtering
+    and overlap checks use the complete molecule, including non-anchor alignments.
+    Hi-C counts each original pair once, with either endpoint as the candidate.
+    Native alignment midpoints are zero-based; pairs positions are one-based.
+    """
+    if window_bp < 1:
+        raise ValueError("Rescue reassignment window size must be positive")
+    candidates = sorted(set(candidates))
+    counts = {n: np.zeros(((sizes[n] + window_bp - 1) // window_bp, len(families)), dtype=float)
+              for n in candidates}
+    if not candidates or not anchors:
+        return counts
+    shards = validate_source(source, sizes)
+    metadata = source_metadata(source)
+    anchor_names = sorted(anchors)
+    family_index = {name: i for i, name in enumerate(families)}
+    candidate_lengths = pl.DataFrame({"node": candidates, "length": [sizes[n] for n in candidates]})
+
+    def accumulate(frame):
+        for node, position, anchor, amount in frame.iter_rows():
+            # Invalid coordinates cannot provide evidence for a source window.
+            if position is not None and 0 <= position < sizes[node]:
+                counts[node][int(position) // window_bp, family_index[anchors[anchor]]] += amount
+
+    for shard in shards:
+        lazy = pl.scan_parquet(shard)
+        if metadata["format"] == "pairs":
+            lazy = lazy.with_columns(pl.col("chrom1", "chrom2").cast(pl.String))
+            if metadata["is_with_mapq"]:
+                lazy = lazy.filter((pl.col("mapq") >= 1) & (pl.col("mapq") < 255))
+            rows = lazy.filter(
+                (pl.col("chrom1").is_in(candidates) & pl.col("chrom2").is_in(anchor_names))
+                | (pl.col("chrom2").is_in(candidates) & pl.col("chrom1").is_in(anchor_names))
+            ).filter(pl.col("chrom1") != pl.col("chrom2")).select(
+                "chrom1", "pos1", "chrom2", "pos2").collect()
+            for a, b in ((1, 2), (2, 1)):
+                endpoints = rows.filter(pl.col(f"chrom{a}").is_in(candidates)
+                                        & pl.col(f"chrom{b}").is_in(anchor_names)).select(
+                    pl.col(f"chrom{a}").alias("node"),
+                    (pl.col(f"pos{a}").cast(pl.Int64) - 1).alias("position"),
+                    pl.col(f"chrom{b}").alias("anchor"))
+                accumulate(endpoints.group_by("node", "position", "anchor").len())
+        else:
+            # Find candidate molecule IDs, then fetch ALL their alignments. Reading
+            # only candidate/anchor rows would conceal overlap and order violations.
+            ids = lazy.filter(pl.col("chrom").cast(pl.String).is_in(candidates)).select(
+                "read_idx").unique().collect().to_series()
+            if ids.is_empty():
+                continue
+            frame, _ = clean(lazy.filter(pl.col("read_idx").is_in(ids.to_list())).select(COLUMNS).collect())
+            candidate_rows = frame.filter(pl.col("chrom").is_in(candidates)).select(
+                "read_idx", pl.col("chrom").alias("node"),
+                ((pl.col("start").cast(pl.Int64) + pl.col("end").cast(pl.Int64)) // 2).alias("position"))
+            # Filter before deduplication: an out-of-range fragment in a terminal
+            # partial bin must not replace a valid fragment from the same molecule.
+            candidate_rows = candidate_rows.join(candidate_lengths, on="node").filter(
+                (pl.col("position") >= 0) & (pl.col("position") < pl.col("length")))
+            candidate_rows = candidate_rows.with_columns(
+                (pl.col("position") // window_bp).alias("window")).unique(
+                    subset=["read_idx", "node", "window"])
+            anchor_rows = frame.filter(pl.col("chrom").is_in(anchor_names)).select(
+                "read_idx", pl.col("chrom").alias("anchor")).unique()
+            contacts = candidate_rows.join(anchor_rows, on="read_idx").filter(
+                pl.col("node") != pl.col("anchor"))
+            accumulate(contacts.group_by("node", "position", "anchor").len())
+    return counts
+
+
+def load_cache(cache, source, sizes, shards):
+    cache, source = Path(cache), Path(source)
+    manifest = json.loads((cache / "manifest.json").read_text())
+    recipe = PAIRS_RECIPE if source_metadata(source)["format"] == "pairs" else RECIPE
+    if manifest.get("contact_recipe") != recipe:
+        # Read the already-audited v0 experiment cache without importing lab code.
+        scripts = {Path(p).name: value for p, value in manifest.get("scripts", {}).items()}
+        if (recipe != RECIPE
+                or scripts.get("contacts.py") != "6904944d49acfc63f9dbdc4308123824496a88916ca485ea1f12c29830b6a5c7"
+                or scripts.get("extract_contacts.py") != "0d59bff73e199752aa22a4b1f658b0a569c68aa667f90211596d0961b180376b"):
+            raise ValueError("Unrecognized joint-rescue contact recipe; rebuild the evidence cache")
+    if sha(source / "_metadata") != manifest["source_metadata_sha256"]:
+        raise ValueError("Joint-rescue cache was built from different PQS metadata")
+    records = manifest["pqs_shards"]
+    if len(records) != len(shards) or len({r.get("name", Path(r["path"]).name) for r in records}) != len(shards):
+        raise ValueError("Joint-rescue cache has a different set of PQS shards")
+    expected = {r.get("name", Path(r["path"]).name): r for r in records}
+    for path in shards:
+        old = expected.get(path.name)
+        if old is None or not Path(old["path"]).exists() or not path.samefile(old["path"]):
+            raise ValueError(f"Joint-rescue cache has a different source shard: {path}")
+        stat = path.stat()
+        if (stat.st_size, stat.st_mtime_ns) != (old["size"], old["mtime_ns"]):
+            raise ValueError(f"Joint-rescue source shard changed: {path}")
+    for name in OUTPUTS:
+        if sha(cache / name) != manifest["outputs"][name]:
+            raise ValueError(f"Joint-rescue evidence checksum mismatch: {cache / name}")
+    metadata = json.loads((cache / "metadata.json").read_text())
+    if set(metadata["nodes"]) != set(sizes):
+        raise ValueError("Joint-rescue cache and contig sizes have different source names")
+    if "contig_sizes" in metadata and metadata["contig_sizes"] != sizes:
+        raise ValueError("Joint-rescue cache has different source lengths")
+    matrices = {}
+    for split in ("fit", "heldout"):
+        upper = load_npz(cache / f"{split}_upper.npz")
+        if (upper.diagonal() != 0).any() or (upper - triu(upper)).nnz:
+            raise ValueError("Joint-rescue cache must store each contact once in the strict upper triangle")
+        matrices[split] = (upper + upper.T).tocsr()
+    return metadata, matrices, manifest
+
+
+class ContactCacheBuilder:
+    """Consume raw shards shared with HyperExtractor, before either set of filters.
+
+    Workers calculate independent shard contributions. Reduction stays in source
+    order so scheduling cannot change floating-point addition or read-ID checks.
+    Only reduced contributions, never whole input shards, wait for earlier jobs.
+    """
+
+    recipe = RECIPE
+
+    def __init__(self, destination, source, sizes, shards):
+        self.destination, self.source = Path(destination), Path(source)
+        self.destination.mkdir(parents=True, exist_ok=True)
+        self.sizes, self.shards = sizes, shards
+        self.names = sorted(sizes)
+        self.contig_idx = {name: i for i, name in enumerate(self.names)}
+        self.mapping_df = pl.DataFrame({"chrom": self.names, "chrom_idx": range(len(self.names))})
+        self.matrices = {s: csr_matrix((len(self.names), len(self.names)), dtype=float)
+                         for s in ("fit", "heldout")}
+        self.exposure = {s: np.zeros(len(self.names), dtype=np.int64) for s in self.matrices}
+        self.stamps = [dict(path=str(p.resolve()), name=p.name, size=p.stat().st_size,
+                           mtime_ns=p.stat().st_mtime_ns) for p in shards]
+        self.positions = {p.absolute(): i for i, p in enumerate(shards)}
+        self.metadata_hash = sha(self.source / "_metadata")
+        self.seen, self.stats = np.zeros(0, dtype=np.uint8), Counter()
+        self.pending, self.processed = {}, set()
+        self.next_index = 0
+        self.lock = Lock()
+        self.timings = RescueTimings() if os.environ.get("CPHASING_RESCUE_TIMING") == "1" else None
+
+    def read_shard(self, path, *, columns=COLUMNS):
+        index = self.positions.get(Path(path).absolute())
+        if index is None:
+            # e.g. rescue -q 0 uses q0; joint evidence must still use q1.
+            with timing_step(self.timings, "parquet_read"):
+                return pl.read_parquet(path, columns=columns)
+        with timing_step(self.timings, "parquet_read"):
+            frame = pl.read_parquet(path, columns=list(dict.fromkeys([*COLUMNS, *columns])))
+        with timing_step(self.timings, "molecule_ids_and_exposure"):
+            ids = frame["read_idx"].unique().to_numpy()
+        cleaned, rejected = clean(frame, self.timings)
+        H, read_ids = molecule_incidence(cleaned, self.contig_idx, self.sizes, self.mapping_df, self.timings)
+        with timing_step(self.timings, "molecule_ids_and_exposure"):
+            heldout = split_ids(read_ids)
+            degrees = H.getnnz(axis=0).astype(np.int64)
+            observations = int((degrees * (degrees - 1) // 2).sum())
+        contributions = {}
+        for split, held in (("fit", False), ("heldout", True)):
+            with timing_step(self.timings, "molecule_ids_and_exposure"):
+                split_H = H[:, heldout == held]
+                counts = split_H.getnnz(axis=1)
+                indices = np.flatnonzero(counts)
+            matrix = project_molecules(split_H, self.timings)
+            contributions[split] = (indices, counts[indices], matrix)
+        self.reduce_shard(path, index, ids, dict(source_molecules=len(ids), overlap_rejections=rejected,
+                                               undirected_observations=observations), contributions)
+        return frame.select(columns)
+
+    def reduce_shard(self, path, index, ids, statistics, contributions):
+        """Publish a shard in source order; only Pore-C needs cross-shard ID checks."""
+        stat, stamp = Path(path).stat(), self.stamps[index]
+        if (stat.st_size, stat.st_mtime_ns) != (stamp["size"], stamp["mtime_ns"]):
+            raise ValueError(f"PQS changed while building joint-rescue evidence: {path}")
+        wait_started = self.timings.start() if self.timings is not None else None
+        with self.lock:
+            if self.timings is not None:
+                self.timings.record("reduction_lock_wait", wait_started)
+                reduce_started = self.timings.start()
+            if index in self.processed:
+                raise ValueError(f"Joint-rescue source shard was read twice: {path}")
+            self.processed.add(index)
+            self.pending[index] = (ids, statistics, contributions)
+            while self.next_index in self.pending:
+                raw_ids, statistics, contributions = self.pending.pop(self.next_index)
+                if raw_ids is not None:
+                    self.seen = mark_ids(self.seen, raw_ids)
+                self.stats.update(statistics)
+                for split, (indices, counts, matrix) in contributions.items():
+                    self.exposure[split][indices] += counts
+                    self.matrices[split] += matrix
+                self.next_index += 1
+                if self.next_index % 25 == 0 or self.next_index == len(self.shards):
+                    logger.debug("Joint-rescue contacts: %d/%d shards", self.next_index, len(self.shards))
+            if self.timings is not None:
+                self.timings.record("shard_reduce", reduce_started)
+
+    def finish(self):
+        for index, path in enumerate(self.shards):
+            if index not in self.processed:
+                self.read_shard(path)
+        if sha(self.source / "_metadata") != self.metadata_hash:
+            raise ValueError("PQS metadata changed while building joint-rescue evidence")
+        for split, matrix in self.matrices.items():
+            save_npz(self.destination / f"{split}_upper.npz", matrix)
+        metadata = dict(nodes=self.names, contig_sizes=self.sizes,
+                        exposure={s: v.tolist() for s, v in self.exposure.items()})
+        (self.destination / "metadata.json").write_text(json.dumps(metadata)+"\n")
+        manifest = dict(contact_recipe=self.recipe, source_metadata_sha256=self.metadata_hash,
+                        pqs_shards=self.stamps, statistics=dict(self.stats),
+                        outputs={name: sha(self.destination / name) for name in OUTPUTS})
+        (self.destination / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
+
+
+class PairContactCacheBuilder(ContactCacheBuilder):
+    """Each Hi-C row is one contact, independent of optional/legacy read IDs.
+
+    The split hashes its ordinal in numerically ordered source shards, before
+    filtering. Cache validation binds those ordinals to the original shards.
+    """
+
+    recipe = PAIRS_RECIPE
+
+    def __init__(self, destination, source, sizes, shards):
+        import pyarrow.parquet as pq
+
+        super().__init__(destination, source, sizes, shards)
+        self.with_mapq = source_metadata(source)["is_with_mapq"]
+        self.columns = ["chrom1", "chrom2"] + (["mapq"] if self.with_mapq else [])
+        rows = [pq.read_metadata(path).num_rows for path in shards]
+        self.offsets = np.cumsum([0, *rows], dtype=np.uint64)
+
+    def read_shard(self, path, *, columns=None):
+        columns = self.columns if columns is None else columns
+        index = self.positions.get(Path(path).absolute())
+        if index is None:
+            with timing_step(self.timings, "parquet_read"):
+                return pl.read_parquet(path, columns=columns)
+        with timing_step(self.timings, "parquet_read"):
+            frame = pl.read_parquet(path, columns=list(dict.fromkeys([*self.columns, *columns])))
+        with timing_step(self.timings, "pair_filter_and_incidence"):
+            cleaned = frame.with_row_index("_pair_row")
+            if self.with_mapq:
+                cleaned = cleaned.filter((pl.col("mapq") >= 1) & (pl.col("mapq") < 255))
+            endpoints = []
+            for name in ("chrom1", "chrom2"):
+                values = cleaned[name].cast(pl.String).replace_strict(self.contig_idx, default=None)
+                if values.null_count():
+                    raise ValueError("Unknown source contig in joint-rescue Hi-C evidence")
+                endpoints.append(values.to_numpy().astype(np.int64, copy=False))
+            a, b = endpoints
+            cols = np.arange(len(cleaned))
+            distinct = a != b
+            rows = np.concatenate((a, b[distinct]))
+            cols = np.concatenate((cols, cols[distinct]))
+            H = csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)),
+                           shape=(len(self.names), len(cleaned)))
+            ids = cleaned["_pair_row"].to_numpy().astype(np.uint64) + self.offsets[index]
+            heldout = split_ids(ids)
+        contributions = {}
+        for split, held in (("fit", False), ("heldout", True)):
+            with timing_step(self.timings, "molecule_ids_and_exposure"):
+                split_H = H[:, heldout == held]
+                counts = split_H.getnnz(axis=1)
+                indices = np.flatnonzero(counts)
+            contributions[split] = (indices, counts[indices], project_molecules(split_H, self.timings))
+        self.reduce_shard(path, index, None,
+                          dict(source_pairs=len(frame), retained_pairs=len(cleaned),
+                               undirected_observations=int(distinct.sum())), contributions)
+        return frame.select(columns)
+
+
+def contact_builder(source):
+    return PairContactCacheBuilder if source_metadata(source)["format"] == "pairs" else ContactCacheBuilder
+
+
+def build_cache(destination, source, sizes, shards):
+    builder = contact_builder(source)(destination, source, sizes, shards)
+    started = perf_counter()
+    builder.finish()
+    if builder.timings is not None:
+        builder.timings.write(Path(destination).parent / "rescue_timing.json",
+                              mode="evidence_only", evidence_build_wall_seconds=perf_counter()-started,
+                              pqs_shards=len(shards))
+
+
+def prepare_evidence_and_hypergraph(source, sizes, alleletable, output_dir,
+                                   contig_idx, min_quality=1, threads=1, cache=None):
+    """Build the rescue graph and joint evidence with one read per shared shard."""
+    from .hypergraph import Extractor, HyperExtractor
+
+    destination = Path(output_dir)
+    evidence_path = Path(cache) if cache else destination / "evidence"
+    builder = None
+    if cache or (evidence_path / "manifest.json").exists():
+        # Validate a supplied cache before doing any expensive graph work.
+        evidence = prepare_evidence(source, sizes, alleletable, output_dir, cache=cache)
+    else:
+        shards = validate_source(source, sizes)
+        builder = contact_builder(source)(evidence_path, source, sizes, shards)
+        logger.info("Building rescue hypergraph and joint contacts from shared PQS reads (%d workers)", threads)
+    started = perf_counter()
+    if source_metadata(source)["format"] == "pairs":
+        extractor = Extractor(source, contig_idx, sizes, min_quality=min_quality, threads=threads,
+                              pairs_shard_reader=builder.read_shard if builder else None)
+    else:
+        extractor = HyperExtractor(source, contig_idx, sizes, min_quality=min_quality, threads=threads,
+                                   concat_shard_reader=builder.read_shard if builder else None,
+                                   concat_shard_timings=builder.timings if builder else None)
+    graph_wall = perf_counter()-started
+    if builder is not None:
+        with timing_step(builder.timings, "evidence_finish"):
+            builder.finish()
+        with timing_step(builder.timings, "evidence_load"):
+            evidence = prepare_evidence(source, sizes, alleletable, output_dir)
+        if builder.timings is not None:
+            builder.timings.write(destination / "rescue_timing.json", mode="shared_build", threads=threads,
+                                  pqs_shards=len(builder.shards), hypergraph_wall_seconds=graph_wall,
+                                  shared_build_wall_seconds=perf_counter()-started)
+    return evidence, extractor.edges
+
+
+def prepare_evidence(source, sizes, alleletable, output_dir, cache=None):
+    shards = validate_source(source, sizes)
+    destination = Path(output_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    evidence_path = Path(cache) if cache else destination / "evidence"
+    if not (evidence_path / "manifest.json").exists():
+        if cache:
+            raise ValueError(f"Missing joint-rescue evidence manifest in {cache}")
+        build_cache(evidence_path, source, sizes, shards)
+    try:
+        metadata, matrices, manifest = load_cache(evidence_path, source, sizes, shards)
+    except (ValueError, KeyError, OSError) as exc:
+        raise ValueError(f"Invalid joint-rescue evidence cache {evidence_path}: {exc}. Use a fresh output/cache directory.") from exc
+    evidence = ContactEvidence(metadata["nodes"], sizes, matrices, metadata["exposure"], load_conflicts(alleletable))
+    (destination / "evidence_source.json").write_text(json.dumps(dict(
+        source=str(Path(source).resolve()), cache=str(evidence_path.resolve()),
+        manifest_sha256=sha(evidence_path / "manifest.json"), outputs=manifest["outputs"],
+        allele_table_sha256=sha(alleletable) if alleletable else None), indent=2)+"\n")
+    return evidence
+
+
+# Correct existing chromosome-family assignments before collapsed-copy rescue.
+#
+# All scores use original source molecules and fixed, well-supported anchors.
+# The fit and heldout splits both participate in selection, not a truth-set test.
+
+POLICY = "anchors-windows-best-single-v1"
+SPLITS = ("fit", "heldout")
+
+
+@dataclass(frozen=True)
+class ReassignmentParameters:
+    anchor_ratio: float = 3.0
+    anchor_support: float = 50.0
+    candidate_ratio: float = 3.0
+    fit_support: float = 25.0
+    heldout_ratio: float = 3.0
+    heldout_support: float = 5.0
+    fit_neighbors: float = 5.0
+    heldout_neighbors: float = 3.0
+    max_neighbor_fraction: float = 0.5
+    window_bp: int = 10000
+    window_contacts: float = 20.0
+    window_ratio: float = 2.0
+    window_agreement: float = 0.8
+    min_windows: int = 3
+    phase_ratio: float = 3.0
+    phase_fit_support: float = 10.0
+    phase_heldout_support: float = 2.0
+
+
+def _memberships(groups):
+    result = defaultdict(list)
+    for group, nodes in groups.items():
+        for node in nodes:
+            result[node].append(group)
+    return result
+
+
+def _ratio(best, runner):
+    return float(best / max(float(runner), 1e-12))
+
+
+def _best(scores):
+    order = np.argsort(-scores, kind="stable")
+    best = int(order[0])
+    return best, _ratio(scores[best], scores[order[1]]) if len(order) > 1 else 0.0
+
+
+def _scores(evidence, membership):
+    raw, normalized, opportunity = {}, {}, {}
+    for split in SPLITS:
+        matrix = evidence.matrices[split]
+        # Even synthetic/legacy caches with a diagonal cannot self-anchor a source.
+        counts = (matrix @ membership).toarray()
+        counts -= matrix.diagonal()[:, None] * membership.toarray()
+        counts = np.maximum(counts, 0)
+        exposure = np.asarray(membership.T @ evidence.raw_exposure[split]).ravel()
+        positive = exposure[exposure > 0]
+        scale = exposure / np.median(positive) if positive.size else exposure
+        raw[split] = counts
+        normalized[split] = np.divide(counts, scale, out=np.zeros_like(counts), where=scale > 0)
+        opportunity[split] = exposure
+    return raw, normalized, opportunity
+
+
+def _matrix(evidence, columns, assignments):
+    index = {name: i for i, name in enumerate(columns)}
+    rows, cols, weights = [], [], []
+    for node, targets in assignments.items():
+        for target in targets:
+            rows.append(evidence.index[node])
+            cols.append(index[target])
+            weights.append(1.0 / len(targets))
+    return csr_matrix((weights, (rows, cols)), shape=(len(evidence.names), len(columns)))
+
+
+def _neighbors(evidence, node, anchors, split):
+    values = evidence.contact([node], [n for n in anchors if n != node], split).ravel()
+    total = float(values.sum())
+    effective = total * total / float(values @ values) if total else 0.0
+    maximum = float(values.max()) / total if total else 1.0
+    return effective, maximum
+
+
+def window_support(counts, opportunity, target, params):
+    """Reject insufficient coverage, mixed windows and adjacent alternative runs."""
+    counts = np.asarray(counts, float)
+    positive = opportunity[opportunity > 0]
+    scale = opportunity / np.median(positive) if positive.size else opportunity
+    normalized = np.divide(counts, scale, out=np.zeros_like(counts), where=scale > 0)
+    rows, informative, supported, previous, alternative_run = [], 0, 0, None, False
+    for i, (raw, scores) in enumerate(zip(counts, normalized)):
+        best, ratio = _best(scores)
+        enough = raw.sum() >= params.window_contacts
+        confident = enough and ratio >= params.window_ratio
+        informative += int(enough)
+        supported += int(confident and best == target)
+        alternative = best if confident and best != target else None
+        alternative_run |= alternative is not None and alternative == previous
+        previous = alternative  # Empty/uninformative windows interrupt a run.
+        rows.append(dict(window=i, contacts=float(raw.sum()), best_family_index=best,
+                         ratio=ratio, informative=enough, confident=confident))
+    agreement = supported / informative if informative else 0.0
+    reason = ("too_few_windows" if informative < params.min_windows else
+              "alternative_window_run" if alternative_run else
+              "inconsistent_windows" if agreement < params.window_agreement else "")
+    return reason, dict(informative_windows=informative, supported_windows=supported,
+                        window_agreement=agreement), rows
+
+
+def choose_targets(options, existing_copies, copy_budget, params):
+    """Prefer a supported copy set; otherwise keep one best-supported placement."""
+    allowed = [row for row in options if not row["allelic_conflict"] and row["has_exposure"]]
+    rankings = {s: sorted(allowed, key=lambda r: (-r[f"{s}_normalized"], r["group"]))
+                for s in SPLITS}
+    def eligible(row):
+        return (row["fit_raw"] >= params.phase_fit_support
+                and row["heldout_raw"] >= params.phase_heldout_support
+                and all(np.isfinite(row[f"{s}_normalized"])
+                        and row[f"{s}_normalized"] > 0 for s in SPLITS))
+
+    for count in range(existing_copies, min(copy_budget, len(allowed)) + 1):
+        selected = {row["group"] for row in rankings["fit"][:count]}
+        if selected != {row["group"] for row in rankings["heldout"][:count]}:
+            continue
+        chosen = [row for row in allowed if row["group"] in selected]
+        if not all(eligible(row) for row in chosen):
+            continue
+        # Forbidden groups still compete: an allele veto is not supporting evidence.
+        if all(_ratio(min(row[f"{s}_normalized"] for row in chosen),
+                      max((row[f"{s}_normalized"] for row in options
+                           if row["group"] not in selected), default=0)) >= params.phase_ratio
+               for s in SPLITS):
+            return sorted(selected), "supported_copy_set"
+    if existing_copies == 1 and copy_budget >= 1:
+        candidates = [row for row in allowed if eligible(row)]
+        if candidates:
+            winner = min(candidates, key=lambda row: (
+                -sum(row[f"{s}_normalized"] for s in SPLITS), row["group"]))
+            return [winner["group"]], "provisional_best_single"
+    return [], "unresolved_haplotype"
+
+
+@dataclass
+class ReassignmentResult:
+    groups: dict
+    fixed_assignments: dict
+    original_inventory: Counter
+    output_dir: Path
+    summary: dict
+
+    def verify_final(self, groups):
+        memberships = _memberships(groups)
+        lost = [n for n, count in self.original_inventory.items() if len(memberships[n]) < count]
+        changed = [n for n, targets in self.fixed_assignments.items()
+                   if set(memberships[n]) != set(targets)]
+        if lost or changed:
+            raise RuntimeError("Collapsed rescue changed protected assignments or lost input copies: "
+                               + ", ".join((lost + changed)[:10]))
+        self.summary["final_assignments_verified"] = True
+        write_table(self.output_dir / "final_placements.tsv", [
+            dict(contig=n, groups=",".join(memberships[n])) for n in sorted(self.fixed_assignments)
+        ], ["contig", "groups"])
+        (self.output_dir / "summary.json").write_text(json.dumps(self.summary, indent=2) + "\n")
+
+
+def reassign_placements(groups, evidence, copy_numbers, source, output_dir,
+                        params=None, window_loader=None):
+    """Move only whole, consistently supported sources; never split or delete them."""
+    params = params or ReassignmentParameters()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result_groups = {g: list(nodes) for g, nodes in groups.items()}
+    memberships = _memberships(groups)
+    families = sorted({family(g) for g in groups})
+    family_index = {f: i for i, f in enumerate(families)}
+    summary = dict(policy=POLICY, parameters=asdict(params), source=str(Path(source).resolve()),
+                   anchors=0, candidates=0, corrected_sources=0, provisional_sources=0,
+                   evidence_use="fit_and_heldout_both_used_for_selection",
+                   preservation_reference="corrected.clusters.txt", final_assignments_verified=False)
+    result = ReassignmentResult(result_groups, {}, Counter({n: len(gs) for n, gs in memberships.items()}),
+                                output_dir, summary)
+    decisions, anchor_rows, phase_rows, window_rows = [], [], [], []
+
+    def save():
+        write_clusters(output_dir / "input.clusters.txt", groups)
+        write_clusters(output_dir / "corrected.clusters.txt", result.groups)
+        for name, rows, fields in (("decisions", decisions, ["contig", "status", "reason"]),
+                                   ("anchors", anchor_rows, ["contig", "family"]),
+                                   ("haplotype_options", phase_rows, ["contig", "group"]),
+                                   ("window_contacts", window_rows, ["contig", "window"])):
+            write_table(output_dir / f"{name}.tsv", rows, fields)
+        summary["corrected_sources"] = len(result.fixed_assignments)
+        summary["provisional_sources"] = sum(r.get("confidence") == "provisional_best_single" for r in decisions)
+        (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        logger.info("Rescue reassignment: %d anchors, %d candidates, %d corrected (%d provisional).",
+                    summary["anchors"], summary["candidates"], summary["corrected_sources"],
+                    summary["provisional_sources"])
+        return result
+
+    if len(families) < 2:
+        summary["skipped_reason"] = "single_chromosome_family"
+        return save()
+    validate_groups(groups, evidence.sizes)
+    missing = set(memberships) - evidence.index.keys()
+    if missing:
+        raise ValueError(f"Rescue reassignment lacks source evidence for {min(missing)}")
+    owners = {}
+    for n, targets in memberships.items():
+        source_families = {family(g) for g in targets}
+        if len(source_families) == 1:
+            owners[n] = next(iter(source_families))
+    for n in sorted(set(memberships) - owners.keys()):
+        decisions.append(dict(contig=n, status="kept", reason="existing_cross_family_copies"))
+    initial = _matrix(evidence, families, {n: [f] for n, f in owners.items()})
+    raw, scores, _ = _scores(evidence, initial)
+    anchors = {}
+    for n, owner in owners.items():
+        i = evidence.index[n]
+        best, ratio = _best(scores["fit"][i])
+        if families[best] == owner and ratio >= params.anchor_ratio and raw["fit"][i, best] >= params.anchor_support:
+            anchors[n] = owner
+            anchor_rows.append(dict(contig=n, family=owner, fit_ratio=ratio,
+                                    fit_support=float(raw["fit"][i, best])))
+    summary["anchors"] = len(anchors)
+    anchor_matrix = _matrix(evidence, families, {n: [f] for n, f in anchors.items()})
+    raw, scores, opportunity = _scores(evidence, anchor_matrix)
+    if any(np.any(opportunity[s] <= 0) for s in SPLITS):
+        summary["skipped_reason"] = "insufficient_family_anchors"
+        return save()
+    by_family = {f: [n for n, owner in anchors.items() if owner == f] for f in families}
+    candidates = []
+    for n in sorted(owners.keys() - anchors.keys()):
+        i = evidence.index[n]
+        target, ratio = _best(scores["fit"][i])
+        if families[target] == owners[n] or ratio < params.candidate_ratio or raw["fit"][i, target] < params.fit_support:
+            continue
+        row = dict(contig=n, old_groups=",".join(memberships[n]), target_family=families[target],
+                   fit_ratio=ratio, fit_support=float(raw["fit"][i, target]), status="kept", reason="")
+        held_target, held_ratio = _best(scores["heldout"][i])
+        row.update(heldout_ratio=held_ratio, heldout_support=float(raw["heldout"][i, target]))
+        if held_target != target or held_ratio < params.heldout_ratio or raw["heldout"][i, target] < params.heldout_support:
+            row["reason"] = "inconsistent_contact_splits"
+        for split, threshold in (("fit", params.fit_neighbors), ("heldout", params.heldout_neighbors)):
+            effective, maximum = _neighbors(evidence, n, by_family[families[target]], split)
+            row[f"{split}_effective_neighbors"] = effective
+            row[f"{split}_max_neighbor_fraction"] = maximum
+            if not row["reason"] and (effective < threshold or maximum > params.max_neighbor_fraction):
+                row["reason"] = "concentrated_neighbor_support"
+        decisions.append(row)
+        if not row["reason"]:
+            candidates.append(row)
+    summary["candidates"] = sum("target_family" in r for r in decisions)
+    if not candidates:
+        return save()
+    if window_loader is None:
+        window_loader = reassignment_windows
+    windows = window_loader(source, evidence.sizes, [r["contig"] for r in candidates],
+                            anchors, families, window_bp=params.window_bp)
+    group_names = sorted(groups)
+    phase_membership = _matrix(evidence, group_names, {n: memberships[n] for n in anchors})
+    phase_raw, phase_scores, phase_opportunity = _scores(evidence, phase_membership)
+    group_index = {g: i for i, g in enumerate(group_names)}
+    # Freeze all anchor scores, but update conflict membership after each move.
+    for row in sorted(candidates, key=lambda r: (-r["fit_ratio"], -r["fit_support"], r["contig"])):
+        n, target = row["contig"], family_index[row["target_family"]]
+        reason, metrics, detail = window_support(windows[n], opportunity["fit"] + opportunity["heldout"], target, params)
+        row.update(metrics)
+        for detail_row in detail:
+            best = detail_row.pop("best_family_index")
+            window_rows.append(dict(contig=n, best_family=families[best], **detail_row))
+        if reason:
+            row["reason"] = reason
+            continue
+        options = []
+        for g in group_names:
+            if family(g) != row["target_family"]:
+                continue
+            j, i = group_index[g], evidence.index[n]
+            option = dict(contig=n, group=g,
+                          allelic_conflict=bool(set(result.groups[g]) & evidence.conflicts.get(n, set())),
+                          has_exposure=all(phase_opportunity[s][j] > 0 for s in SPLITS))
+            for split in SPLITS:
+                option[f"{split}_raw"] = float(phase_raw[split][i, j])
+                option[f"{split}_normalized"] = float(phase_scores[split][i, j])
+            options.append(option)
+        phase_rows.extend(options)
+        cn = copy_numbers.get(n, 1)
+        if not np.isfinite(cn) or cn < 1:
+            cn = 1
+        budget = max(len(memberships[n]), int(round(cn)))
+        targets, confidence = choose_targets(options, len(memberships[n]), budget, params)
+        row.update(copy_budget=budget, confidence=confidence)
+        if not targets:
+            row["reason"] = confidence
+            continue
+        for g in memberships[n]:
+            result.groups[g].remove(n)
+        for g in targets:
+            result.groups[g].append(n)
+        result.fixed_assignments[n] = targets
+        row.update(status="corrected", reason="", new_groups=",".join(targets))
+    return save()
+
+
 class CollapsedRescue:
     """
     Rescue the collapsed contigs into a group
@@ -462,7 +2007,8 @@ class CollapsedRescue:
                     collapsed_contigs, allelic_similarity: float=.85,
                     min_contacts=5, min_cis_weight=20, min_weight=2,
                     only_unplaced_rescue=False, threads=10,
-                    disable_conflict_check=True, joint_evidence=None, joint_max_groups=0):
+                    disable_conflict_check=True, joint_evidence=None, joint_max_groups=0,
+                    fixed_assignments=None):
         
         self.HG = HG 
         self.clustertable = clustertable
@@ -485,11 +2031,17 @@ class CollapsedRescue:
         self.disable_conflict_check = disable_conflict_check
         self.joint_evidence = joint_evidence
         self.joint_max_groups = joint_max_groups
+        self.fixed_assignments = fixed_assignments or {}
+        self.fixed_members = defaultdict(set)
+        for contig, targets in self.fixed_assignments.items():
+            for group in targets:
+                self.fixed_members[group].add(contig)
 
         self.log_dir = "logs"
         Path(self.log_dir).mkdir(exist_ok=True)
 
         self.hap_groups = OrderedDict()
+        self.hap_group_names = OrderedDict()
         for group_name, contigs in self.clustertable.data.items():
             if "g" in group_name and group_name.rsplit("g", 1)[-1].isdigit():
                 hap = group_name.rsplit("g", 1)[0]
@@ -497,7 +2049,9 @@ class CollapsedRescue:
                 hap = group_name
             if hap not in self.hap_groups:
                 self.hap_groups[hap] = []
+                self.hap_group_names[hap] = []
             self.hap_groups[hap].append(contigs)
+            self.hap_group_names[hap].append(group_name)
 
         self.H = HG.incidence_matrix(min_contacts=self.min_contacts)
         
@@ -513,6 +2067,12 @@ class CollapsedRescue:
         idx_to_vertices = dict(zip(range(len(self.vertices)), self.vertices))
         
         return idx_to_vertices
+
+    def _conflicts_with_fixed(self, contig, group):
+        if not self.fixed_members or self.joint_evidence is None:
+            return False
+        return bool(self.fixed_members.get(group, set())
+                    & self.joint_evidence.conflicts.get(contig, set()))
 
     @staticmethod
     def _rescue(A, ):
@@ -751,7 +2311,7 @@ class CollapsedRescue:
     @staticmethod
     def _run_single_kprune_static(hap_group, groups, vertices_idx, idx_to_vertices, min_weight, 
                                   alleletable_data, threads, sub_H, all_collapsed, kprune_workdir_str, log_dir):
-        group_contigs = list_flatten(groups)
+        group_contigs = list(dict.fromkeys(list_flatten(groups)))
         involved_contigs = [c for c in group_contigs if c in vertices_idx]
         if len(involved_contigs) < 2:
             return None
@@ -846,7 +2406,7 @@ class CollapsedRescue:
                         full_alleletable_data[2].isin(set(list_flatten(groups)))
                     ].copy(),
                     kprune_threads, 
-                    extract_incidence_matrix2(self.H, [vertices_idx[c] for c in list_flatten(groups) if c in vertices_idx])[0], 
+                    extract_incidence_matrix2(self.H, [vertices_idx[c] for c in dict.fromkeys(list_flatten(groups)) if c in vertices_idx])[0],
                     all_collapsed, 
                     str(kprune_workdir), 
                     self.log_dir
@@ -1020,7 +2580,7 @@ class CollapsedRescue:
         group_to_idx = {}
         for hap_group, groups in self.hap_groups.items():
             for i, g_contigs in enumerate(groups):
-                g_name = f"{hap_group}g{i+1}"
+                g_name = self.hap_group_names[hap_group][i]
                 group_to_idx[g_name] = [sub_old2new[vertices_idx[c]] for c in g_contigs if c in vertices_idx]
 
         allele_db = defaultdict(dict)
@@ -1045,12 +2605,13 @@ class CollapsedRescue:
                 for hap_group, groups in self.hap_groups.items():
                     hg_idx_new = []
                     for i in range(len(groups)):
-                        g_name = f"{hap_group}g{i+1}"
+                        g_name = self.hap_group_names[hap_group][i]
                         if g_name in group_to_idx:
                             hg_idx_new.extend(group_to_idx[g_name])
                             
                     if not hg_idx_new:
                         continue
+                    hg_idx_new = list(dict.fromkeys(hg_idx_new))
                         
                     interactions = sub_raw_A[u_idx_new, hg_idx_new]
                     if hasattr(interactions, "toarray"):
@@ -1083,7 +2644,9 @@ class CollapsedRescue:
                 
                 groups = self.hap_groups[best_hap_group]
                 for i in range(len(groups)):
-                    g_name = f"{best_hap_group}g{i+1}"
+                    g_name = self.hap_group_names[best_hap_group][i]
+                    if self._conflicts_with_fixed(u_contig, g_name):
+                        continue
                     g_idx_new = group_to_idx.get(g_name)
                     if not g_idx_new:
                         continue
@@ -1110,7 +2673,7 @@ class CollapsedRescue:
                 
                 if best_sub_idx is not None and best_sub_score > 0.01:
                     self.hap_groups[best_hap_group][best_sub_idx].append(u_contig)
-                    best_g_name = f"{best_hap_group}g{best_sub_idx+1}"
+                    best_g_name = self.hap_group_names[best_hap_group][best_sub_idx]
                     group_to_idx[best_g_name].append(u_idx_new)
                     logger.debug(f"Pre-rescued unplaced {u_contig} to {best_g_name} (HG Score: {best_hg_score:.2f}, Sub Score: {best_sub_score:.2f})")
                 # elif best_hg_score > 0.01:
@@ -1138,18 +2701,19 @@ class CollapsedRescue:
 
         
         new_cluster_data = {}
-        is_unphased = len(self.hap_groups) > 0 and all(len(g) == 1 for g in self.hap_groups.values())
+        copy_inventory = Counter(c for gs in self.hap_groups.values() for g in gs for c in g)
+        is_unphased = all(names == [hap] for hap, names in self.hap_group_names.items())
         if is_unphased:
             groups_list = []
             original_names = []
             for hg, gs in self.hap_groups.items():
                 groups_list.append(gs[0])
-                original_names.append(hg)
+                original_names.append(self.hap_group_names[hg][0])
             working_hap_groups = {"_GLOBAL_": groups_list}
             global_name_map = {"_GLOBAL_": original_names}
         else:
             working_hap_groups = self.hap_groups
-            global_name_map = None
+            global_name_map = self.hap_group_names
 
         for k, hap_group in enumerate(working_hap_groups):
             groups = working_hap_groups[hap_group]
@@ -1162,7 +2726,8 @@ class CollapsedRescue:
                     new_cluster_data[g_name] = g_contigs
                 continue
 
-            contigs = list_flatten(groups)
+            # One graph vertex per source, even when it has several placed copies.
+            contigs = list(dict.fromkeys(list_flatten(groups)))
 
             contigs_idx = list(
                 filter(lambda x: x is not None, map(vertices_idx.get, contigs))
@@ -1240,6 +2805,9 @@ class CollapsedRescue:
             if not self.only_unplaced_rescue:
 
                 for j in sub_collapsed_contigs_idx_new:
+                    j_name = idx_to_vertices[contigs_idx[j]]
+                    if j_name in self.fixed_assignments:
+                        continue
                     group_scores = []
                     for i in range(len(groups_new_idx)):
                         if len(groups_new_idx[i]) > 0:
@@ -1272,7 +2840,8 @@ class CollapsedRescue:
                         continue
 
                     cn = int(round(sub_collapsed_contigs_cn_dict[j]))
-                    if cn < 2:
+                    remaining_copies = cn - copy_inventory[j_name]
+                    if remaining_copies <= 0:
                         continue
 
                     candidates = []
@@ -1281,6 +2850,8 @@ class CollapsedRescue:
                         # Preserve existing placements; the best-scoring group
                         # is still eligible if it does not already have a copy.
                         if j in groups_new_idx[idx]:
+                            continue
+                        if self._conflicts_with_fixed(j_name, global_name_map[hap_group][idx]):
                             continue
                         if s > 0.01:
                             candidates.append((idx, s))
@@ -1302,7 +2873,7 @@ class CollapsedRescue:
                             f"contig {contig_name} (Score: {score:.2f}, "
                             f"Primary: {primary_score:.2f})"
                         )
-                        if rescued_count >= (cn - 1):
+                        if rescued_count >= remaining_copies:
                             break
 
                         if score < (primary_score * 0.025):
@@ -1346,8 +2917,9 @@ class CollapsedRescue:
                                 f"Rescued {idx_to_vertices[contigs_idx[j]]} to group {candidate_idx} (Score: {score:.2f})"
                             )
                             rescued_count += 1
+                            copy_inventory[j_name] += 1
                     
-                    if rescued_count < (cn - 1) and conflicted_candidates:
+                    if rescued_count < remaining_copies and conflicted_candidates:
                         def get_overlap(c_idx):
                             overlap = 0.0
                             conflict_members = set(groups_new_idx[c_idx]).intersection(j_alleles.keys())
@@ -1361,7 +2933,7 @@ class CollapsedRescue:
                         conflicted_candidates.sort(key=lambda x: (get_overlap(x[0]), -x[1]))
 
                         for candidate_idx, score in conflicted_candidates:
-                            if rescued_count >= (cn - 1):
+                            if rescued_count >= remaining_copies:
                                 break
                             
                             if j not in groups_new_idx[candidate_idx]:
@@ -1370,6 +2942,7 @@ class CollapsedRescue:
                                     f"[Fallback] Rescued {j_name} to group {candidate_idx} bypassing conflicts (Score: {score:.2f})"
                                 )
                                 rescued_count += 1
+                                copy_inventory[j_name] += 1
 
                     # while rescued_count < (cn - 1):
                     #         groups_new_idx.append([j])
@@ -1398,12 +2971,19 @@ class CollapsedRescue:
 
 
         if self.joint_evidence is not None:
-            from .collapse_joint import apply_joint_rescue
             new_cluster_data = apply_joint_rescue(
                 original_groups, new_cluster_data, self.joint_evidence,
                 self.collapsed_contigs["CN"].to_dict(), "collapsed.rescue.joint",
                 max_groups=self.joint_max_groups,
             )
+        for contig, targets in self.fixed_assignments.items():
+            actual = {g for g, nodes in new_cluster_data.items() if contig in nodes}
+            if actual != set(targets):
+                raise RuntimeError(f"Collapsed rescue changed protected reassignment for {contig}")
+            if self.joint_evidence is not None:
+                for group in targets:
+                    if set(new_cluster_data[group]) & self.joint_evidence.conflicts.get(contig, set()):
+                        raise RuntimeError(f"Collapsed rescue introduced an allelic conflict for {contig} in {group}")
         self.clustertable.data = new_cluster_data
 
         new_contigs_all = self.clustertable.contigs

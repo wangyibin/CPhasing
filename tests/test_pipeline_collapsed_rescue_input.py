@@ -15,6 +15,66 @@ def test_collapsed_rescue_reuses_pairs_graph_input():
     ) == ("../input.pairs.pqs", "--pairs")
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_corrected_fasta_preserves_all_bases_and_inclusive_lengths(tmp_path, streaming):
+    import pandas as pd
+    from cphasing import chimeric
+    from cphasing.utilities import read_fasta_yield
+
+    sequence = "ACGTTGCAAGTC"
+    fasta = tmp_path / "assembly.fasta"
+    fasta.write_text(f">a\n{sequence}\n>b\nTGCA\n")
+    breaks = pd.DataFrame([("a", 1), ("a", 5), ("a", 11)], columns=[0, 1])
+    positions = chimeric.break_points_to_regions(breaks, {"a": len(sequence)})
+    output = tmp_path / "corrected.fasta"
+    if streaming:
+        _, positions, _, _ = chimeric._filter_telomeres_and_write_fasta(
+            fasta, breaks, {"a": len(sequence)}, output)
+    else:
+        chimeric.write_fasta(fasta, positions, output)
+    records = {name: str(seq) for name, seq in read_fasta_yield(output)}
+    assert records == {"a:1-1": "A", "a:2-5": "CGTT", "a:6-11": "GCAAGT",
+                       "a:12-12": "C", "b": "TGCA"}
+    assert "".join(records[row.name] for row in positions.itertuples()) == sequence
+    for row in positions.itertuples():
+        assert len(records[row.name]) == row.end - row.start + 1
+
+
+def test_telomere_check_includes_first_base_of_one_based_fragment():
+    from cphasing.chimeric import _fragment_has_telomere
+    assert _fragment_has_telomere("CCCTAA" * 31, 1, 186)
+
+
+def test_inclusive_fasta_coordinates_invalidate_old_correction_outputs(tmp_path):
+    import importlib
+    import inspect
+    from cphasing.resume import PipelineResume, STAGE_DIRS, pipeline_specs, snapshot_options
+
+    pipeline = importlib.import_module("cphasing.pipeline.pipeline")
+    options = {name: p.default if p.default is not inspect.Parameter.empty else None
+               for name, p in inspect.signature(pipeline.run).parameters.items()}
+    options.update(mode="phasing", steps={"3"}, skip_steps=set(), chimeric_correct=True)
+    source = tmp_path / "ref.fa"
+    source.write_text(">a\nACGT\n")
+    def specs():
+        return pipeline_specs(snapshot_options(options), source, [], "test")
+    legacy = specs()
+    assert legacy["0.2"]["config"].pop("fasta_coordinate_policy") == "one-based-inclusive-v1"
+    tracker = PipelineResume(tmp_path, legacy, {"3"}, set())
+    for stage, spec in legacy.items():
+        if spec["config"]["enabled"]:
+            directory = tmp_path / STAGE_DIRS[stage]
+            directory.mkdir(exist_ok=True)
+            output = directory / "result.txt"
+            output.write_text("result")
+            tracker.begin(stage)
+            tracker.finish(stage, [output])
+    tracker = PipelineResume(tmp_path, specs(), {"3"}, set())
+    assert {"0.2", "2", "3", "4", "5", "6"} <= tracker.dirty
+    assert {"0.2", "2", "3"} <= tracker.active
+    assert (tracker.backup / "0.2.correct" / "result.txt").exists()
+
+
 def test_pipeline_cli_joint_rescue_default_and_opt_out(tmp_path, monkeypatch):
     import importlib
     from click.testing import CliRunner

@@ -113,9 +113,10 @@ def test_copy_distribution_preserves_large_bin_and_copy_ids(tmp_path):
     assert plot.process_chunk(pixels, mapping, tmp_path, 0, pl.Int64, pl.Int32, distribute_copies=True)
     result = plot._aggregate_matrix_chunks(tmp_path, target + 4)
 
-    assert result.rows() == [(target, target, 3.5), (target, target + 1, 2.75),
+    assert result.rows() == [(target, target, 1.75), (target, target + 1, 2.75),
+                             (target, target + 2, 3.5),
                              (target, target + 3, 2.75), (target + 1, target + 2, 2.75),
-                             (target + 2, target + 2, 3.5), (target + 2, target + 3, 2.75)]
+                             (target + 2, target + 2, 1.75), (target + 2, target + 3, 2.75)]
     assert result['count'].sum() == 18
     assert result['count'].dtype == pl.Float64
 

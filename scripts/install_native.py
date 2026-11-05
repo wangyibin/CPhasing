@@ -11,6 +11,7 @@ import tempfile
 import release
 import native_provider
 import native_release
+import inversion_native
 
 FILES = ('bin/_chromap', 'bin/cphasing-rs', 'lib/libpqsio.so')
 
@@ -133,13 +134,13 @@ def ensure(root, environment='default', jobs=4):
             print('[CPhasing] ' + component + ' installed successfully.', flush=True)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--environment', default='default')
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--component', choices=tuple(COMPONENT_FILES), help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     root = Path(__file__).resolve().parents[1]
@@ -153,10 +154,14 @@ def main():
         (args.worker / 'component-info.json').write_text(json.dumps(info))
     else:
         ensure(root, args.environment, args.jobs)
+        # This process already uses the selected runtime Python. Optional
+        # inversion failure is distinct from a mandatory native-tool failure.
+        return inversion_native.main(['--root', str(root)])
+    return 0
 
 
 if __name__ == '__main__':
     try:
-        main()
+        raise SystemExit(main())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit('[CPhasing] Native installation failed; activate again to retry. ' + str(error))

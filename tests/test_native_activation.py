@@ -228,16 +228,22 @@ class NativeActivation(unittest.TestCase):
 pixi() { if [ "$1" = shell-hook ]; then echo 'export ACTIVATION_COMPLETE=1'; else return 90; fi; }
 if source "$1" --hook; then
     test "$ACTIVATION_COMPLETE" = 1
+    if [ "$INSTALL_EXIT" = 2 ]; then
+        test "$CPHASING_INVERSION_FALLBACK" = "$(dirname "$(dirname "$1")")"
+    else
+        test -z "$CPHASING_INVERSION_FALLBACK"
+    fi
 else
     exit 7
 fi
 '''
-        for code in (0, 1):
+        for code in (0, 1, 2):
             result = subprocess.run(['bash', '-c', shell, 'bash', str(bin_dir / 'activate_cphasing')],
-                                    env=dict(os.environ, INSTALL_EXIT=str(code)),
+                                    env=dict(os.environ, INSTALL_EXIT=str(code),
+                                             CPHASING_INVERSION_FALLBACK='/previous/check-out'),
                                     text=True, capture_output=True)
             self.assertIn('INSTALLER_CALLED', result.stdout)
-            self.assertEqual(result.returncode, 0 if code == 0 else 7, result.stderr)
+            self.assertEqual(result.returncode, 7 if code == 1 else 0, result.stderr)
 
 
 class ProviderSelection(unittest.TestCase):

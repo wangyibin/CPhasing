@@ -1,6 +1,7 @@
 import cooler
 import h5py
 import pandas as pd
+import pytest
 
 from cphasing.plot import adjust_matrix
 
@@ -49,11 +50,47 @@ def test_adjust_matrix_distributes_signal_across_agp_copies_by_default(tmp_path)
     _assert_default_compression(output)
 
     assert pixels["count"].sum() == 18
-    assert sorted(pixels["count"].tolist()) == [2.75, 2.75, 2.75, 2.75,
-                                                3.5, 3.5]
-    # The utgA cis contact is assigned to each copy, not between copies.
-    assert not ((pixels["bin1_id"] < 2) &
-                pixels["bin2_id"].between(2, 3)).any()
+    assert sorted(pixels["count"].tolist()) == [1.75, 1.75, 1.75, 1.75,
+                                                2.75, 2.75, 2.75, 2.75]
+    # Keep the cis signal between copies while conserving the source count.
+    assert result.matrix(balance=False).fetch("chrA1", "chrA2").tolist() == [
+        [0, 1.75], [1.75, 0]]
+
+
+@pytest.mark.parametrize("coarsen_factor,expected", [
+    (1, [(0, 1, 3), (0, 4, 3), (1, 1, 2), (1, 2, 3), (1, 3, 3),
+         (1, 4, 4), (2, 4, 3), (3, 4, 3), (4, 4, 2)]),
+    (2, [(0, 0, 5), (0, 1, 3), (0, 2, 10), (1, 2, 3), (2, 2, 5)]),
+])
+def test_adjust_matrix_distributes_cis_contacts_to_trimmed_reverse_copies(
+        tmp_path, coarsen_factor, expected):
+    input_cool = tmp_path / "contigs.cool"
+    bins = pd.DataFrame({
+        "chrom": ["utgA", "utgA", "utgA"],
+        "start": [0, 10, 20],
+        "end": [10, 20, 30],
+    })
+    pixels = pd.DataFrame({
+        "bin1_id": [0, 1, 1],
+        "bin2_id": [1, 1, 2],
+        "count": [6, 8, 12],
+    })
+    cooler.create_cooler(str(input_cool), bins, pixels)
+    agp = tmp_path / "copies.agp"
+    agp.write_text(
+        "chrA1\t1\t30\t1\tW\tutgA\t1\t30\t+\n"
+        "chrA2\t1\t20\t1\tW\tutgA\t11\t30\t-\n"
+    )
+
+    output = adjust_matrix(
+        str(input_cool), str(agp), outprefix=tmp_path / "auto", threads=1,
+        coarsen_factor=coarsen_factor)
+    result = cooler.Cooler(output).pixels()[:]
+
+    # Diagonal pixels and pixels with only one copied endpoint must also
+    # retain their total count after orientation changes and bin aggregation.
+    assert result["count"].sum() == 26
+    assert list(result.itertuples(index=False, name=None)) == expected
 
 
 def test_adjust_matrix_can_disable_agp_copy_distribution(tmp_path):

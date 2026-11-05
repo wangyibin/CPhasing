@@ -27,7 +27,9 @@ class ReleasePackaging(unittest.TestCase):
         self.git('config', 'user.name', 'Release Test')
         self.git('config', 'user.email', 'release-test@example.invalid')
         for name in ('LICENSE', 'pixi.toml', 'pixi.lock', 'requirements.txt',
-                     'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py'):
+                     'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py',
+                     'setup.py', 'pyproject.toml', release.INVERSION_SOURCE,
+                     'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'):
             self.write(name, '# fixture\n')
         self.write('cphasing/__init__.py', '__version__ = \"0.3.3.r313\"\n')
         self.write('.gitignore', '/.release-work/\n/release-artifacts/\n')
@@ -154,11 +156,19 @@ cargo() {
         self.write('cphasing/new.py', 'new = True\n')
         self.write('scripts/install_native.py', '# installer fixture\n')
         self.write('scripts/native-build/pixi.toml', '# tools fixture\n')
+        self.write('scripts/inversion_native.py', '# inversion installer\n')
+        self.write('scripts/inversion-build/pixi.toml', '# compiler environment\n')
+        self.write('cphasing/algorithms/inversion/_native.c', '/* source */\n')
+        self.write('cphasing/algorithms/inversion/_native.cpython-312-old.so', 'stale binary')
         stage = self.root / 'staging'
         release.copy_runtime(self.root, stage)
         self.assertTrue((stage / 'cphasing/new.py').exists())
         self.assertTrue((stage / 'scripts/install_native.py').exists())
         self.assertTrue((stage / 'scripts/native-build/pixi.toml').exists())
+        self.assertTrue((stage / 'scripts/inversion_native.py').exists())
+        self.assertTrue((stage / 'scripts/inversion-build/pixi.toml').exists())
+        self.assertTrue((stage / 'cphasing/algorithms/inversion/_native.c').exists())
+        self.assertFalse((stage / 'cphasing/algorithms/inversion/_native.cpython-312-old.so').exists())
         self.assertFalse((stage / 'bin/_chromap').exists())
         self.assertFalse((stage / 'vendor').exists())
         self.assertFalse((stage / '.git').exists())
@@ -166,6 +176,11 @@ cargo() {
     def test_runtime_copy_rejects_symlinks(self):
         (self.root / 'cphasing/linked.py').symlink_to(self.root / 'LICENSE')
         with self.assertRaisesRegex(ValueError, 'symlink'):
+            release.copy_runtime(self.root, self.root / 'staging')
+
+    def test_missing_inversion_source_is_rejected_before_building(self):
+        (self.root / release.INVERSION_SOURCE).unlink()
+        with self.assertRaisesRegex(ValueError, '_native.c'):
             release.copy_runtime(self.root, self.root / 'staging')
 
     @staticmethod
@@ -192,6 +207,7 @@ cargo() {
         with patch.object(release, 'ROOT', self.root), \
              patch.object(release, 'architecture', return_value='x86_64'), \
              patch.object(release, 'build_release_components', side_effect=self.fake_build), \
+             patch.object(release, 'build_inversion', side_effect=self.fake_inversion), \
              patch.object(release, 'command', side_effect=command), \
              patch.object(release.shutil, 'which', return_value='/fixture/tool'):
             args = ['--version', 'test', '--output-dir', str(output)]
@@ -205,11 +221,34 @@ cargo() {
                 info = json.load(tar.extractfile(prefix + 'build-info.json'))
                 self.assertEqual(info['architecture'], 'x86_64')
                 self.assertFalse(info['dirty'])
-                self.assertEqual(len(info['sha256']), 3)
+                self.assertEqual(len(info['sha256']), 4)
+                self.assertEqual(info['inversion']['status'], 'ready')
+                self.assertTrue(any(n.endswith('.cpython-312-x86_64-linux-gnu.so') for n in tar.getnames()))
                 self.assertTrue(all('.release-work' not in n and '/.git/' not in n
                                     for n in tar.getnames()))
             with self.assertRaisesRegex(ValueError, 'already exists'):
                 release.main(args)
+
+    @staticmethod
+    def fake_inversion(root, stage):
+        suffix = '.cpython-312-x86_64-linux-gnu.so'
+        binary = stage / ('cphasing/algorithms/inversion/_native' + suffix)
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b'fixture extension')
+        info = {'status': 'ready', 'origin': 'release', 'sha256': release.sha256(binary), 'signature': {'runtime': {
+            'architecture': 'x86_64', 'extension_suffix': suffix}}}
+        (stage / '.native-install-inversion-fixture.json').write_text(json.dumps(info))
+
+    def test_failed_inversion_build_never_produces_an_archive(self):
+        output = self.root / 'release-artifacts'
+        with patch.object(release, 'ROOT', self.root), \
+             patch.object(release, 'architecture', return_value='x86_64'), \
+             patch.object(release, 'build_release_components', side_effect=self.fake_build), \
+             patch.object(release, 'build_inversion', side_effect=ValueError('inversion failed')), \
+             patch.object(release.shutil, 'which', return_value='/fixture/tool'):
+            with self.assertRaisesRegex(ValueError, 'inversion failed'):
+                release.main(['--version', 'test', '--output-dir', str(output)])
+        self.assertFalse(list(output.glob('*.tar.gz')))
 
     def test_wrong_architecture_is_rejected_before_runtime(self):
         stage = self.root / 'staging'

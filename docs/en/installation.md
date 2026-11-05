@@ -163,6 +163,43 @@ tags:
         - [minimap2](https://github.com/lh3/minimap2)(>= v2.28, < v3)
     
 
+## Inversion refinement acceleration
+
+The optional inversion C extension supports `linux-64` and `linux-aarch64` with
+the project's CPython 3.12 runtime. Release archives include a precompiled
+extension and its source, ABI and checksum record. A matching Release does not
+require a compiler on the user's machine.
+
+For a source checkout, `source bin/activate_cphasing` checks the extension with
+the selected environment's Python and builds it into the source package when
+needed. It checks source/build-policy hashes, Python ABI, architecture, binary
+checksum and actual package loading. Unchanged successful builds are reused,
+including after moving a checkout; concurrent activations share a build lock.
+Source compilation requires a C compiler, Python headers and setuptools.
+Compiler dependencies are not added to the default runtime environment.
+
+If compilation or loading fails, activation prints the reason and build-log
+path, then selects the existing NumPy/Numba fallback for this checkout and its
+worker processes. An unchanged failed attempt is cached to avoid recompiling
+on every activation. After fixing the compiler/headers, explicitly retry with
+the same runtime environment, then reactivate:
+
+```bash
+pixi run --as-is python scripts/inversion_native.py --retry
+source bin/activate_cphasing
+```
+
+For a non-default environment, add `-e ENV` to `pixi run` and pass `ENV` to the
+activation script. Successful activation clears the previous fallback state.
+The refinement log and audit `inversion_kernel` field report the actual backend.
+Build logs are in `.release-work/inversion-build.log`; installation records are
+`.native-install-inversion-*.json`. Do not copy a `.so` between Python ABIs or
+architectures. No compilation occurs during module import or chromosome search.
+
+Source `pip install .` / `pip install -e .` also builds the optional extension
+through setuptools. After installing into `site-packages`, avoid adding an
+unbuilt source checkout to `PYTHONPATH`, which would shadow the installed package.
+
 ## Maintainers: automated releases
 
 The **Build CPhasing Release** GitHub Actions workflow builds and publishes on
@@ -183,6 +220,15 @@ Native Linux x86-64 and ARM64 runners build `_chromap` and `libpqsio.so`, and
 download the matching `cphasing-rs` GitHub Release binary. Source commits, asset
 URLs and SHA-256 checksums are pinned in `scripts/release-components.json`.
 Download or compatibility failures stop packaging instead of compiling cphasing-rs.
+They also build the inversion extension in the separate
+`scripts/inversion-build/pixi.toml` environment, targeting CPython 3.12 and glibc
+2.17 on both architectures. The build disables floating-point reassociation and
+contraction, removes build-host RPATHs, and rejects newer glibc requirements.
+The staged extension must then load from the staged package in the actual
+CPhasing runtime and pass an exact ordered-score comparison with NumPy. Missing,
+incompatible or unverified inversion binaries fail the release build; a fallback
+is not accepted as a successful release. Its metadata and checksum are included
+in `build-info.json`. Local stale `.so` files and build intermediates are excluded.
 Both builds
 must pass runtime and SHA-256 checks before publication. Asset names follow:
 

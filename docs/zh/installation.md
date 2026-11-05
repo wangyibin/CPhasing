@@ -169,6 +169,37 @@ tags:
         - [minimap2](https://github.com/lh3/minimap2)(>= v2.28, < v3)
     
 
+## 倒位修正的 C 扩展加速
+
+可选的 inversion C 扩展支持 `linux-64`、`linux-aarch64` 和项目指定的
+CPython 3.12。Release 包包含预编译扩展、C 源码及 ABI/校验记录；匹配的
+Release 包不要求用户安装编译器。
+
+源码安装时，`source bin/activate_cphasing` 使用所选环境的 Python 检查扩展，
+必要时编译到实际加载的源码包目录。检查包含源码/构建规则哈希、Python ABI、
+架构、二进制校验和与实际加载路径。重复激活、移动源码目录后可复用有效扩展，
+并发激活通过文件锁避免重复构建。源码编译需要 C 编译器、Python 头文件和
+setuptools；编译工具不会加入默认运行环境。
+
+编译或加载失败时，激活会打印原因和日志位置，并让当前源码目录及其工作进程
+使用现有 NumPy/Numba 回退路径。失败记录也会缓存，避免每次激活重复编译。
+修复编译器或头文件后，使用同一运行环境显式重试，再重新激活：
+
+```bash
+pixi run --as-is python scripts/inversion_native.py --retry
+source bin/activate_cphasing
+```
+
+非默认环境需在 `pixi run` 后添加 `-e ENV`，并向激活脚本传入 `ENV`。
+成功激活会清除先前的回退状态。refine 日志及审计中的 `inversion_kernel`
+记录实际内核。编译日志位于 `.release-work/inversion-build.log`，安装记录为
+`.native-install-inversion-*.json`。不要跨 Python ABI 或 CPU 架构复制 `.so`。
+模块导入和染色体搜索过程不会触发编译。
+
+源码 `pip install .` / `pip install -e .` 同样通过 setuptools 构建可选扩展。
+安装到 `site-packages` 后，避免再将未构建的源码目录加入 `PYTHONPATH`，
+否则源码包会遮蔽已安装的包。
+
 ## 维护者：自动构建与发布
 
 GitHub Actions 的 **Build CPhasing Release** 会在推送 `v*` 标签时自动构建并发布。
@@ -188,6 +219,12 @@ git push origin v0.3.4.r314
 并下载对应架构的 `cphasing-rs` GitHub Release 二进制。组件源码提交、下载地址及
 SHA-256 固定在 `scripts/release-components.json`。下载或兼容性检查失败会停止打包，
 不会自动编译 cphasing-rs。
+inversion 扩展使用独立的 `scripts/inversion-build/pixi.toml` 构建环境，
+两种架构均以 CPython 3.12 和 glibc 2.17 为目标。构建禁用浮点重排和乘加融合，
+移除构建主机的 RPATH，并拒绝要求更高 glibc 的产物。随后必须在 CPhasing
+实际运行环境中从待打包目录加载扩展，通过与 NumPy 的原顺序评分精确比较。
+扩展缺失、不兼容或验证失败会终止 Release 构建，不会将回退视为发布成功。
+扩展元数据和校验和写入 `build-info.json`，本地旧 `.so` 和构建中间文件不会混入包内。
 两种架构全部通过运行检查及 SHA-256 校验后，发布以下附件：
 
 - `CPhasing.v0.3.4.r314.linux-64.tar.gz`

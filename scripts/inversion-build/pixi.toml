@@ -1,0 +1,17 @@
+[workspace]
+name = "cphasing-inversion-builder"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+
+# Build tools only; they are not added to the user's runtime environment.
+[dependencies]
+python = "3.12.0.*"
+setuptools = ">=80.10.1,<81"
+c-compiler = "*"
+patchelf = ">=0.18,<1"
+
+[target.linux-64.dependencies]
+sysroot_linux-64 = "2.17.*"
+
+[target.linux-aarch64.dependencies]
+sysroot_linux-aarch64 = "2.17.*"

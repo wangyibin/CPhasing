@@ -22,7 +22,9 @@ LAUNCHERS = {'activate_cphasing', 'deactivate_cphasing', 'cphasing',
 INSTALLER_FILES = {'scripts/release.py', 'scripts/install_native.py',
                    'scripts/release-components.json', 'scripts/native-build/pixi.toml',
                    'scripts/native_provider.py', 'scripts/native_release.py'}
+INSTALLER_FILES.update({'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'})
 SOURCE_SUFFIXES = {'.py', '.smk', '.yaml', '.yml', '.json', '.md', '.txt'}
+INVERSION_SOURCE = 'cphasing/algorithms/inversion/_native.c'
 
 
 def command(args, cwd=None, capture=False, env=None):
@@ -124,6 +126,8 @@ def runtime_path(name):
         return False
     if name in INSTALLER_FILES:
         return True
+    if name == INVERSION_SOURCE:
+        return True
     if len(path.parts) == 1:
         return name in ROOT_FILES
     if path.parts[0] == 'bin':
@@ -156,7 +160,9 @@ def copy_runtime(root, stage):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, dest)
     for required in ('LICENSE', 'pixi.toml', 'pixi.lock', 'requirements.txt',
-                     'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py'):
+                     'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py',
+                     'setup.py', 'pyproject.toml', INVERSION_SOURCE,
+                     'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'):
         if not (stage / required).is_file():
             raise ValueError('Missing runtime source file: ' + required)
 
@@ -266,7 +272,34 @@ export PYTHONPATH="$2"
 if [[ "$3" == all || "$3" == chromap ]]; then "$1/bin/_chromap" --help >/dev/null; fi
 if [[ "$3" == all || "$3" == cphasing-rs ]]; then "$1/bin/cphasing-rs" --help >/dev/null; fi
 if [[ "$3" == all ]]; then python "$2/bin/cphasing" --help >/dev/null; fi
+if [[ "$3" == all ]]; then python "$2/scripts/inversion_native.py" --root "$2" --verify-only; fi
 ''', 'bash', stage, app_root or stage, component or 'all'], cwd=stage)
+
+
+def build_inversion(root, stage):
+    # A separate compiler environment targets the runtime's CPython 3.12 ABI and
+    # glibc 2.17 on both architectures. Runtime verification happens afterwards.
+    command(['pixi', 'run', '--manifest-path', root / 'scripts/inversion-build/pixi.toml',
+             'python', stage / 'scripts/inversion_native.py', '--root', stage, '--build-only'], cwd=stage)
+
+
+def inversion_artifact(stage, arch):
+    # Only fresh staging records qualify; source-tree .so files are never copied.
+    records = list(stage.glob('.native-install-inversion-*.json'))
+    if len(records) != 1:
+        raise ValueError('Release requires exactly one verified inversion extension record.')
+    info = json.loads(records[0].read_text())
+    runtime = info.get('signature', {}).get('runtime', {})
+    if (info.get('status') != 'ready' or info.get('origin') != 'release'
+            or runtime.get('architecture') != arch):
+        raise ValueError('Release inversion extension is unverified or has the wrong architecture.')
+    suffix = runtime.get('extension_suffix', '')
+    if not re.fullmatch(r'\.[A-Za-z0-9_.-]+\.so', suffix):
+        raise ValueError('Invalid inversion extension suffix in build record.')
+    name = 'cphasing/algorithms/inversion/_native' + suffix
+    if sha256(stage / name) != info.get('sha256'):
+        raise ValueError('Release inversion extension checksum mismatch.')
+    return name, info
 
 
 def sha256(path):
@@ -325,9 +358,16 @@ def main(argv=None):
         stage.mkdir()
         copy_runtime(ROOT, stage)
         info.update(build_release_components(specs, work, stage, args.jobs))
+        build_inversion(ROOT, stage)
         verify_runtime(ROOT, stage, arch)
+        inversion_path, inversion_info = inversion_artifact(stage, arch)
         info['sha256'] = {name: sha256(stage / name) for name in
-                          ('bin/_chromap', 'bin/cphasing-rs', 'lib/libpqsio.so')}
+                          ('bin/_chromap', 'bin/cphasing-rs', 'lib/libpqsio.so', inversion_path)}
+        info['inversion'] = inversion_info
+        # Extension build intermediates and lock files do not belong in a release.
+        if (stage / '.release-work').exists():
+            shutil.rmtree(stage / '.release-work')
+        (stage / '.native-install-inversion.lock').unlink(missing_ok=True)
         (stage / 'build-info.json').write_text(json.dumps(info, indent=2) + '\n')
         temporary_artifact = work / artifact.name
         archive(stage, temporary_artifact)

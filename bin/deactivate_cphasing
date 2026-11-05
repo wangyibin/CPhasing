@@ -42,6 +42,7 @@ unset CONDA_SHLVL
 unset PIXI_PREFIX
 unset PIXI_PROJECT_MANIFEST
 unset PIXI_IN_SHELL
+unset CPHASING_INVERSION_FALLBACK
 
 # 5. Safe Nested Shell Exit:
 # If CPhasing was activated inside a nested subshell, we call 'exit' 

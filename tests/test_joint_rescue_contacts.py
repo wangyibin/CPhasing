@@ -448,6 +448,62 @@ def test_source_sizes_must_match_before_building(tmp_path):
     assert not (tmp_path / "output").exists()
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_corrected_pqs_retains_parent_alignments_for_whole_molecule_checks(tmp_path, shared):
+    source = tmp_path / "corrected.concat.pqs"
+    rows = []
+    for read in (0, 1):
+        for chrom, offset in [("a:1-1500000", 0), ("b", 100), ("a", 200 if read == 0 else 150)]:
+            rows.append(dict(read_idx=read, chrom=chrom, start=0, end=90,
+                             read_start=offset, read_end=offset+90,
+                             mapping_quality=60, filter_reason="pass"))
+    # A molecule containing only retired-parent alignments contributes no evidence.
+    for offset in (0, 100):
+        rows.append(dict(read_idx=2, chrom="a", start=offset, end=offset+90,
+                         read_start=offset, read_end=offset+90,
+                         mapping_quality=60, filter_reason="pass"))
+    source_sizes = make_pqs(source, frames=[pl.DataFrame(rows)])
+    source_sizes.update({"a:1-1500000": 1500000, "a:1500001-3000000": 1500000})
+    (source / "_contigsizes").write_text("".join(f"{n}\t{s}\n" for n, s in source_sizes.items()))
+    sizes = {n: s for n, s in source_sizes.items() if n != "a"}
+    if shared:
+        evidence, graph = prepare_evidence_and_hypergraph(
+            source, sizes, None, tmp_path / "joint", {n: i for i, n in enumerate(sizes)}, threads=2)
+        assert set(graph.idx) == set(sizes)
+    else:
+        evidence = prepare_evidence(source, sizes, None, tmp_path / "joint")
+    total = evidence.matrices["fit"] + evidence.matrices["heldout"]
+    assert set(evidence.names) == set(sizes)
+    assert total[evidence.index["a:1-1500000"], evidence.index["b"]] == 1
+    assert total.sum() == 2
+    manifest = json.loads((tmp_path / "joint/evidence/manifest.json").read_text())
+    assert manifest["statistics"]["overlap_rejections"] == 1
+    cached = prepare_evidence(source, sizes, None, tmp_path / "cached", tmp_path / "joint/evidence")
+    assert cached.names == evidence.names
+    assert (cached.matrices["heldout"] != evidence.matrices["heldout"]).nnz == 0
+    # The retired-parent overlap must also reject the read in window evidence.
+    from cphasing.collapse import reassignment_windows
+    windows = reassignment_windows(source, sizes, ["a:1-1500000"], {"b": "target"}, ["target"])
+    assert windows["a:1-1500000"].sum() == 1
+
+
+@pytest.mark.parametrize("fragments", [
+    {}, {"a:1-1500000": 1500000},
+    {"a:1-1499999": 1499999, "a:1500001-3000000": 1500000},
+    {"a:1-1500001": 1500001, "a:1500001-3000000": 1500000},
+    {"a:1-1500000": 1499999, "a:1500001-3000000": 1500000},
+])
+def test_unmatched_source_parents_are_still_rejected(tmp_path, fragments):
+    source = tmp_path / "corrected.concat.pqs"
+    source_sizes = make_pqs(source)
+    source_sizes.update(fragments)
+    (source / "_contigsizes").write_text("".join(f"{n}\t{s}\n" for n, s in source_sizes.items()))
+    sizes = {n: s for n, s in source_sizes.items() if n != "a"}
+    with pytest.raises(ValueError, match="contig sizes differ"):
+        prepare_evidence(source, sizes, None, tmp_path / "joint")
+    assert not (tmp_path / "joint").exists()
+
+
 def test_strong_alleles_require_similarity_and_shared_fraction(tmp_path):
     path = tmp_path / "alleles.table"
     path.write_text("# source comments\n1 1 a b 100 200 60 0.9 +\n"

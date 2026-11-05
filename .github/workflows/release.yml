@@ -98,7 +98,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Install packaging tools
-        run: sudo apt-get update && sudo apt-get install -y make patchelf
+        run: sudo apt-get update && sudo apt-get install -y make gcc patchelf binutils
       - uses: prefix-dev/setup-pixi@v0.10.0
         with:
           run-install: false
@@ -107,11 +107,19 @@ jobs:
         run: |
           python3 tests/test_release_packaging.py
           python3 tests/test_native_activation.py
+          python3 tests/test_inversion_installation.py
           bash -n bin/activate_cphasing
       - name: Build native components and package
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: python3 scripts/release.py --version "$RELEASE_VERSION" --jobs 2
+      - name: Test inversion installation in runtime Python
+        env:
+          CPHASING_TEST_NATIVE_BUILD: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          POLARS_MAX_THREADS: '1'
+        run: pixi run --locked python tests/test_inversion_installation.py
       - name: Verify checksum
         working-directory: release-artifacts
         run: sha256sum --check -- *.sha256

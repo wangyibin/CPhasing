@@ -185,6 +185,8 @@ collapsed.rescue.reassignment/
 /scripts/native-build/pixi.lock
 /scripts/native-build/.pixi/
 !/tests/test_native_activation.py
+!/tests/inversion_refinement/
+!/tests/inversion_refinement/*.py
 
 /.native-envs/
 /bin/cphasing-rs
@@ -192,3 +194,8 @@ collapsed.rescue.reassignment/
 
 /.native-install-chromap.json
 /.native-install-cphasing-rs.json
+/.native-install-inversion-*.json
+/.native-install-inversion.lock
+/scripts/inversion-build/pixi.lock
+/scripts/inversion-build/.pixi/
+!/tests/test_inversion_installation.py

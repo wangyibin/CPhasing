@@ -84,9 +84,17 @@ fi
 
 # Python is now available from the selected runtime environment. This check
 # skips builds for matching Release bundles and previously installed components.
-if ! "$env_dir/bin/python" "$software_dir/scripts/install_native.py" --environment "$env_name"; then
-    echo "[CPhasing] Activation stopped because native component installation failed."
-    return 1 2>/dev/null || exit 1
+if "$env_dir/bin/python" "$software_dir/scripts/install_native.py" --environment "$env_name"; then
+    unset CPHASING_INVERSION_FALLBACK
+else
+    native_status=$?
+    if [ "$native_status" -eq 2 ]; then
+        # Scope fallback to this checkout and propagate it to all worker processes.
+        export CPHASING_INVERSION_FALLBACK="$software_dir"
+    else
+        echo "[CPhasing] Activation stopped because native component installation failed."
+        return 1 2>/dev/null || exit 1
+    fi
 fi
 
 export LD_LIBRARY_PATH="$env_dir/lib:$LD_LIBRARY_PATH"

@@ -12,6 +12,7 @@ import os.path as op
 import sys
 
 from pathlib import Path
+from .._threads import with_polars_threads
 from ..utilities import (
     run_cmd, 
     calculate_Nx_from_contigsizes,
@@ -22,6 +23,7 @@ from ..utilities import (
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+@with_polars_threads
 def run(
     fasta, fastq,
     min_as=2000, min_mapq=2,

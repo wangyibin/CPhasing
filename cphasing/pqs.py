@@ -35,6 +35,7 @@ from polars import String, Categorical, UInt32, UInt64, Utf8, UInt8
 
 from .__init__ import __url__
 from ._config import *
+from ._threads import configure_polars_threads, PolarsLimitedLokyBackend
 from .core import Pairs2
 from .utilities import read_chrom_sizes, list_flatten, run_cmd
 from .utilities import xopen, binnify, decompress_cmd, adaptive_cooler_storage
@@ -165,7 +166,7 @@ class PQS:
         self.path = path 
         self.threads = threads
 
-        os.environ["POLARS_MAX_THREADS"] = str(self.threads)
+        configure_polars_threads(self.threads)
 
 
     @property
@@ -592,7 +593,8 @@ class PQS:
        
         # iterator = process_chunk_to_depth(chunks)
         
-        iterator = Parallel(n_jobs=self.threads, return_as='generator')(
+        iterator = Parallel(n_jobs=self.threads, return_as='generator',
+                            backend=PolarsLimitedLokyBackend())(
             delayed(process_chunk_to_depth_global)(*arg) for arg in ((chunk, binsize, chromsizes_db, min_mapq, is_with_mapq) for chunk in chunks)
         )
         
@@ -633,7 +635,7 @@ class PQS:
                     }
                 )
         
-        os.environ["POLARS_MAX_THREADS"] = str(self.threads)
+        configure_polars_threads(self.threads)
 
         bins.write_csv(output, separator='\t', include_header=False)
         logger.info(f"Successful output depth file into `{output}`.")
@@ -1182,7 +1184,9 @@ class PQS:
 
         # Joint rescue shares raw frames before the original graph filters.
         # Its reducer lives in this process, so callback workers use threads.
-        parallel_options = {"backend": "threading"} if shard_reader is not None else {}
+        parallel_options = {
+            "backend": "threading" if shard_reader is not None else PolarsLimitedLokyBackend()
+        }
         try:
             results = Parallel(n_jobs=self.threads, return_as='generator', **parallel_options)(
                 delayed(process_chunk_hg)(*arg, shard_reader=shard_reader) for arg in args
@@ -1210,7 +1214,7 @@ class PQS:
         for chunk in chunks:
             args.append((chunk, window_size, min_mapq, is_with_mapq))
         
-        results = Parallel(n_jobs=self.threads)(
+        results = Parallel(n_jobs=self.threads, backend=PolarsLimitedLokyBackend())(
                     delayed(process_chunk_cis_depth)(*arg) for arg in args
                 )
         
@@ -1234,7 +1238,7 @@ class PQS:
         with TemporaryDirectory(suffix="_clm", delete=False, dir="./") as tmpdir:
             for chunk in chunks:
                 args.append((chunk, self.contigsizes_db, self._schema, min_mapq, is_with_mapq, tmpdir))
-            Parallel(n_jobs=self.threads, backend="multiprocessing")(
+            Parallel(n_jobs=self.threads, backend=PolarsLimitedLokyBackend())(
                 delayed(process_chunk_clm)
                 (*arg) for arg in args
             )
@@ -1262,7 +1266,7 @@ class PQS:
         Path(f"{output}/q0").mkdir(exist_ok=True)
         Path(f"{output}/q1").mkdir(exist_ok=True)
       
-        Parallel(n_jobs=self.threads)(
+        Parallel(n_jobs=self.threads, backend=PolarsLimitedLokyBackend())(
             delayed(process_chunk_intersect_global)(chunk, bed_dict, is_with_mapq, min_mapq, output) for chunk in chunks
         )
 
@@ -1361,7 +1365,7 @@ class PQS:
                 args.append((i, chunk, q0, q1, columns, schema, is_pairs_with_mapq))
 
 
-            Parallel(n_jobs=self.threads)(
+            Parallel(n_jobs=self.threads, backend=PolarsLimitedLokyBackend())(
                 delayed(process_chunk_split_pairs)(*arg) for arg in args
             )
 
@@ -1397,8 +1401,6 @@ class PQS:
 
 def process_chunk_to_depth_global(chunk, binsize, chromsizes_db,
                                  min_mapq, is_with_mapq):
-
-    os.environ["POLARS_MAX_THREADS"] = "1"
 
     columns = (
         ["chrom1", "pos1", "chrom2", "pos2", "mapq"]
@@ -1518,7 +1520,6 @@ def process_chunk_hg(chunk_name, bed_dict, contigsizes,
                      is_with_mapq=True,
                      q0_only_sample_prob=1.0, shard_reader=None):
     pl.enable_string_cache()
-    os.environ["POLARS_MAX_THREADS"] = "1"
     if not Path(chunk_name).exists():
         return None
     
@@ -1664,7 +1665,6 @@ def process_chunk_clm(chunk, contigsizes_db, schema,
                       min_mapq=0, is_with_mapq=True,
                       tmp_dir="."):
     pl.enable_string_cache()
-    os.environ["POLARS_MAX_THREADS"] = "1"
 
     columns = ["chrom1", "pos1", "chrom2", "pos2", "mapq"] if is_with_mapq else ["chrom1", "pos1", "chrom2", "pos2"]
     
@@ -1741,7 +1741,6 @@ def process_chunk_clm(chunk, contigsizes_db, schema,
     # return chunk
 
 def process_chunk_cis_depth(chunk, window_size, min_mapq, is_with_mapq):
-    os.environ["POLARS_MAX_THREADS"] = "1"
     chunk = pl.scan_parquet(chunk).select(["chrom1", "pos1", "chrom2", "pos2", "mapq"])
     if is_with_mapq:
         if min_mapq > 1:
@@ -1769,7 +1768,6 @@ def process_chunk_cis_depth(chunk, window_size, min_mapq, is_with_mapq):
 
 
 def process_chunk_split_pairs(i, chunk, q0, q1, columns, schema, is_pairs_with_mapq):
-    os.environ["POLARS_MAX_THREADS"] = "1"
     chunk = pl.read_csv(
         chunk,
         separator="\t",

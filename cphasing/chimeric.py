@@ -21,6 +21,7 @@ import pyranges as pr
 from Bio.Seq import Seq
 from collections import defaultdict
 from joblib import Parallel, delayed
+from ._threads import configure_polars_threads
 from multiprocessing import Pool
 from pathlib import Path
 from scipy.signal import find_peaks, peak_widths
@@ -147,7 +148,7 @@ def import_pairs_chunks(pairs, window_size=500, min_mapq=0,
 
 
 def import_pairs(pairs, window_size=500, min_mapq=0, threads=4):
-    os.environ["POLARS_MAX_THREADS"] = str(threads)
+    configure_polars_threads(threads)
     dtype = {'chrom1': pl.Categorical, 
             'pos1': pl.UInt32,
             'chrom2': pl.Categorical, 
@@ -535,7 +536,8 @@ def is_telomere(seq, motif="CCCTAA", window=2000):
 
 
 def _fragment_has_telomere(seq, start, end, motif="CCCTAA", window=2000):
-    """Check only the terminal windows of one candidate fragment."""
+    """Check terminal windows of a fragment with 1-based inclusive bounds."""
+    start -= 1
     if end - start > 2 * window:
         fragment_ends = (
             str(seq[start:start + window])
@@ -612,7 +614,7 @@ def _filter_telomeres_and_write_fasta(
                         seq_str = str(seq)
                         for row in retained_regions.itertuples(index=False):
                             out.write(
-                                f">{row.name}\n{seq_str[row.start:row.end]}\n"
+                                f">{row.name}\n{seq_str[row.start - 1:row.end]}\n"
                             )
                     else:
                         out.write(f">{contig}\n{str(seq)}\n")
@@ -678,6 +680,7 @@ def split_contigs(previous_break_points, contigsizes, pairs_df, split_num=2):
 
 
 def break_points_to_regions(break_points_df, contigsizes):
+    """Return 1-based inclusive regions, matching pairs-break/concat-break."""
     correct_contig_list = []
     for i, tmp_df in break_points_df.groupby(0):
         length = contigsizes[i]
@@ -705,7 +708,7 @@ def write_fasta(fasta, corrected_positions, output):
             seq_str = str(seq)
             if contig in regions_dict:
                 write_buf = "".join(
-                    f">{name}\n{seq_str[start:end]}\n" 
+                    f">{name}\n{seq_str[start - 1:end]}\n"
                     for start, end, name in regions_dict[contig]
                 )
                 out.write(write_buf)
@@ -728,6 +731,7 @@ def run(fasta, pairs, window_size=500, min_mapq=0,
         break_pairs=True, 
         output_depth=False, outprefix="output", 
         low_memory=False, threads=4):
+    configure_polars_threads(threads)
     logger.info("Running chimeric correction ...")
 
     if Path(pairs).is_dir():

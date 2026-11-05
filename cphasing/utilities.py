@@ -28,6 +28,7 @@ from pathlib import Path, PosixPath
 
 from psutil import Process, NoSuchProcess
 from threading import RLock, Thread
+from ._threads import configure_polars_threads, PolarsLimitedLokyBackend
 
 logger = logging.getLogger(__name__)
 
@@ -2318,7 +2319,7 @@ def binnify(chromsizes, binsize, trim_length=0):
 def porec_downsample(porec_table, n, threads=10):
     import polars as pl
 
-    os.environ['POLARS_MAX_THREADS'] = str(threads)
+    configure_polars_threads(threads)
 
     HEADER = ["read_idx", "read_length",
               "read_start", "read_end", 
@@ -2389,7 +2390,7 @@ def pairs_pqs_downsample(pairs, n, min_mapq=0, threads=10):
     from .pqs import PQS 
     from .core import Pairs2
 
-    os.environ["POLARS_MAX_THREADS"] = str(threads)
+    configure_polars_threads(threads)
     
     if Path(pairs).is_dir():
         p = PQS(pairs)
@@ -2432,7 +2433,7 @@ def pairs_pqs_downsample(pairs, n, min_mapq=0, threads=10):
 
                     args = [(parquet, idxes, chunksize, output_dir) for parquet in chunks]
 
-                    Parallel(n_jobs=threads)(
+                    Parallel(n_jobs=threads, backend=PolarsLimitedLokyBackend())(
                         delayed(process_parquet)(*i) for i in args
                     )
                                     

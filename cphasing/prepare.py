@@ -12,6 +12,7 @@ import sys
 
 import pandas as pd
 import polars as pl
+from ._threads import configure_polars_threads
 
 from collections import OrderedDict
 from pathlib import Path
@@ -77,6 +78,7 @@ def pipe(fasta, pairs, pattern="AAGCTT", min_mapq=0, min_contacts=3,
             outprefix=None, skip_pairs2clm=False,
             skip_pairs2contacts=False, log_dir="logs"):
 
+    configure_polars_threads(threads)
     if pattern is None:
         pattern = "AAGCTT"
     log_dir = Path(log_dir)

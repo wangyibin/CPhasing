@@ -31,6 +31,7 @@ from rich.table import Table
 from subprocess import check_call, Popen, PIPE
 
 from ._config import *
+from ._threads import configure_polars_threads
 from .expection import *
 from .utilities import (
     adaptive_cooler_storage,
@@ -2600,7 +2601,7 @@ class Pairs2:
         
         self.chunksize = int(chunksize)
         self.threads = threads
-        os.environ['POLARS_THREADS'] = str(self.threads)
+        configure_polars_threads(self.threads)
         self.min_mapq = min_mapq
         
         if self.min_mapq > 0:

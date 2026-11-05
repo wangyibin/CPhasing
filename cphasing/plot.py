@@ -40,6 +40,7 @@ from scipy.sparse import triu, coo_matrix, csr_matrix
 
 from .agp import import_agp
 from .paf import paf_identity
+from ._threads import configure_polars_threads
 from .utilities import to_humanized, to_humanized2, chrom_ticks_convert
 
 # from line_profiler import profile 
@@ -1080,6 +1081,7 @@ def sum_small_contig(chrom_pixels, contig2chrom, new_bins, output,
 
 def adjust_matrix_slow(matrix, agp, outprefix=None, chromSize=None, threads=4):
 
+    configure_polars_threads(threads)
     start_time = time.time()
    
     cool = cooler.Cooler(matrix)
@@ -1213,7 +1215,6 @@ def adjust_matrix_slow(matrix, agp, outprefix=None, chromSize=None, threads=4):
     final_bin1 = np.where(swap_mask, new_bin2, new_bin1)
     final_bin2 = np.where(swap_mask, new_bin1, new_bin2)
     
-    os.environ["POLARS_MAX_THREADS"]  = str(threads)
 
     chrom_pixels = pl.DataFrame({
         'bin1_id': final_bin1,
@@ -1519,14 +1520,9 @@ def process_chunk(chunk_df, map_pl, temp_path, chunk_idx, bin_dtype, count_dtype
         return False
 
     if distribute_copies:
-        # A cis contact from a repeated contig is assigned only to matching
-        # copies. Contacts between different contigs use all copy combinations.
-        chunk_mapped = chunk_mapped.filter(
-            (pl.col('source_contig1') != pl.col('source_contig2'))
-            | (pl.col('copy_index1') == pl.col('copy_index2'))
-        )
-        if chunk_mapped.height == 0:
-            return False
+        # Include all endpoint placement pairs, also between copies of the
+        # same contig. Divide before folding into the upper triangle so each
+        # source pixel retains its total count after bin aggregation.
         chunk_mapped = chunk_mapped.with_columns(
             (pl.col('count').cast(pl.Float64)
              / pl.len().over('_pixel_id')).alias('count')
@@ -1601,6 +1597,7 @@ def _aggregate_matrix_chunks(temp_path, nbins):
 def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
                   coarsen_factor=1, auto_copy=True):
 
+    configure_polars_threads(threads)
     from concurrent.futures import ThreadPoolExecutor
 
     start_time = time.time()
@@ -1645,7 +1642,6 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
 
     logger.info("Loading and aggregating pixels (Chunked Processing)...")
     
-    os.environ["POLARS_MAX_THREADS"] = str(threads)
     
     chunksize = 10_000_000 
     nnz = cool.info['nnz']

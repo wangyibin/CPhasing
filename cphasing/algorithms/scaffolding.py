@@ -45,6 +45,7 @@ from subprocess import Popen
 from ..agp import agp2fasta, agp2tour, import_agp
 from ..algorithms.hypergraph import IRMM
 from .._config import *
+from .._threads import configure_polars_threads
 from ..core import AlleleTable, CountRE, ClusterTable, Tour
 from ..paf import read_paf_identities
 from ..utilities import (
@@ -1786,9 +1787,11 @@ class AllhicOptimize:
         mutpb=0.2,
         logDist=False,
         threads=4,
+        inversion_refiner=None,
     ):
         self.clusterfile = str(Path(clustertable).absolute())
         self.clustertable = ClusterTable(clustertable)
+        self.inversion_refiner = inversion_refiner
 
         self.count_re = CountRE(count_re, minRE=1)
         self.clm_file = str(Path(clm).absolute())
@@ -1815,7 +1818,7 @@ class AllhicOptimize:
         self.logDist = logDist
 
         self.allhic_path = allhic_path
-        os.environ["POLARS_MAX_THREADS"] = str(self.threads)
+        configure_polars_threads(self.threads)
 
     @property
     def clm(self):
@@ -2019,6 +2022,11 @@ class AllhicOptimize:
         
 
         os.chdir(workdir)
+        if self.inversion_refiner is not None:
+            self.inversion_refiner.run(
+                tour_res, self.count_re.data["Length"].to_dict(), self.threads
+            )
+
         if self.allele_table and len(tour_res) > 1:
             at = AlleleTable(
                 self.allele_table, sort=False, fmt="allele2", load_self=True
@@ -2118,9 +2126,11 @@ class HapHiCSort:
         logDist=True,
         threads=4,
         backbone=True,
+        inversion_refiner=None,
     ):
         self.clusterfile = str(Path(clustertable).absolute())
         self.clustertable = ClusterTable(clustertable)
+        self.inversion_refiner = inversion_refiner
         self.count_re_path = Path(count_re).absolute()
         self.count_re = CountRE(count_re, minRE=1)
 
@@ -2157,7 +2167,7 @@ class HapHiCSort:
         self.precision_optimizer = precision_optimizer
         self.backbone = backbone
 
-        os.environ["POLARS_MAX_THREADS"] = str(self.threads)
+        configure_polars_threads(self.threads)
 
     @property
     def clm(self):
@@ -2433,6 +2443,11 @@ class HapHiCSort:
             logger.warning("Failed to run HapHiC sort, please check log file in logs.")
             sys.exit(-1)
 
+        if self.inversion_refiner is not None:
+            self.inversion_refiner.run(
+                tour_res, self.count_re.data["Length"].to_dict(), self.threads
+            )
+
         if self.allele_table and len(tour_res) >= 2:
             at = AlleleTable(
                 self.allele_table, sort=False, fmt="allele2", load_self=True
@@ -2527,9 +2542,11 @@ class CPhasingOptimize:
         split_contacts=None,
         initializer=None,
         skip_ga=False,
+        inversion_refiner=None,
     ):
         self.clusterfile = str(Path(clustertable).absolute())
         self.clustertable = ClusterTable(clustertable)
+        self.inversion_refiner = inversion_refiner
 
         self.count_re = CountRE(count_re, minRE=1)
         self.clm_file = Path(clm).absolute()
@@ -2562,7 +2579,7 @@ class CPhasingOptimize:
         self.skip_ga = skip_ga
 
         self.cphasing_path = cphasing_path
-        os.environ["POLARS_MAX_THREADS"] = str(self.threads)
+        configure_polars_threads(self.threads)
 
     @staticmethod
     def extract_count_re(group, contigs, count_re):
@@ -3035,6 +3052,11 @@ class CPhasingOptimize:
         )
 
         os.chdir(workdir)
+        if self.inversion_refiner is not None:
+            self.inversion_refiner.run(
+                tour_res, self.count_re.data["Length"].to_dict(), self.threads
+            )
+
         if self.allele_table and len(tour_res) > 1:
             at = AlleleTable(
                 self.allele_table, sort=False, fmt="allele2", load_self=True

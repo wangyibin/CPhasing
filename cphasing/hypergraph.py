@@ -31,6 +31,7 @@ from .utilities import (listify,
                         is_compressed_table_empty, 
                         decompress_cmd)
 from ._config import *
+from ._threads import configure_polars_threads, PolarsLimitedLokyBackend
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +86,8 @@ class Extractor:
         self.hcr_invert = hcr_invert
         self.threads = threads 
 
-        os.environ["POLARS_MAX_THREADS"] = str(threads)
-        
+        configure_polars_threads(threads)
+
         self.edge_length = edge_length
         self.split_length = split_length
         self.split_contig_boundarys = split_contig_boundarys
@@ -467,7 +468,7 @@ class Extractor:
                         df = df.filter(pl.col('mapq') >= self.min_mapq)
 
                     return df
-                with Parallel(backend="loky", n_jobs=min(self.threads, len(p_list))) as parallel:   
+                with Parallel(backend="loky", n_jobs=min(self.threads, len(p_list))) as parallel:
                     res = parallel(delayed(
                                 lambda x: read_csv(get_file(x)))(i) for i in p_list)
 
@@ -643,6 +644,7 @@ class Extractor:
                  threads=4, edge_length=2e6, split_length=None, 
                  split_contig_boundarys=None, max_q0_ratio=0.0,
                  low_memory=True, log_dir="logs", pairs_shard_reader=None):
+        configure_polars_threads(threads)
         self.pairs_pathes = listify(pairs_pathes)
         self.contig_idx = contig_idx
         self.contigsizes = contigsizes
@@ -734,20 +736,13 @@ class Extractor:
         self.preloaded_hcr_df = None
         if self.hcr_bed:
             logger.info("Pre-loading and sorting HCR BED for pairs filtering...")
-            original_val = os.environ.get("POLARS_MAX_THREADS", "1")
-            os.environ["POLARS_MAX_THREADS"] = "1"
-            try:
-                self.preloaded_hcr_df = pl.read_csv(
-                    self.hcr_bed,
-                    separator="\t",
-                    has_header=False,
-                    new_columns=["chrom", "pos", "end_bed"],
-                    dtypes={"chrom": pl.Categorical, "pos": pl.UInt32, "end_bed": pl.UInt32}
-                ).sort("pos")
-            finally:
-                os.environ["POLARS_MAX_THREADS"] = original_val
-
-        os.environ["POLARS_MAX_THREADS"] = str(threads)
+            self.preloaded_hcr_df = pl.read_csv(
+                self.hcr_bed,
+                separator="\t",
+                has_header=False,
+                new_columns=["chrom", "pos", "end_bed"],
+                dtypes={"chrom": pl.Categorical, "pos": pl.UInt32, "end_bed": pl.UInt32}
+            ).sort("pos")
         
         self.edge_length = edge_length
     
@@ -1608,6 +1603,7 @@ class HyperExtractor:
                             concat_shard_reader=None,
                             concat_shard_timings=None):
     
+        configure_polars_threads(threads)
         self.pore_c_table_pathes = listify(pore_c_table_pathes)
         self.contig_idx = contig_idx
         self.contigsizes = contigsizes
@@ -1640,8 +1636,6 @@ class HyperExtractor:
                 "init_idx": list(self.split_contig_boundarys.values()),
             }).with_columns(pl.col("chrom").cast(pl.Categorical))
 
-
-        os.environ["POLARS_MAX_THREADS"] = str(threads)
 
         self.is_parquet = is_parquet
         self.is_concat_pqs = False
@@ -1777,7 +1771,7 @@ class HyperExtractor:
                 ), infiles))
                 
                 if self.min_quality > 0:
-                    df_list = Parallel(n_jobs=self.threads)(delayed(
+                    df_list = Parallel(n_jobs=self.threads, backend=PolarsLimitedLokyBackend())(delayed(
                         lambda x: x.filter(pl.col('mapping_quality') >= self.min_quality))(i) for i in df_list)
                 
                 # if self.edge_length:
@@ -1995,7 +1989,7 @@ class HyperExtractor:
                             self.split_contig_boundarys,
                             self.mapping_df, self.mapping_df_len, self.split_map))
            
-            res = Parallel(n_jobs=threads_1)(
+            res = Parallel(n_jobs=threads_1, backend=PolarsLimitedLokyBackend())(
                             delayed(process_pore_c_table)(*a) for a in args)
         else:
             res = [process_pore_c_table(self.pore_c_tables[0], self.contig_idx, 

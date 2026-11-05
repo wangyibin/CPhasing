@@ -43,6 +43,7 @@ from ..cli import (mapper as porec_mapper,
 )
 from ..core import Pairs2
 from .._config import *
+from .._threads import with_polars_threads
 from ..expection import *
 from ..hic.cli import mapper as hic_mapper
 from ..pqs import PQS
@@ -90,9 +91,19 @@ def _is_pairs_pqs(path):
 
 
 def _normalize_pipeline_contact_inputs(porec_table, pairs):
-    """Correct swapped ``--porectable`` and ``--pairs`` PQS inputs."""
-    porec_format = _pqs_contact_format(porec_table)
-    pairs_format = _pqs_contact_format(pairs)
+    """Validate PQS inputs and correct swapped flags before creating links."""
+    from ..pqs_validation import validate_pqs
+
+    def contact_format(path, option):
+        if path is None or not Path(path).is_dir():
+            return None
+        result = validate_pqs(path)
+        if not result.valid:
+            raise ValueError(f"Invalid PQS for `{option} {path}`: {result.error}")
+        return result.contact_format
+
+    porec_format = contact_format(porec_table, "--porectable/-pct")
+    pairs_format = contact_format(pairs, "--pairs/-prs")
     porec_is_pairs = porec_format == "pairs"
     pairs_is_porec = pairs_format in {"concat", "porec"}
 
@@ -1271,6 +1282,7 @@ def _run_standard_agp_rename(
     return _validate_agp(output)
 
 
+@with_polars_threads
 def run(fasta,
         gfa,
         ul_data,
@@ -1367,7 +1379,8 @@ def run(fasta,
         output_hg=False,
         outdir="cphasing_output",
         threads=4,
-        meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True):
+        meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True,
+        refine_inversions=True):
 
     from ..resume import PipelineResume, pipeline_specs, snapshot_options, signature
     if joint_rescue_evidence and not joint_rescue:
@@ -1591,13 +1604,13 @@ def run(fasta,
                     "-e", "2000",
                     "-d", "1",
                     "-c", "0.75",
-                    "-t", "10",
+                    "-t", str(threads),
                     "-o", "output",
                     "-s", "1,2,3",
                 ],
                 output_dir,
             )
-            hitig_run(input_fasta, input_ul_data)
+            hitig_run(input_fasta, input_ul_data, threads=threads)
            
             os.chdir("..")
 
@@ -2948,6 +2961,12 @@ def run(fasta,
                 out_agp,
                 "-m",
                 scaffolding_method]
+
+        if refine_inversions:
+            args.extend([
+                "--refine-inversions", "--inversion-contacts", str(Path("..") / pairs),
+                "--inversion-min-mapq", str(mapping_quality),
+            ])
 
         if allele_table:
             args.extend(["-at",

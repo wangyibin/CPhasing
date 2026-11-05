@@ -27,6 +27,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from matplotlib.ticker import MaxNLocator
 from joblib import Parallel, delayed
+from ._threads import PolarsLimitedLokyBackend
 from rich.console import Console
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
@@ -1147,6 +1148,41 @@ def source_metadata(source):
             for key, default in defaults.items()}
 
 
+def _source_contig_sizes(source):
+    return {n: int(length) for n, length in
+            (line.split() for line in (Path(source) / "_contigsizes").read_text().splitlines()
+             if line.strip())}
+
+
+def _retired_source_contigs(source_sizes, sizes):
+    """Recognize concat-break parents completely replaced by named fragments.
+
+    Native concat PQS keeps parent names for alignments crossing a break. Only
+    complete, nonoverlapping 1-based tilings with exact lengths justify omitting
+    those parents from the corrected assembly's contact evidence.
+    """
+    extra = source_sizes.keys() - sizes.keys()
+    regions = defaultdict(list)
+    for name, length in sizes.items():
+        parent, _, interval = name.rpartition(":")
+        if parent not in extra:
+            continue
+        start, separator, end = interval.partition("-")
+        if separator and start.isdecimal() and end.isdecimal():
+            regions[parent].append((int(start), int(end), length))
+    retired = set()
+    for parent, fragments in regions.items():
+        position = 1
+        for start, end, length in sorted(fragments):
+            if start != position or end < start or length != end - start + 1:
+                break
+            position = end + 1
+        else:
+            if len(fragments) > 1 and position == source_sizes[parent] + 1:
+                retired.add(parent)
+    return retired
+
+
 def validate_source(source, sizes=None):
     """Require source contacts, with complete molecule coordinates for Pore-C."""
     source = Path(source)
@@ -1166,11 +1202,28 @@ def validate_source(source, sizes=None):
             "or use --no-joint-rescue."
         )
     if sizes is not None:
-        source_sizes = {n: int(length) for n, length in
-                        (line.split() for line in (source / "_contigsizes").read_text().splitlines()
-                         if line.strip())}
-        if source_sizes != sizes:
-            raise ValueError("Joint-rescue contig sizes differ from the input PQS; use matching source contigs")
+        source_sizes = _source_contig_sizes(source)
+        retired = set() if is_pairs else _retired_source_contigs(source_sizes, sizes)
+        missing = sizes.keys() - source_sizes.keys()
+        extra = source_sizes.keys() - sizes.keys() - retired
+        mismatches = sorted(n for n in sizes.keys() & source_sizes.keys() if sizes[n] != source_sizes[n])
+        if missing or extra or mismatches:
+            examples = []
+            if missing:
+                examples.append(f"Absent from PQS: {', '.join(sorted(missing)[:3])}")
+            if extra:
+                examples.append(f"PQS-only: {', '.join(sorted(extra)[:3])}")
+            examples.extend(f"{n}: input={sizes[n]}, PQS={source_sizes[n]}" for n in mismatches[:3])
+            details = "; ".join(examples)
+            hint = "Use matching source contigs."
+            if mismatches and all(sizes[n] + 1 == source_sizes[n] for n in mismatches):
+                hint += (" Corrected fragments may be missing their first base; regenerate corrected FASTA "
+                         "and contig sizes from the original FASTA using 1-based inclusive break regions.")
+            raise ValueError(
+                f"Joint-rescue contig sizes differ from the input PQS ({source}): "
+                f"{len(missing)} input-only contigs, {len(extra)} unmatched PQS-only contigs, "
+                f"{len(mismatches)} length mismatches. {details}. {hint}"
+            )
     def order(path):
         return (0, int(path.stem)) if path.stem.isdigit() else (1, path.name)
     partition = "q0" if is_pairs and not metadata["is_with_mapq"] else "q1"
@@ -1486,6 +1539,8 @@ class ContactCacheBuilder:
                            mtime_ns=p.stat().st_mtime_ns) for p in shards]
         self.positions = {p.absolute(): i for i, p in enumerate(shards)}
         self.metadata_hash = sha(self.source / "_metadata")
+        self.retired_contigs = (_retired_source_contigs(_source_contig_sizes(source), sizes)
+                                if self.recipe == RECIPE else set())
         self.seen, self.stats = np.zeros(0, dtype=np.uint8), Counter()
         self.pending, self.processed = {}, set()
         self.next_index = 0
@@ -1503,6 +1558,9 @@ class ContactCacheBuilder:
         with timing_step(self.timings, "molecule_ids_and_exposure"):
             ids = frame["read_idx"].unique().to_numpy()
         cleaned, rejected = clean(frame, self.timings)
+        if self.retired_contigs:
+            # Keep parent alignments through whole-molecule overlap/order checks.
+            cleaned = cleaned.filter(~pl.col("chrom").is_in(sorted(self.retired_contigs)))
         H, read_ids = molecule_incidence(cleaned, self.contig_idx, self.sizes, self.mapping_df, self.timings)
         with timing_step(self.timings, "molecule_ids_and_exposure"):
             heldout = split_ids(read_ids)
@@ -2394,7 +2452,7 @@ class CollapsedRescue:
         kprune_threads = max(1, self.threads // max_workers)
         if self.alleletable is not None:
             full_alleletable_data = self.alleletable.data.copy()
-            results = Parallel(n_jobs=max_workers, backend="loky", require=None)(
+            results = Parallel(n_jobs=max_workers, backend=PolarsLimitedLokyBackend(), require=None)(
                 delayed(self._run_single_kprune_static)(
                     hap_group, 
                     groups, 

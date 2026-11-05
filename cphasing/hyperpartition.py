@@ -24,7 +24,6 @@ from itertools import (
     cycle
     )
 from joblib import Parallel, delayed, parallel_backend
-from joblib._parallel_backends import LokyBackend
 from scipy.sparse import hstack, csr_matrix
 from pathlib import Path
 from pprint import pformat
@@ -60,19 +59,11 @@ from .utilities import (
     get_fasta_from_split_contig,
 )
 from ._config import *
+from ._threads import PolarsLimitedLokyBackend as _PolarsLimitedLokyBackend
 
 logger = logging.getLogger(__name__)
 
 # from line_profiler import profile
-
-
-class _PolarsLimitedLokyBackend(LokyBackend):
-    """Keep native thread pools single-threaded inside loky workers."""
-
-    def _prepare_worker_env(self, n_jobs):
-        env = super()._prepare_worker_env(n_jobs)
-        env["POLARS_MAX_THREADS"] = "1"
-        return env
 
 
 @contextmanager

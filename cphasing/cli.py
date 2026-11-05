@@ -15,7 +15,7 @@ import pandas as pd
 import polars as pl
 
 import rich_click as click
-from rich_click import RichCommand
+from rich_click import RichCommand as _RichCommand
 from click.core import ParameterSource
 from click_didyoumean import DYMGroup, DYMCommandCollection
 
@@ -27,6 +27,7 @@ from shutil import which
 
 from . import __version__, __epilog__
 from ._config import *
+from ._threads import configure_polars_threads, polars_thread_budget
 from .core import (
     ClusterTable, 
     CountRE, 
@@ -45,6 +46,22 @@ from .utilities import (
 
 logger = logging.getLogger("cphasing")
 LOG_LEVEL = logging.INFO
+
+
+class RichCommand(_RichCommand):
+    """Set the Polars budget before callbacks validate or read contact inputs."""
+
+    def invoke(self, ctx):
+        threads = ctx.params.get("threads")
+        if threads is not None:
+            try:
+                configure_polars_threads(threads)
+            except ValueError as exc:
+                raise click.UsageError(str(exc)) from exc
+            with polars_thread_budget(threads):
+                return super().invoke(ctx)
+        return super().invoke(ctx)
+
 
 banner = """
    ____      ____  _               _             
@@ -215,7 +232,8 @@ PIPE_OPTION_GROUPS = [
         },
         {
             "name": "Options of Scaffolding",
-            "options": ["--scaffolding-method", "--enable-haplotype-cluster", 
+            "options": ["--scaffolding-method", "--enable-haplotype-cluster",
+                        "--refine-inversions",
                         "--disable-gfa-scaffolding", "--gfa-min-contact-count",
                         "--gfa-min-best-buddy"]
         },
@@ -439,7 +457,8 @@ def cli(verbose, quiet):
     '-prs',
     '--pairs',
     metavar="Pairs",
-    help="4DN pairs file, which generated from `cphasing mapper`, or `cphasing hic mapper`",
+    help=("4DN pairs file or pairs.pqs directory. PQS types are detected from "
+          "metadata; misplaced -pct/-prs inputs are corrected automatically."),
     type=click.Path(exists=True),
     default=None,
     show_default=True
@@ -1188,6 +1207,12 @@ def cli(verbose, quiet):
     show_default=True
 )
 @click.option(
+    "--refine-inversions/--no-refine-inversions",
+    default=True,
+    help="Audit and refine scaffold inversions before HaplotypeAlign (experimental).",
+    show_default=True,
+)
+@click.option(
     '-scaf-method',
     '--scaffolding-method',
     'scaffolding_method',
@@ -1407,7 +1432,8 @@ def pipeline(fasta,
             output_hg,
             outdir,
             threads,
-            meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True):
+            meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True,
+            refine_inversions=True):
     """
     A pipeline of diploid or polyploid phasing and scaffolding (a: pipe).\n
     Also support for haploid scaffolding.
@@ -1456,7 +1482,7 @@ def pipeline(fasta,
 
         
     """
-    from .pipeline.pipeline import run 
+    from .pipeline.pipeline import run, _normalize_pipeline_contact_inputs
     from .utilities import is_fastx
 
     from .mapper import validate_meth_arguments
@@ -1486,6 +1512,11 @@ def pipeline(fasta,
                                    paf, porectable, pairs, hic1, hic2)
         except ValueError as exc:
             raise click.UsageError(str(exc)) from exc
+
+    try:
+        porectable, pairs = _normalize_pipeline_contact_inputs(porectable, pairs)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
 
     if mono_ref:
         if (disable_mono_prepartition
@@ -1620,6 +1651,7 @@ def pipeline(fasta,
             alleles_trim_length=alleles_trim_length,
             kprune_norm_method=kprune_norm_method,
             scaffolding_method=scaffolding_method,
+            refine_inversions=refine_inversions,
             enable_haplotype_cluster=enable_haplotype_cluster,
             n=n,
             use_pairs=use_pairs,
@@ -2830,7 +2862,7 @@ def hcr(fasta, paf, porectable, pairs, depth,
 
     assert paf or porectable or pairs or depth, "The PAF or Pore-C table or 4DN pairs or depth file should be provided at least one."
 
-    os.environ["POLARS_MAX_THREADS"] = f"{threads}"
+    configure_polars_threads(threads)
 
     if pattern in ("None", "None", "none", "NULL", "null", "NA"):
         pattern = None
@@ -5907,6 +5939,12 @@ def fasta_dup(fasta, collapsed_list, output):
     help="Contigs were corrected, used for building agp and fasta."
 )
 @click.option(
+    "--refine-inversions",
+    is_flag=True,
+    default=False,
+    help="Audit and refine scaffold inversions before HaplotypeAlign (experimental).",
+)
+@click.option(
     "-m",
     "--method",
     "-scaf-method",
@@ -6053,6 +6091,20 @@ def fasta_dup(fasta, collapsed_list, output):
 #     'output',
 #     metavar="OUTPUT_SCORE_PATH",
 # )
+@click.option(
+    "--inversion-contacts",
+    type=click.Path(exists=True),
+    default=None,
+    metavar="PAIRS_OR_PQS",
+    help="Raw pairs/PQS with molecule IDs for --refine-inversions; CLM counts are insufficient.",
+)
+@click.option(
+    "--inversion-min-mapq",
+    type=click.IntRange(min=0),
+    default=1,
+    show_default=True,
+    help="Minimum contact mapping quality for inversion refinement.",
+)
 def scaffolding(clustertable, count_re, clm, 
                 split_contacts,
                 gfa_file,
@@ -6079,7 +6131,10 @@ def scaffolding(clustertable, count_re, clm,
                 mutpb,
                 logdist,
                 backbone,
-                threads):
+                threads,
+                refine_inversions=False,
+                inversion_contacts=None,
+                inversion_min_mapq=1):
     """
     Ordering and orientation the contigs (a: sf).
 
@@ -6092,6 +6147,13 @@ def scaffolding(clustertable, count_re, clm,
 
     from .algorithms.scaffolding import AllhicOptimize, HapHiCSort, CPhasingOptimize
     
+    if refine_inversions and inversion_contacts is None:
+        raise click.UsageError("--refine-inversions requires --inversion-contacts with molecule IDs")
+    if inversion_contacts is not None and not refine_inversions:
+        raise click.UsageError("--inversion-contacts requires --refine-inversions")
+    if refine_inversions and threads < 1:
+        raise click.UsageError("--refine-inversions requires --threads >= 1")
+
     if clm is None and split_contacts is None:
         logger.error("The clm (-c) and split_contacts (-sc) not be specified, please specify one of them.")
         sys.exit(-1)
@@ -6162,12 +6224,21 @@ def scaffolding(clustertable, count_re, clm,
         # are expanded to original unitig AGP records after optimization.
         fasta = None
 
+    inversion_refiner = None
+    if refine_inversions:
+        from .algorithms.inversion import ScaffoldInversionRefiner
+        inversion_refiner = ScaffoldInversionRefiner(
+            inversion_contacts, min_mapq=inversion_min_mapq, seed=seed,
+            block_map=prepared.block_map if gfa_processor is not None else None,
+        )
+
     if method == "allhic" and gfa_processor is not None:
         # For contracted GFA blocks, initialize the tour with the remapped
         # contacts, then let ALLHiC resume from that ordering.  This uses the
         # same mature contact sorter as precision mode while preserving the
         # user's explicit ALLHiC optimization request.
         hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
+                                inversion_refiner=inversion_refiner,
                                 ref_guided_paf=ref_guided_paf,
                                 ref_guided_min_mapq=ref_guided_min_mapq,
                                 ref_guided_min_identity=ref_guided_min_identity,
@@ -6181,6 +6252,7 @@ def scaffolding(clustertable, count_re, clm,
         hs.run()
     elif method == "allhic":
         ao = AllhicOptimize(clustertable, count_re, clm,
+                                inversion_refiner=inversion_refiner,
                                 ref_guided_paf=ref_guided_paf,
                                 ref_guided_min_mapq=ref_guided_min_mapq,
                                 ref_guided_min_identity=ref_guided_min_identity,
@@ -6193,6 +6265,7 @@ def scaffolding(clustertable, count_re, clm,
     elif method == "precision":
         assert split_contacts is not None, "split_contacts file must specified by `-sc` parameters"
         co = CPhasingOptimize(clustertable, count_re, clm,
+                                inversion_refiner=inversion_refiner,
                                 ref_guided_paf=ref_guided_paf,
                                 ref_guided_min_mapq=ref_guided_min_mapq,
                                 ref_guided_min_identity=ref_guided_min_identity,
@@ -6208,6 +6281,7 @@ def scaffolding(clustertable, count_re, clm,
         co.run()
     elif method == "fast":
         co = CPhasingOptimize(clustertable, count_re, clm,
+                                inversion_refiner=inversion_refiner,
                                 ref_guided_paf=ref_guided_paf,
                                 ref_guided_min_mapq=ref_guided_min_mapq,
                                 ref_guided_min_identity=ref_guided_min_identity,
@@ -6222,6 +6296,7 @@ def scaffolding(clustertable, count_re, clm,
         co.run()
     elif method == "cphasing":
         co = CPhasingOptimize(clustertable, count_re, clm,
+                                inversion_refiner=inversion_refiner,
                                 ref_guided_paf=ref_guided_paf,
                                 ref_guided_min_mapq=ref_guided_min_mapq,
                                 ref_guided_min_identity=ref_guided_min_identity,
@@ -6234,6 +6309,7 @@ def scaffolding(clustertable, count_re, clm,
         co.run()
     elif method == "haphic":
         hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
+                        inversion_refiner=inversion_refiner,
                         ref_guided_paf=ref_guided_paf,
                         ref_guided_min_mapq=ref_guided_min_mapq,
                         ref_guided_min_identity=ref_guided_min_identity,
@@ -6247,6 +6323,7 @@ def scaffolding(clustertable, count_re, clm,
     elif method == "haphic_fast":
         assert split_contacts is not None, "split_contacts file must specified by `-sc` parameters"
         hs = HapHiCSort(clustertable, count_re, clm, split_contacts,
+                        inversion_refiner=inversion_refiner,
                         ref_guided_paf=ref_guided_paf,
                         ref_guided_min_mapq=ref_guided_min_mapq,
                         ref_guided_min_identity=ref_guided_min_identity,
@@ -7291,7 +7368,7 @@ def pqs_intersect(pqs, bed, min_mapq, output, threads):
 
         output = f"{pairs_prefix}.intersect.pqs"
 
-    p = PQS(threads)
+    p = PQS(threads=threads)
     p.init_read(pqs)
     if not p.is_pairs():
         logger.error("The input file is not a pairs.pqs file.")

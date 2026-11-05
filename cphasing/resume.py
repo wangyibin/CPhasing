@@ -115,6 +115,11 @@ def pipeline_specs(options, reference, contacts, version):
     for stage, names in STAGE_OPTIONS.items():
         config = {name: options[name] for name in names.split()}
         config["version"] = version
+        if stage == "4" and options.get("refine_inversions", True):
+            config["inversion_refinement"] = "regional-v1"
+        if stage == "0.2":
+            # Rebuild FASTA fragments previously sliced with a 1-based start.
+            config["fasta_coordinate_policy"] = "one-based-inclusive-v1"
         if stage == "3":
             # Audit-only partitions must not be reused after enabling application.
             config["allelic_split_policy"] = "apply-v1"

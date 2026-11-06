@@ -253,19 +253,21 @@ class FastBlockModel(BlockModel):
             junctions, endpoints = [], []
             data = view['data']
             for label, layout, edges in (('removed', before, oldedges-newedges), ('added', after, newedges-oldedges)):
+                if not edges:
+                    continue
                 order, signs = layout
                 starts, _ = base.layout(*layout, self.lengths)
                 positions = self.positions(layout)
+                record_a, record_b = positions[view['a']], positions[view['b']]
+                cell_a, cell_b = positions[self.ca], positions[self.cb]
                 for left, right in zip(order[:-1], order[1:]):
                     edge = base.edge(left, signs[left], right, signs[right])
                     if edge not in edges:
                         continue
                     cut = starts[right]-50
                     width = self.cut_window(layout, cut)
-                    a, b = positions[view['a']], positions[view['b']]
-                    ix = np.flatnonzero(((a<cut)!=(b<cut)) & (np.abs(a-cut)<=width) & (np.abs(b-cut)<=width) & view['inter'])
-                    a, b = positions[self.ca], positions[self.cb]
-                    cells = np.flatnonzero(((a<cut)!=(b<cut)) & (np.abs(a-cut)<=width) & (np.abs(b-cut)<=width))
+                    ix = np.flatnonzero(((record_a<cut)!=(record_b<cut)) & (np.abs(record_a-cut)<=width) & (np.abs(record_b-cut)<=width) & view['inter'])
+                    cells = np.flatnonzero(((cell_a<cut)!=(cell_b<cut)) & (np.abs(cell_a-cut)<=width) & (np.abs(cell_b-cut)<=width))
                     record = self.stat(view, values, variance, ix, cells, before, after)
                     record.update(kind=label, edge=list(edge), position_mb=float(cut/1e6), window_bp=width,
                                   supporting_molecules=int(len(np.unique(view['inverse'][ix]))), weight=float(data['weight'][ix].sum()))

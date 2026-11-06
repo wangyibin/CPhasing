@@ -1,4 +1,8 @@
 """One policy for search, third-pool selection, and perturbation benchmarks."""
+from math import isfinite
+
+
+JOINT_BRIDGE_POLICY = 'joint_bridge_v1'
 
 
 def acceptance_reasons(result, decision):
@@ -9,10 +13,20 @@ def acceptance_reasons(result, decision):
     if result.get("broad_distance",{}).get("gain",0.)<0:reasons.append("broad_contact_distance_worse")
     if result.get("uninformed_orientation_changes"):reasons.append("unobservable_orientation")
     supported=set()
+    rescued=False
     for context in result.get("block_contexts",[]):
         enough=all(s["supporting_molecules"]>=minimum for s in context["sides"])
         bridge=context["bridge"]
         enough=enough and bridge["supporting_molecules"]>=minimum
+        abundance=context.get("source_cell_abundance",{})
+        abundance_z=abundance.get("z",float("-inf"))
+        if (result.get("bridge_policy")==JOINT_BRIDGE_POLICY
+                and bridge["z"]<=decision.get("minimum_context_bridge_z",0.)
+                and isfinite(abundance_z) and abundance_z>=decision["minimum_global_z"]):
+            # Do not replace the original diagnostic or waive its coverage.
+            bridge=abundance
+            enough=enough and bridge["supporting_molecules"]>=minimum
+            rescued=True
         positive=bridge["z"]>decision.get("minimum_context_bridge_z",0.)
         undamaged=all(s["z"]>=-decision["local_damage_z"] for s in context["sides"])
         if decision.get("context_side_policy")=="damage_veto":
@@ -26,6 +40,10 @@ def acceptance_reasons(result, decision):
             supported.update(context["endpoints"])
         else:
             reasons.append("block_context_unresolved_or_damaged")
+    if rescued:
+        joint_z=result.get("joint_bridge_shape",{}).get("z",float("-inf"))
+        if not isfinite(joint_z) or joint_z<=decision.get("minimum_context_bridge_z",0.):
+            reasons.append("joint_bridge_shape_not_positive")
     for e in result.get("endpoints",[]):
         if e["kind"]=="added" and e["supporting_molecules"]<minimum and e["endpoint"] not in supported:
             reasons.append("source_endpoint_unresolved")

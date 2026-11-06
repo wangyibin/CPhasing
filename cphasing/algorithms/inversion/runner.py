@@ -17,7 +17,7 @@ from .contacts import POOLS, load_group, prepare_contacts
 from .joint_search import search
 from .kernels import BACKEND
 from .native import inversion_backend, unavailable_reason
-from .regional_model import RegionalModel
+from .joint_bridge_model import JointBridgeModel
 
 
 logger = logging.getLogger(__name__)
@@ -74,7 +74,7 @@ def refine_layout(pools, lengths, config):
         record.update(status="skipped", reason=reason, seconds=time.perf_counter() - started)
         return initial, record
     with threadpool_limits(limits=1):
-        model = RegionalModel(pools["training"], lengths, config["model"])
+        model = JointBridgeModel(pools["training"], lengths, config["model"])
         views = {pool: model.view(pools[pool]) for pool in POOLS}
         model_seconds = time.perf_counter() - started
         layout, audit = search(model, views["training"], views["validation"], initial,

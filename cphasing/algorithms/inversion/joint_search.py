@@ -15,6 +15,8 @@ def key(layout):
 
 def compact_key(layout):
     """Same canonical identity as key(), used only for equality and hashing."""
+    if hasattr(layout,'canonical_key'):
+        return layout.canonical_key()
     o,s=layout
     values=np.asarray(s[o]*(o+1),dtype=np.int32)
     # Unique nonzero signed IDs distinguish both directions at the first item.
@@ -24,6 +26,8 @@ def compact_key(layout):
 
 
 def align(layout, seed, lengths):
+    if hasattr(layout,'aligned'):
+        return layout.aligned(seed,lengths)
     o,s=layout
     if np.sum(lengths[s != seed[1]]) > np.sum(lengths[s == seed[1]]):
         return o[::-1].copy(),-s
@@ -141,6 +145,16 @@ def new_join_count(layout, table):
 
 
 def search(model, training, validation, initial, settings, decision, confirmation=None):
+    # fast_proposals imports the exact proposal helpers above; load it only
+    # after this module is initialized. Missing/stale native builds use the
+    # original proposal and exact scoring paths.
+    from collections import Counter
+    from . import native
+    from .fast_proposals import LazyReversal, proposals as lazy_proposals
+    from .scan_bounds import ScanBounds, ranked_candidates
+
+    propose=lazy_proposals if native.scan_available() else proposals
+    counters=getattr(model,'counters',Counter())
     start=time.perf_counter()
     initial=initial[0].copy(),initial[1].copy()
     current=initial
@@ -157,13 +171,17 @@ def search(model, training, validation, initial, settings, decision, confirmatio
                 return False
         return True
     penalty=decision["complexity_penalty_multiplier"]*np.log(max(model.training_molecules,2))
-    def objective(layout, state=None, step=None):
+    def objective(layout, state=None, step=None, bounds=None):
+        if bounds is not None and bounds.valid and step['kind']=='reversal':
+            return bounds.ticket(layout,step['a'],step['b'])
         changed=new_join_count(layout,initial_joins)
         if state is not None and step['kind']=='reversal' and hasattr(model,'score_reversal'):
             score=model.score_reversal(state,layout,step['a'],step['b'])
         else:
             score=model.score(layout)
         return score-penalty*changed
+    # Keep full_layouts_scored as the historical objective-request count.
+    # bounded_exact_evaluations reports how many tickets needed exact scoring.
     accepted=[];rejected=[];generated=0;scored=0;residual=[];screened_top=[]
     best_score=objective(current)
     for iteration in range(settings["maximum_rounds"]):
@@ -172,36 +190,54 @@ def search(model, training, validation, initial, settings, decision, confirmatio
         for depth in range(settings["joint_depth"]):
             candidates={}
             for state,path in beam:
-                choices,count=proposals(state,model.graph,settings["graph_shortlist"],feasible,
+                proposal_start=time.perf_counter()
+                choices,count=propose(state,model.graph,settings["graph_shortlist"],feasible,
                     complete_scan=depth==0 and settings.get("full_reversal_scan",False))
+                counters['proposal_seconds']+=time.perf_counter()-proposal_start
                 generated+=count
+                bounds=(ScanBounds(model,state,initial_joins,penalty)
+                        if depth==0 and settings.get("full_reversal_scan",False) else None)
+                setup_start=time.perf_counter()
                 for candidate,step in choices:
-                    candidate=align(candidate,initial,model.lengths)
+                    candidate=(candidate.aligned(initial,model.lengths,counters)
+                               if isinstance(candidate,LazyReversal) else align(candidate,initial,model.lengths))
                     k=compact_key(candidate)
                     if k in all_candidates:
                         continue
-                    score=objective(candidate,state,step);scored+=1
+                    score=objective(candidate,state,step,bounds);scored+=1
                     candidates[k]=(candidate,path+[step],score)
+                counters['candidate_setup_seconds']+=time.perf_counter()-setup_start
             all_candidates.update(candidates)
-            ranked=sorted(candidates.values(),key=lambda x:x[2],reverse=True)
-            safe=list(islice((x for x in ranked if feasible(x[0])),max(1,settings["beam_width"]//2)))
+            rank_start=time.perf_counter()
+            safe=list(islice((x for x in ranked_candidates(candidates.values()) if feasible(x[0])),
+                             max(1,settings["beam_width"]//2)))
             safe_keys={compact_key(x[0]) for x in safe}
-            selected=safe+[x for x in ranked if compact_key(x[0]) not in safe_keys]
+            selected=safe+list(islice((x for x in ranked_candidates(candidates.values())
+                if compact_key(x[0]) not in safe_keys),max(0,settings["beam_width"]-len(safe))))
             beam=[(layout,path) for layout,path,_ in selected[:settings["beam_width"]]]
+            counters['beam_rank_seconds']+=time.perf_counter()-rank_start
             if not beam:
                 break
-        ranked=sorted(all_candidates.values(),key=lambda x:x[2],reverse=True)
-        screened_top=list(islice(({"path":p,"objective_gain":float(s-best_score),"candidate_order":l[0].tolist(),"candidate_signs":l[1].tolist(),
-                       "reason":"training endpoint observability or unobservable orientation"}
-                      for l,p,s in ranked if s>best_score and not feasible(l)),4))
-        ranked=[x for x in ranked if feasible(x[0])]
-        # Simple full-score reversals retain a separate training-screen budget.
-        # Reject unsupported breakpoint variants using training only, before
-        # spending the held-out validation comparison budget on a family.
-        simple=[x for x in ranked if len(x[1])==1 and x[1][0]["kind"]=="reversal"]
-        compound=[x for x in ranked if not (len(x[1])==1 and x[1][0]["kind"]=="reversal")]
+        rank_start=time.perf_counter()
+        screened_top=[]
+        for l,p,s in ranked_candidates(all_candidates.values(),best_score):
+            if not feasible(l):
+                screened_top.append({"path":p,"objective_gain":float(s-best_score),
+                    "candidate_order":l[0].tolist(),"candidate_signs":l[1].tolist(),
+                    "reason":"training endpoint observability or unobservable orientation"})
+                if len(screened_top)==4:
+                    break
+        def simple(row):
+            return len(row[1])==1 and row[1][0]["kind"]=="reversal"
         budget=settings.get("training_finalists",128)
-        finalists=simple[:budget//2]+compound[:budget//2]
+        # Scores <= best_score are skipped by the unchanged gain gate below.
+        # Stable lazy ranking preserves both independent finalist budgets.
+        finalists=[]
+        for category in (True,False):
+            ranked=ranked_candidates((x for x in all_candidates.values() if simple(x)==category),best_score)
+            finalists.extend(islice((x for x in ranked if feasible(x[0])),budget//2))
+        del ranked
+        counters['final_rank_seconds']+=time.perf_counter()-rank_start
         chosen=None;round_rejections=[];validated=0
         for candidate,path,score in finalists:
             gain=score-best_score
@@ -248,6 +284,8 @@ def search(model, training, validation, initial, settings, decision, confirmatio
         current,best_score,record=chosen
         record.pop("reasons")
         accepted.append(record)
+    # Keep the public return type as a pair of arrays, even for a lazy winner.
+    current=current[0],current[1]
     return current,{"accepted":accepted,"rejected":rejected,"residual":residual,
                     "training_screened_top":screened_top,
                     "candidate_layouts_generated":generated,"full_layouts_scored":scored,

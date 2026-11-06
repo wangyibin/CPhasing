@@ -70,10 +70,10 @@ class InversionInstallation(unittest.TestCase):
         with patch.dict(os.environ, {'CFLAGS': '-DTEST_FLAG'}):
             inversion.ensure(self.root)
             inversion.ensure(self.root)
-        self.assertEqual(self.build_mock.call_count, 4 + 1)
+        self.assertEqual(self.build_mock.call_count, len(inversion.SOURCES) + 2)
         inversion.paths(self.root)[0].unlink()
         inversion.ensure(self.root)
-        self.assertEqual(self.build_mock.call_count, 6)
+        self.assertEqual(self.build_mock.call_count, len(inversion.SOURCES) + 3)
 
     def test_changed_abi_has_an_independent_artifact_and_cache(self):
         original = inversion.identity()

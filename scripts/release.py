@@ -25,6 +25,9 @@ INSTALLER_FILES = {'scripts/release.py', 'scripts/install_native.py',
 INSTALLER_FILES.update({'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'})
 SOURCE_SUFFIXES = {'.py', '.smk', '.yaml', '.yml', '.json', '.md', '.txt'}
 INVERSION_SOURCE = 'cphasing/algorithms/inversion/_native.c'
+INVERSION_SOURCES = (INVERSION_SOURCE, 'cphasing/algorithms/inversion/_scan.c',
+                     'cphasing/algorithms/inversion/_scan.h',
+                     'cphasing/algorithms/inversion/_input.c', 'cphasing/algorithms/inversion/_input.h')
 
 
 def command(args, cwd=None, capture=False, env=None):
@@ -126,7 +129,7 @@ def runtime_path(name):
         return False
     if name in INSTALLER_FILES:
         return True
-    if name == INVERSION_SOURCE:
+    if name in INVERSION_SOURCES:
         return True
     if len(path.parts) == 1:
         return name in ROOT_FILES
@@ -161,7 +164,7 @@ def copy_runtime(root, stage):
         shutil.copy2(source, dest)
     for required in ('LICENSE', 'pixi.toml', 'pixi.lock', 'requirements.txt',
                      'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py',
-                     'setup.py', 'pyproject.toml', INVERSION_SOURCE,
+                     'setup.py', 'pyproject.toml', *INVERSION_SOURCES,
                      'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'):
         if not (stage / required).is_file():
             raise ValueError('Missing runtime source file: ' + required)

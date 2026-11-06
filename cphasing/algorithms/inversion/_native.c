@@ -4,6 +4,8 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#include "_scan.h"
+#include "_input.h"
 
 #define CONTEXT_NAME "cphasing.inversion.score"
 
@@ -151,6 +153,14 @@ error:
 static PyMethodDef methods[] = {
     {"prepare", prepare, METH_VARARGS, "Retain and validate constant model buffers."},
     {"score", score, METH_VARARGS, "Recompute crossing cells and reduce in reference order."},
+    {"prepare_bounds", inversion_prepare_bounds, METH_VARARGS, "Retain checked full-scan bound buffers."},
+    {"reversal_bounds", inversion_reversal_bounds, METH_VARARGS, "Compute conservative interval score bounds."},
+    {"ordered_sums", inversion_ordered_sums, METH_VARARGS, "Probe compatibility with NumPy's pairwise sum."},
+    {"graph_reversals", inversion_graph_reversals, METH_VARARGS, "Score reversal endpoint graphs in reference order."},
+    {"input_hash_strings", inversion_hash_strings, METH_VARARGS, "Hash Arrow strings with exact BLAKE2b-64 molecule IDs."},
+    {"input_map_points", inversion_map_points, METH_VARARGS, "Map contact endpoints through checked interval buffers."},
+    {"input_partition_ids", inversion_partition_ids, METH_VARARGS, "Partition molecule IDs by their high bits."},
+    {"input_radix_count", inversion_radix_count, METH_VARARGS, "Sort a molecule bucket and count exact multiplicities."},
     {NULL, NULL, 0, NULL}
 };
 

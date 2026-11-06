@@ -19,7 +19,10 @@ class InversionBuildExt(build_ext):
 setup(
     ext_modules=[Extension(
         "cphasing.algorithms.inversion._native",
-        ["cphasing/algorithms/inversion/_native.c"],
+        ["cphasing/algorithms/inversion/_native.c",
+         "cphasing/algorithms/inversion/_scan.c",
+         "cphasing/algorithms/inversion/_input.c"],
+        depends=["cphasing/algorithms/inversion/_scan.h", "cphasing/algorithms/inversion/_input.h"],
         optional=True,
     )],
     cmdclass={"build_ext": InversionBuildExt},

@@ -21,7 +21,8 @@ import sysconfig
 import tempfile
 
 PACKAGE = Path('cphasing/algorithms/inversion')
-SOURCES = ('setup.py', 'pyproject.toml', str(PACKAGE / '_native.c'))
+SOURCES = ('setup.py', 'pyproject.toml', *(str(PACKAGE / name) for name in
+           ('_native.c', '_scan.c', '_scan.h', '_input.c', '_input.h')))
 BUILD_ENV = ('CC', 'CPP', 'CFLAGS', 'CPPFLAGS', 'LDFLAGS', 'LDSHARED')
 POLICY = 1
 
@@ -127,6 +128,12 @@ def check_score(root, binary, installed=False):
         spec = importlib.util.spec_from_file_location('_native', binary)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+    if not all(hasattr(module, name) for name in (
+            'prepare_bounds', 'reversal_bounds', 'ordered_sums', 'graph_reversals')):
+        raise ValueError('Native inversion extension lacks the full-scan kernels; rebuild it.')
+    if not all(hasattr(module, name) for name in (
+            'input_hash_strings', 'input_map_points', 'input_partition_ids', 'input_radix_count')):
+        raise ValueError('Native inversion extension lacks the PQS input kernels; rebuild it.')
     rng = np.random.default_rng(812)
     ca, cb = np.triu_indices(8, 1)
     ca, cb = ca.astype(np.int32), cb.astype(np.int32)
@@ -149,7 +156,44 @@ def check_score(root, binary, installed=False):
             actual, updates = module.score(context, inside, old, positions)
             if np.float64(actual).tobytes() != expected.tobytes() or updates != int(changed.sum()):
                 raise ValueError('Native inversion score differs from the ordered NumPy reference.')
-    print('Inversion native load and ordered-score checks passed: ' + str(binary))
+    # Tiny wrapper/graph check. The runtime separately checks the installed
+    # NumPy reduction order at every pairwise boundary before using this path.
+    graph = rng.normal(size=(4, 4))
+    right, left = np.array([1, 3], np.int32), np.array([0, 2], np.int32)
+    a, b = np.array([0, 0, 1], np.int32), np.array([0, 1, 1], np.int32)
+    scores = np.empty(3)
+    module.graph_reversals(right, left, graph.ravel(), a, b, scores)
+    if not np.array_equal(scores, graph[[0, 2, 1], [2, 1, 3]]):
+        raise ValueError('Native inversion graph scores differ from the reference.')
+    prefix = b'42\0\0'
+    strings = [b'read-1', 'read-α'.encode(), b'x' * 129]
+    data = np.frombuffer(b''.join(strings), np.uint8)
+    offsets = np.array([0, *np.cumsum([len(value) for value in strings])], np.int64)
+    hashed = np.empty(len(strings), np.uint64)
+    module.input_hash_strings(data, offsets, np.ones(len(strings), np.uint8), np.frombuffer(prefix, np.uint8), hashed)
+    expected = [int.from_bytes(hashlib.blake2b(prefix + value, digest_size=8).digest(), 'little') for value in strings]
+    if not np.array_equal(hashed, np.array(expected, np.uint64)):
+        raise ValueError('Native PQS molecule hashes differ from hashlib.')
+    values = np.array([1, 2, 1, 1 << 63], np.uint64)
+    partitioned, offsets = np.empty_like(values), np.empty(65, np.int64)
+    module.input_partition_ids(values, 6, partitioned, offsets)
+    for bucket in range(64):
+        if not np.array_equal(partitioned[offsets[bucket]:offsets[bucket + 1]], values[values >> 58 == bucket]):
+            raise ValueError('Native PQS molecule partition differs from the reference.')
+    summary = np.empty(7, np.uint64)
+    module.input_radix_count(partitioned, summary)
+    if not np.array_equal(partitioned, np.sort(values)) or not np.array_equal(summary, [3, 1, 2, 1, 1, 1, 0]):
+        raise ValueError('Native PQS molecule counts differ from the reference.')
+    dtype = np.dtype([(key, '<i8') for key in ('low', 'high', 'start', 'end', 'offset', 'length')]
+                     + [(key, '<i4') for key in ('orientation', 'sign', 'group', 'node')])
+    intervals = np.array([(0, 10, 0, 10, 0, 10, 1, -1, 0, 1)], dtype=dtype)
+    groups, nodes, points = np.empty(3, np.int32), np.empty(3, np.int32), np.empty(3)
+    module.input_map_points(np.zeros(3, np.int32), np.array([1, 10, 11], np.int64), np.ones(3, np.uint8),
+                            np.array([0, 1], np.int64), intervals.view(np.uint8), groups, nodes, points)
+    if (not np.array_equal(groups, [0, 0, -1]) or not np.array_equal(nodes, [1, 1, -1])
+            or not np.array_equal(points, [9.5, .5, 0.])):
+        raise ValueError('Native PQS endpoint mapping differs from the reference.')
+    print('Inversion native load, ordered-score and PQS input checks passed: ' + str(binary))
 
 
 def build(root, work, log, portable=False):

@@ -18,7 +18,13 @@ def positions(order, signs, lengths, u, x):
 
 
 def penalty(distance):
-    return np.log1p(np.asarray(distance)[:, None] / SCALES).mean(axis=1)
+    distance = np.asarray(distance)
+    distance = distance.astype(np.result_type(distance.dtype, SCALES.dtype), copy=False)
+    # Match the three-column mean's addition order without an N x 3 array.
+    result = np.log1p(distance / SCALES[0])
+    for scale in SCALES[1:]:
+        result += np.log1p(distance / scale)
+    return result / len(SCALES)
 
 
 def reverse(order, signs, a, b):

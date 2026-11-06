@@ -28,7 +28,7 @@ class ReleasePackaging(unittest.TestCase):
         self.git('config', 'user.email', 'release-test@example.invalid')
         for name in ('LICENSE', 'pixi.toml', 'pixi.lock', 'requirements.txt',
                      'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py',
-                     'setup.py', 'pyproject.toml', release.INVERSION_SOURCE,
+                     'setup.py', 'pyproject.toml', *release.INVERSION_SOURCES,
                      'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'):
             self.write(name, '# fixture\n')
         self.write('cphasing/__init__.py', '__version__ = \"0.3.3.r313\"\n')
@@ -167,7 +167,8 @@ cargo() {
         self.assertTrue((stage / 'scripts/native-build/pixi.toml').exists())
         self.assertTrue((stage / 'scripts/inversion_native.py').exists())
         self.assertTrue((stage / 'scripts/inversion-build/pixi.toml').exists())
-        self.assertTrue((stage / 'cphasing/algorithms/inversion/_native.c').exists())
+        for name in release.INVERSION_SOURCES:
+            self.assertTrue((stage / name).exists())
         self.assertFalse((stage / 'cphasing/algorithms/inversion/_native.cpython-312-old.so').exists())
         self.assertFalse((stage / 'bin/_chromap').exists())
         self.assertFalse((stage / 'vendor').exists())
@@ -179,9 +180,12 @@ cargo() {
             release.copy_runtime(self.root, self.root / 'staging')
 
     def test_missing_inversion_source_is_rejected_before_building(self):
-        (self.root / release.INVERSION_SOURCE).unlink()
-        with self.assertRaisesRegex(ValueError, '_native.c'):
-            release.copy_runtime(self.root, self.root / 'staging')
+        for index, name in enumerate(release.INVERSION_SOURCES):
+            path = self.root / name
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, Path(name).name):
+                release.copy_runtime(self.root, self.root / f'staging-{index}')
+            self.write(name, '# fixture\n')
 
     @staticmethod
     def fake_build(specs, work, stage, jobs):

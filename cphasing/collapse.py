@@ -2444,8 +2444,10 @@ class CollapsedRescue:
                 "Cannot rescue collapsed contigs: the cluster table contains no groups."
             )
         logger.info(f"Segmenting rescue into {total_hap_groups} homological groups to parallelize kprune...")
-        kprune_workdir = Path("collapsed_kprune_workdir")
+        # Reused workers may still have a previous pipeline stage's cwd.
+        kprune_workdir = Path("collapsed_kprune_workdir").resolve()
         kprune_workdir.mkdir(exist_ok=True)
+        log_dir = str(Path(self.log_dir).resolve())
     
 
         max_workers = min(self.threads, total_hap_groups, 8) 
@@ -2467,7 +2469,7 @@ class CollapsedRescue:
                     extract_incidence_matrix2(self.H, [vertices_idx[c] for c in dict.fromkeys(list_flatten(groups)) if c in vertices_idx])[0],
                     all_collapsed, 
                     str(kprune_workdir), 
-                    self.log_dir
+                    log_dir
                 )
                 for hap_group, groups in self.hap_groups.items()
             )

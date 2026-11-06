@@ -1,11 +1,18 @@
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import numpy as np
 import pandas as pd
 import pytest
 from click.testing import CliRunner
+from joblib import Parallel, delayed
 
 from cphasing import cli as cli_module
 from cphasing import collapse as collapse_module
 from cphasing.algorithms import hypergraph as hypergraph_module
+from cphasing._threads import PolarsLimitedLokyBackend
 from cphasing.collapse import CollapsedRescue
 from cphasing.core import ClusterTable
 
@@ -208,6 +215,66 @@ def test_rescue_preserves_members_excluded_from_rescue_graph(
 
 class EmptyClusterTable:
     data = {}
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_rescue_kprune_uses_current_stage_paths_with_reused_workers(
+    tmp_path, monkeypatch, threads,
+):
+    previous_stage = tmp_path / "2.prepare"
+    current_stage = tmp_path / "3.hyperpartition"
+    previous_stage.mkdir()
+    current_stage.mkdir()
+    monkeypatch.chdir(current_stage)
+    names = ["a", "b", "c", "d"]
+    sizes = dict.fromkeys(names, 1000)
+    edges = hypergraph_module.HyperEdges(
+        idx=dict(zip(names, range(len(names)))), row=np.arange(4),
+        col=np.array([0, 0, 1, 1]), count=np.ones(4),
+        contigsizes=sizes, mapq=[],
+    )
+    groups = {"Chr1g1": ["a"], "Chr1g2": ["b"],
+              "Chr2g1": ["c"], "Chr2g2": ["d"]}
+    clusters = ClusterTable.from_dict(groups)
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters,
+        alleletable=SimpleNamespace(data=pd.DataFrame(
+            {1: ["a", "c"], 2: ["b", "d"], "similarity": [.99, .99]})),
+        contigsizes=pd.DataFrame({"length": sizes}),
+        collapsed_contigs=pd.DataFrame({"CN": [1, 1]}, index=["a", "c"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, threads=threads,
+    )
+    original_worker = CollapsedRescue._run_single_kprune_static
+
+    def fake_kprune(command, log):
+        # Exercise real worker input writes and log creation without running Rust.
+        for name in (command[2], command[3], command[8]):
+            assert Path(name).is_file()
+        Path(command[4]).write_text("")  # A valid result with no pruned contacts.
+        Path(log).write_text(str(Path.cwd()))
+        return 0
+
+    def run_worker(*args):
+        # Cloudpickle can give the saved function its own globals dictionary.
+        with patch.dict(original_worker.__globals__, run_cmd=fake_kprune):
+            return original_worker(*args)
+
+    monkeypatch.setattr(CollapsedRescue, "_run_single_kprune_static", staticmethod(run_worker))
+    # Reuse workers started in an earlier stage after the parent changes directory.
+    monkeypatch.chdir(previous_stage)
+    with Parallel(n_jobs=threads, backend=PolarsLimitedLokyBackend(),
+                  initializer=os.chdir, initargs=(str(previous_stage),)) as workers:
+        assert workers(delayed(os.getcwd)() for _ in range(threads)) == [str(previous_stage)] * threads
+        monkeypatch.chdir(current_stage)
+        monkeypatch.setattr(collapse_module, "Parallel", lambda **kwargs: workers)
+        rescue.rescue()
+
+    expected_cwd = current_stage if threads == 1 else previous_stage
+    for family in ("Chr1", "Chr2"):
+        assert (current_stage / "logs" / f"collapsed.kprune.{family}.log").read_text() == str(expected_cwd)
+    assert ClusterTable(current_stage / "collapsed.rescue.clusters.txt").data == groups
+    assert not (current_stage / "collapsed_kprune_workdir").exists()
+    assert list(previous_stage.iterdir()) == []
 
 
 def test_rescue_rejects_non_positive_threads(tmp_path, monkeypatch):

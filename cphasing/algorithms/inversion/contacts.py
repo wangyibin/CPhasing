@@ -268,6 +268,13 @@ def _count_molecules(paths, directory):
     ids = ids[starts]
     np.save(Path(directory) / "molecule_ids.npy", ids)
     np.save(Path(directory) / "molecule_counts.npy", counts)
+    # Many Hi-C inputs have one pair per molecule. Verify uniformity globally,
+    # including trans/unplaced pairs, before avoiding per-group ID lookups.
+    uniform = Path(directory) / "molecule_uniform_count.npy"
+    if len(counts) and np.all(counts == counts[0]):
+        np.save(uniform, counts[0])
+    else:
+        uniform.unlink(missing_ok=True)
     return {"molecules": len(ids), "pool_molecules": {name: int(np.sum(_pool_mask(ids, name))) for name in POOLS}}
 
 
@@ -289,6 +296,17 @@ def _input_thread_limits():
 
 
 def prepare_contacts(path, groups, directory, min_mapq=1, seed=42, block_map=None, threads=1):
+    """Prepare contacts with the available backend, preserving global weights."""
+    if threads < 1:
+        raise ValueError("Contact preparation requires --threads >= 1.")
+    from .native import input_available
+    if Path(path).is_dir() and input_available():
+        from .fast_input import prepare_contacts as prepare_pqs
+        return prepare_pqs(path, groups, directory, min_mapq, seed, block_map, threads)
+    return _prepare_contacts_columnar(path, groups, directory, min_mapq, seed, block_map, threads)
+
+
+def _prepare_contacts_columnar(path, groups, directory, min_mapq=1, seed=42, block_map=None, threads=1):
     """Map shards with Polars, retaining source order and global molecule weights."""
     if threads < 1:
         raise ValueError("Contact preparation requires --threads >= 1.")
@@ -339,8 +357,6 @@ def _pool_mask(ids, pool):
 
 
 def load_group(files, directory):
-    ids = np.load(Path(directory) / "molecule_ids.npy", mmap_mode="r")
-    counts = np.load(Path(directory) / "molecule_counts.npy", mmap_mode="r")
     parts = []
     for path in files:
         if Path(path).suffix == ".bin":
@@ -352,5 +368,15 @@ def load_group(files, directory):
     data = {key: np.concatenate([part[key] for part in parts]) for key in parts[0]} if parts else {
         key: np.array([], dtype=dtype) for key, dtype in (("u", np.int32), ("v", np.int32),
             ("x", float), ("y", float), ("read_id", np.uint64))}
-    data["weight"] = 1.0 / counts[np.searchsorted(ids, data["read_id"])]
-    return {pool: {key: values[_pool_mask(data["read_id"], pool)] for key, values in data.items()} for pool in POOLS}
+    uniform = Path(directory) / "molecule_uniform_count.npy"
+    if uniform.exists():
+        data["weight"] = np.full(len(data["read_id"]), 1.0 / np.load(uniform).item())
+    else:
+        ids = np.load(Path(directory) / "molecule_ids.npy", mmap_mode="r")
+        counts = np.load(Path(directory) / "molecule_counts.npy", mmap_mode="r")
+        data["weight"] = 1.0 / counts[np.searchsorted(ids, data["read_id"])]
+    pools = {}
+    for pool in POOLS:
+        mask = _pool_mask(data["read_id"], pool)
+        pools[pool] = {key: values[mask] for key, values in data.items()}
+    return pools

@@ -18,7 +18,8 @@ native_only = pytest.mark.skipif(native._native is None, reason='Optional C exte
 def normalized(value):
     if isinstance(value, dict):
         return {k: normalized(v) for k, v in value.items()
-                if k not in ('seconds', 'inversion_kernel') and not k.endswith('_seconds')}
+                if k not in ('seconds', 'inversion_kernel', 'performance_counters')
+                and not k.endswith('_seconds')}
     if isinstance(value, list):
         return [normalized(v) for v in value]
     return value

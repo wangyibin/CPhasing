@@ -1,6 +1,7 @@
 """Optional fused scorer; model buffers live for one chromosome/worker."""
 import os
 from pathlib import Path
+import sys
 import numpy as np
 
 from .kernels import BACKEND
@@ -24,6 +25,18 @@ def inversion_backend():
     # The native kernel is validated against the ordered NumPy fallback. Keep
     # the existing Numba path intact when Numba is installed.
     return 'native' if _native is not None and BACKEND == 'numpy' else BACKEND
+
+
+def scan_available():
+    """Older optional builds remain usable for scoring, without scan bounds."""
+    return inversion_backend() == 'native' and all(hasattr(_native, name) for name in (
+        'prepare_bounds', 'reversal_bounds', 'ordered_sums', 'graph_reversals'))
+
+
+def input_available():
+    """PQS kernels are independent of the NumPy/Numba scoring backend."""
+    return sys.byteorder == 'little' and _native is not None and all(hasattr(_native, name) for name in (
+        'input_hash_strings', 'input_map_points', 'input_partition_ids', 'input_radix_count'))
 
 
 class NativeKernel:

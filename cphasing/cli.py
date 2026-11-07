@@ -6369,6 +6369,8 @@ def scaffolding(clustertable, count_re, clm,
         )
     else:
         output_agp = output
+    if inversion_refiner is not None and original_fasta is not None:
+        inversion_refiner.write_protection(output_agp, f"{output_agp}.inversion.json")
     if Path(output_agp).exists():
         try:
             statagp.main(args=[

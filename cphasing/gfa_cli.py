@@ -337,6 +337,10 @@ def redundant_contigs(gfa, percent, output):
     help="With contacts, preserve legacy gap connections before incremental refinement; never retrim existing gapless joins.",
 )
 @click.option(
+    "--inversion-protection", type=click.Path(exists=True, dir_okay=False),
+    help="AGP-bound .inversion.json from scaffolding; defer conflicting legacy flips to contact-supported reordering.",
+)
+@click.option(
     "--audit", type=click.Path(dir_okay=False),
     help="Evidence-guided JSON audit path (default: OUTPUT.audit.json; explicit path for stdout).",
 )
@@ -350,8 +354,9 @@ def redundant_contigs(gfa, percent, output):
 def reassemble(agp, gfa, disable_reassemble, disable_remove_redundant, percent, 
                 chimeric_bed, max_path_hops, max_path_bp, output, split_contacts,
                 restore_missing, contig_sizes, local_reorder, extend_ends,
-                min_contact_count, min_score_ratio, max_search_states, audit, legacy_first):
-    if (restore_missing or local_reorder or extend_ends or contig_sizes or audit) and not split_contacts:
+                min_contact_count, min_score_ratio, max_search_states, audit, legacy_first,
+                inversion_protection=None):
+    if (restore_missing or local_reorder or extend_ends or contig_sizes or audit or inversion_protection) and not split_contacts:
         raise click.UsageError("These evidence-guided options require --split-contacts")
     if restore_missing and not contig_sizes:
         raise click.UsageError("--restore-missing requires --contig-sizes")
@@ -377,7 +382,8 @@ def reassemble(agp, gfa, disable_reassemble, disable_remove_redundant, percent,
                           min_score_ratio=min_score_ratio,
                           max_search_states=max_search_states,
                           audit=audit,
-                          legacy_first=legacy_first)
+                          legacy_first=legacy_first,
+                          inversion_protection=inversion_protection)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
 

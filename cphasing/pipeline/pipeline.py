@@ -739,9 +739,11 @@ def _resolve_resume_agp(workdir, corrected=False, reassembled=False,
 _SCAFFOLDING_INTERMEDIATE_FILES = (
     "groups.scaffolding.agp",
     "groups.scaffolding.agp.stat",
+    "groups.scaffolding.agp.inversion.json",
     "groups.scaffolding.asm.fasta",
     "groups.corrected.agp",
     "groups.corrected.agp.stat",
+    "groups.corrected.agp.inversion.json",
     "groups.reassemble.agp",
     "groups.reassemble.agp.stat",
     "groups.reassemble.agp.audit.json",
@@ -3062,6 +3064,13 @@ def run(fasta,
                 )
             _validate_agp(corrected_agp)
             current_agp = corrected_agp
+            if refine_inversions:
+                generated_protection = f"{generated_corrected_agp}.inversion.json"
+                corrected_protection = f"{corrected_agp}.inversion.json"
+                os.replace(generated_protection, corrected_protection)
+                _append_command_script(
+                    "scaffolding.cmd.sh", ["mv", generated_protection, corrected_protection], output_dir,
+                )
         else:
             _validate_scaffolding_stage_output(scaffolding_agp)
             current_agp = scaffolding_agp
@@ -3073,6 +3082,8 @@ def run(fasta,
             input_args = [current_agp, gfa, "-o", reassemble_agp,
                           "--split-contacts", f"../{split_contacts}",
                           "--contig-sizes", f"../{contigsizes}"]
+            if refine_inversions:
+                input_args.extend(["--inversion-protection", f"{current_agp}.inversion.json"])
             if corrected:
                 try:
                     input_args.extend(["--chimeric-bed", f"../0.2.correct/{break_bed}"])

@@ -22,12 +22,14 @@ DEFAULTS = {
     },
     "decision": {
         "minimum_global_z": 3.9500802337461303,
+        "minimum_shape_z": 1.0,
         "local_damage_z": 3.0,
         "minimum_new_join_molecules": 10,
         "minimum_relative_gain": 0.0001,
         "complexity_penalty_multiplier": 0.5,
         "minimum_context_bridge_z": 0.0,
         "context_side_policy": "damage_veto",
+        "joint_bridge_shape_policy": "damage_veto",
         "family_alpha": 0.05,
     },
 }

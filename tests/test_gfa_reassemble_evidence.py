@@ -290,9 +290,24 @@ class EvidenceReassemblyTests(unittest.TestCase):
                          f"../{self.root.parent.name}/{self.root.name}/sizes.tsv")
         args[args.index("--split-contacts") + 1] = str(self.contacts)
         args[args.index("--contig-sizes") + 1] = str(self.sizes)
+        # Execute the pipeline's actual refinement branch and pass its bound
+        # sidecar through the real CLI, including an empty protection set.
+        from cphasing.algorithms.inversion.protection import write_protection
+        write_protection(self.agp, str(self.agp) + ".inversion.json", [], {},
+                         {"model": {"resolution_bp": 250000}})
+        branches = [node for node in ast.walk(ast.parse(source.read_text()))
+                    if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+                    and node.test.id == "refine_inversions"
+                    and any(isinstance(item, ast.Constant) and item.value == "--inversion-protection"
+                            for item in ast.walk(node))]
+        self.assertEqual(len(branches), 1)
+        exec(compile(ast.Module(body=branches, type_ignores=[]), str(source), "exec"),
+             dict(refine_inversions=True, input_args=args, current_agp=str(self.agp)))
+        self.assertIn("--inversion-protection", args)
         result = CliRunner().invoke(reassemble, args)
         self.assertEqual(result.exit_code, 0, str(result.exception) + result.output)
         report = json.loads(Path(str(target) + ".audit.json").read_text())
+        self.assertEqual(report["inversion_protection"]["protected_components"], [])
         self.assertTrue(all(report["parameters"][key]
                             for key in ("restore_missing", "local_reorder", "extend_ends")))
 

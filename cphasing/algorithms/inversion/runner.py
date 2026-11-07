@@ -113,8 +113,19 @@ class ScaffoldInversionRefiner:
         self.block_map = Path(block_map).absolute() if block_map else None
         self.min_mapq = min_mapq
         self.seed = seed
+        self._completed = None
+
+    def write_protection(self, agp, output):
+        from .protection import write_protection
+
+        if self._completed is None:
+            raise ValueError("No completed inversion refinement is available for this AGP")
+        groups, records, config, directory = self._completed
+        return write_protection(agp, output, groups, records, config,
+                                block_map=self.block_map, run_directory=directory)
 
     def run(self, tours, lengths, threads=8):
+        self._completed = None
         started = time.perf_counter()
         groups = read_tours(tours, lengths)
         if not groups:
@@ -203,6 +214,11 @@ class ScaffoldInversionRefiner:
                        "backend": BACKEND, "inversion_kernel": inversion_backend(), "output": str(output)}
             _dump(output / "summary.json", summary)
             _dump(self.output_dir / "latest.json", summary)
+            # Retain only provenance, not the potentially large search audits,
+            # while downstream alignment and AGP construction are running.
+            provenance = {index: {key: record[key] for key in ("status", "order", "signs")}
+                          for index, record in records.items()}
+            self._completed = (groups, provenance, config, output)
             logger.info("Inversion refinement: %d/%d groups changed in %.2f s; audit: %s",
                         summary["changed"], len(groups), summary["total_seconds"], output)
             return summary

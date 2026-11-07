@@ -1,5 +1,5 @@
 
-## [v0.3.7] - 2026-09-20
+## [v0.4.0] - 2026-09-20
 #### Enhancement
 - `prepartition`: Improved the total length of successfully clustered contigs.
 - `pipeline`: 

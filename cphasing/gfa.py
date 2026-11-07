@@ -2206,6 +2206,8 @@ class Gfa:
         legacy_first=True,
         _gap_only=False,
         _events=None,
+        inversion_protection=None,
+        _protected_orientations=None,
     ):
         from collections import defaultdict
 
@@ -2227,10 +2229,10 @@ class Gfa:
                 local_reorder, extend_ends, min_contact_count, min_score_ratio,
                 max_path_hops, max_path_bp, max_search_states,
                 remove_redundant, redundant_perc, audit,
-                legacy_first,
+                legacy_first, inversion_protection,
             ).run(in_agp, out_agp)
-        if contig_sizes is not None or audit is not None:
-            raise ValueError("contig-sizes and audit require split-contacts")
+        if contig_sizes is not None or audit is not None or inversion_protection is not None:
+            raise ValueError("contig-sizes, audit and inversion-protection require split-contacts")
 
         if max_path_hops < 1:
             raise ValueError("max_path_hops must be at least 1")
@@ -2420,6 +2422,15 @@ class Gfa:
                             continue
 
                     if v_str != v_expected_str:
+                        if _gap_only and v in (_protected_orientations or {}).get(chr_name, set()):
+                            # Topology alone must not undo an independently
+                            # supported inversion. Contact-supported block
+                            # reordering below can still reconsider this join.
+                            if _events is not None:
+                                _events.append(dict(operation="legacy", reason="orientation_conflict_deferred",
+                                    scaffold=chr_name, path=path.segments,
+                                    previous_target_orientation=v_str))
+                            continue
                         if _gap_only and i2 + 1 < len(cseq) and cseq[i2 + 1]["type"] == "W":
                             # Flipping just the first component breaks an
                             # existing gapless block. Leave this to block-level
@@ -2774,7 +2785,8 @@ class _GfaReassembly:
 
     def __init__(self, graph, contacts, restore_missing, sizes, local_reorder,
                  extend_ends, min_count, ratio, hops, bp, states,
-                 remove_redundant, redundant_perc, audit, legacy_first=True):
+                 remove_redundant, redundant_perc, audit, legacy_first=True,
+                 inversion_protection=None):
         if contacts is None:
             raise ValueError("Evidence-guided reassembly requires --split-contacts")
         if restore_missing and sizes is None:
@@ -2795,6 +2807,7 @@ class _GfaReassembly:
         self.remove_redundant, self.redundant_perc = remove_redundant, redundant_perc
         self.audit_file = audit
         self.legacy_first = legacy_first
+        self.inversion_protection = inversion_protection
         self.links = {link.key: link for link in graph.iter_physical_links()}
         self.counts = defaultdict(float)
         self.sizes = None
@@ -3243,10 +3256,13 @@ class _GfaReassembly:
                        source=c["source"], min_contacts=c["support"], overlap_trim_bp=spelled[1])
 
     def run(self, in_agp, out_agp):
-        output_name = getattr(out_agp, "name", None) if hasattr(out_agp, "write") else str(out_agp)
+        # Probing LazyFile.write opens/truncates Click outputs. Inspect only
+        # their name until alias checks and input validation have succeeded.
+        output_name = os.fspath(out_agp) if isinstance(out_agp, (str, os.PathLike)) else getattr(out_agp, "name", None)
         output_path = Path(output_name) if output_name and not str(output_name).startswith("<") else None
         report_path = Path(self.audit_file) if self.audit_file else (Path(str(output_path) + ".audit.json") if output_path else None)
-        inputs = [Path(p).resolve() for p in (in_agp, self.g.file, self.contacts_file, self.sizes_file) if p is not None]
+        inputs = [Path(p).resolve() for p in (in_agp, self.g.file, self.contacts_file, self.sizes_file,
+                                             self.inversion_protection) if p is not None]
         destinations = [p.resolve() for p in (output_path, report_path, Path(str(output_path) + ".stat") if output_path else None) if p is not None]
         aliases = any(a.exists() and b.exists() and os.path.samefile(a, b)
                       for a in destinations for b in inputs)
@@ -3254,6 +3270,10 @@ class _GfaReassembly:
                        for a, b in itertools.combinations(destinations, 2))
         if aliases or len(set(destinations)) != len(destinations) or set(destinations) & set(inputs):
             raise ValueError("AGP output, audit and stat paths must be distinct from each other and all inputs")
+        protected, protection_audit = {}, None
+        if self.inversion_protection is not None:
+            from .algorithms.inversion.protection import load_protection
+            protected, protection_audit = load_protection(self.inversion_protection, in_agp)
         if self.sizes_file is not None:
             self.sizes = {}
             with open(self.sizes_file) as stream:
@@ -3306,6 +3326,7 @@ class _GfaReassembly:
                     redundant_perc=self.redundant_perc,
                     max_path_hops=min(5, self.hops), max_path_bp=self.bp,
                     _gap_only=True, _events=self.events,
+                    _protected_orientations=protected,
                 )
                 baseline.seek(0)
                 objects = self.read_agp(baseline)
@@ -3364,6 +3385,8 @@ class _GfaReassembly:
                          "Source-level contacts do not establish haplotype-specific phase",
                          "No new biological copy number is inferred; missing sources are restored at most once"],
         )
+        if protection_audit is not None:
+            report["inversion_protection"] = protection_audit
         out = out_agp if hasattr(out_agp, "write") else open(out_agp, "w")
         try:
             for obj, rows in objects.items():

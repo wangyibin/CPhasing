@@ -203,7 +203,8 @@ def test_standalone_cli_requires_raw_contacts_and_default_is_disabled(tmp_path):
     assert flag.default is False
 
 
-def test_pipeline_default_invalidates_unrefined_scaffolds_and_downstream(tmp_path):
+@pytest.mark.parametrize('previous_policy', [None, 'regional-v1'])
+def test_pipeline_default_invalidates_unrefined_scaffolds_and_downstream(tmp_path, previous_policy):
     from cphasing.resume import PipelineResume, STAGE_DIRS, pipeline_specs, snapshot_options
     module = importlib.import_module("cphasing.pipeline.pipeline")
     options = {name: parameter.default if parameter.default is not inspect.Parameter.empty else None
@@ -215,13 +216,15 @@ def test_pipeline_default_invalidates_unrefined_scaffolds_and_downstream(tmp_pat
     contacts = tmp_path / "input.pairs"
     contacts.touch()
     after = pipeline_specs(snapshot_options(options), reference, [contacts], "test")
-    assert after["4"]["config"]["inversion_refinement"] == "regional-v1"
+    assert after["4"]["config"]["inversion_refinement"] == "regional-v2-bridge-damage-gfa-protection"
     del options["refine_inversions"]
     assert pipeline_specs(snapshot_options(options), reference, [contacts], "test") == after
     options["refine_inversions"] = False
     before = pipeline_specs(snapshot_options(options), reference, [contacts], "test")
     assert "inversion_refinement" not in before["4"]["config"]
     assert [stage for stage in before if before[stage] != after[stage]] == ["4"]
+    if previous_policy:
+        before["4"]["config"]["inversion_refinement"] = previous_policy
 
     tracker = PipelineResume(tmp_path, before, {"2", "3", "4", "5", "6"}, set())
     for stage, spec in before.items():

@@ -116,7 +116,7 @@ def pipeline_specs(options, reference, contacts, version):
         config = {name: options[name] for name in names.split()}
         config["version"] = version
         if stage == "4" and options.get("refine_inversions", True):
-            config["inversion_refinement"] = "regional-v1"
+            config["inversion_refinement"] = "regional-v2-bridge-damage-gfa-protection"
         if stage == "0.2":
             # Rebuild FASTA fragments previously sliced with a 1-based start.
             config["fasta_coordinate_policy"] = "one-based-inclusive-v1"

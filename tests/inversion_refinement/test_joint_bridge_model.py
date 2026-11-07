@@ -31,22 +31,92 @@ def supported_rescue():
 
 def test_supported_rescue_keeps_original_diagnostics_and_thresholds():
     result = supported_rescue()
+    result['conditional_shape']['z'] = 3.772484
     before = deepcopy(result)
     assert acceptance_reasons(result, CONFIG['decision']) == []
     assert result == before
     assert CONFIG['decision']['minimum_global_z'] == 3.9500802337461303
+    assert CONFIG['decision']['minimum_shape_z'] == 1.
     del result['bridge_policy']
     assert 'block_context_unresolved_or_damaged' in acceptance_reasons(result, CONFIG['decision'])
 
 
+@pytest.mark.parametrize('groups', [1, 20, 32, 64])
+def test_shape_default_is_independent_of_abundance_comparison_budget(groups):
+    decision = settings_for(groups)['decision']
+    assert decision['minimum_shape_z'] == 1.
+    assert decision['minimum_global_z'] >= 3.9500802337461303
+    if groups == 64:
+        assert decision['minimum_global_z'] > CONFIG['decision']['minimum_global_z']
+
+
+@pytest.mark.parametrize('z,accepted', [(-1., False), (.999999, False), (1., True), (2., True), (3.772484, True)])
+def test_shape_threshold_boundary_preserves_diagnostics(z, accepted):
+    result = supported_rescue()
+    result['conditional_shape']['z'] = z
+    before = deepcopy(result)
+    expected = [] if accepted else ['direction_shape_uncertain']
+    assert acceptance_reasons(result, CONFIG['decision']) == expected
+    assert result == before
+
+
+def test_explicit_shape_threshold_and_historical_configs_are_respected():
+    result = supported_rescue()
+    result['conditional_shape']['z'] = 2.
+    strict = dict(CONFIG['decision'], minimum_shape_z=3.9500802337461303)
+    legacy = dict(CONFIG['decision'])
+    del legacy['minimum_shape_z']
+    for decision in (strict, legacy):
+        assert acceptance_reasons(result, decision) == ['direction_shape_uncertain']
+    assert acceptance_reasons(result, CONFIG['decision']) == []
+
+
+@pytest.mark.parametrize('abundance', ['global', 'bridge'])
+def test_shape_one_does_not_relax_abundance_thresholds(abundance):
+    result = supported_rescue()
+    result['conditional_shape']['z'] = 1.
+    if abundance == 'global':
+        result['z'] = 2.
+        reason = 'global_gain_uncertain'
+    else:
+        result['block_contexts'][0]['source_cell_abundance']['z'] = 2.
+        reason = 'block_context_unresolved_or_damaged'
+    assert acceptance_reasons(result, CONFIG['decision']) == [reason]
+
+
 @pytest.mark.parametrize('z', [None, -1., 0., float('-inf'), float('inf'), float('nan')])
-def test_missing_nonpositive_or_nonfinite_joint_shape_rejects_rescue(z):
+def test_historical_joint_shape_gate_is_preserved(z):
     result = supported_rescue()
     if z is None:
         del result['joint_bridge_shape']
     else:
         result['joint_bridge_shape']['z'] = z
-    assert 'joint_bridge_shape_not_positive' in acceptance_reasons(result, CONFIG['decision'])
+    decision = dict(CONFIG['decision'])
+    del decision['joint_bridge_shape_policy']
+    assert 'joint_bridge_shape_not_positive' in acceptance_reasons(result, decision)
+
+
+@pytest.mark.parametrize('z,accepted', [(None, False), (float('nan'), False),
+    (float('-inf'), False), (float('inf'), False), (-3.000001, False),
+    (-3., True), (-1.4592, True), (0., True), (.8544, True)])
+def test_joint_damage_veto_boundary_keeps_diagnostics(z, accepted):
+    result = supported_rescue()
+    if z is None:
+        del result['joint_bridge_shape']
+    else:
+        result['joint_bridge_shape']['z'] = z
+    before = deepcopy(result)
+    assert CONFIG['decision']['joint_bridge_shape_policy'] == 'damage_veto'
+    assert acceptance_reasons(result, CONFIG['decision']) == (
+        [] if accepted else ['joint_bridge_shape_damaged_or_unresolved'])
+    assert result == before
+
+
+def test_joint_damage_veto_uses_configured_local_threshold():
+    result = supported_rescue()
+    result['joint_bridge_shape']['z'] = -2.
+    decision = dict(CONFIG['decision'], local_damage_z=1.)
+    assert acceptance_reasons(result, decision) == ['joint_bridge_shape_damaged_or_unresolved']
 
 
 @pytest.mark.parametrize('z', [None, -1., 3.9, float('-inf'), float('inf'), float('nan')])
@@ -71,11 +141,12 @@ def test_missing_weak_or_nonfinite_abundance_cannot_replace_bridge(z):
 ])
 def test_rescue_never_waives_other_checks(failure, reason):
     result = supported_rescue()
+    result['joint_bridge_shape']['z'] = -1.4592
     context = result['block_contexts'][0]
     if failure == 'global':
         result['z'] = 3.
     elif failure == 'shape':
-        result['conditional_shape']['z'] = 3.772484
+        result['conditional_shape']['z'] = .9
     elif failure == 'distance':
         result['broad_distance']['gain'] = -1.
     elif failure == 'unobservable':
@@ -111,7 +182,7 @@ def test_all_new_bridges_must_resolve_and_joint_threshold_is_respected():
     result['block_contexts'].append(other)
     assert 'block_context_unresolved_or_damaged' in acceptance_reasons(result, CONFIG['decision'])
     result['block_contexts'].pop()
-    decision = dict(CONFIG['decision'], minimum_context_bridge_z=1.)
+    decision = dict(CONFIG['decision'], minimum_context_bridge_z=1., joint_bridge_shape_policy='positive')
     assert 'joint_bridge_shape_not_positive' in acceptance_reasons(result, decision)
 
 

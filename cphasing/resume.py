@@ -121,8 +121,11 @@ def pipeline_specs(options, reference, contacts, version):
             # Rebuild FASTA fragments previously sliced with a 1-based start.
             config["fasta_coordinate_policy"] = "one-based-inclusive-v1"
         if stage == "3":
-            # Audit-only partitions must not be reused after enabling application.
             config["allelic_split_policy"] = "apply-v1"
+            # Older audits could skip a whole phasing group on a clipped terminal bin.
+            if (options["mode"] == "phasing" and options["alleles_trim_length"]
+                    and str(options["split_length"]).lower() not in {"none", "no", "null", "0"}):
+                config["allelic_split_policy"] = "apply-v2-empty-slices"
             # Recompute partitions made with the contig-loss resolution guard.
             config["allelic_conflict_policy"] = "legacy-target-count-with-audit-v2"
             if options["joint_rescue"]:

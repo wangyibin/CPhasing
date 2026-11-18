@@ -50,6 +50,29 @@ class TestAllelicSplit(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Overlapping'):
             read_evidence(['x|0_100', 'x|50_150'], self.allele, self.prune)
 
+    def test_empty_terminal_slice_preserves_graph_but_has_no_minimizer_denominator(self):
+        self.allele.write_text('0 0 a|0_100 b 100 100 80 0.99 +\n'
+                               '0 0 c d 100 100 1 0.1 +\n')
+        self.prune.write_text('a|0_100 b 0.99 0\n')
+        names = ['a|0_100', 'b', 'c', 'd', 'a|100_100']
+        matrix = sparse.block_diag([self.matrix, sparse.eye(1)], format='csr')
+        report = audit_groups(names, {'mixed': {'a', 'b', 'c'}, 'fixed': {'d'}},
+                              self.sizes, matrix, matrix, self.allele, self.prune,
+                              self.root / 'clipped', levels=(0,), seeds=(42,))
+        self.assertEqual(report['triggered_groups'], 1)
+        parent = report['groups']['mixed']
+        self.assertEqual(parent['denominator'], 300)
+        self.assertEqual(parent['denominator_coverage'], 1)
+        self.assertTrue(parent['candidates'])
+        for child in parent['candidates'][0]['children']:
+            self.assertEqual(child['denominator_coverage'], 1)
+
+    def test_audit_still_rejects_malformed_and_reversed_slices(self):
+        for fragment in ('a|bad', 'a|100_99', 'a|-1_-1'):
+            with self.subTest(fragment=fragment), self.assertRaisesRegex(ValueError, 'Invalid slice'):
+                audit_groups([fragment], {'group': {'a'}}, self.sizes, None, None,
+                             self.allele, self.prune, self.root / 'invalid')
+
     def test_frozen_triangle_and_three_hop(self):
         names = ['a', 'b', 'c', 'd', 'e']
         matrix = np.eye(5)
@@ -215,6 +238,39 @@ class TestAllelicSplit(unittest.TestCase):
         tracker = PipelineResume(self.root, updated, {'3','4','5'}, set())
         self.assertEqual(tracker.dirty, {'3','4','5'})
         self.assertTrue((self.root / STAGE_DIRS['2'] / 'result.txt').exists())
+
+    def test_clipped_slice_policy_reruns_phasing_from_partition(self):
+        from inspect import Parameter, signature
+        from cphasing.pipeline.pipeline import run
+        from cphasing.resume import pipeline_specs, PipelineResume, snapshot_options, STAGE_DIRS
+
+        options = {name: None if param.default is Parameter.empty else param.default
+                   for name, param in signature(run).parameters.items()}
+        options.update(mode='phasing', split_length='auto', alleles_trim_length=25000,
+                       steps={'2', '3', '4', '5'}, skip_steps=set())
+
+        def specs():
+            return pipeline_specs(snapshot_options(options), self.allele, [], 'test')
+
+        old = specs()
+        old['3']['config']['allelic_split_policy'] = 'apply-v1'
+        tracker = PipelineResume(self.root, old, {'2', '3', '4', '5', '6'}, set())
+        for stage, spec in old.items():
+            if spec['config']['enabled']:
+                directory = self.root / STAGE_DIRS.get(stage, 'filter')
+                directory.mkdir(exist_ok=True)
+                output = directory / 'result.txt'
+                output.write_text('old')
+                tracker.begin(stage)
+                tracker.finish(stage, [output])
+        resumed = PipelineResume(self.root, specs(), {'5'}, set())
+        self.assertEqual(resumed.dirty, {'3', '4', '5', '6'})
+        self.assertTrue((self.root / STAGE_DIRS['2'] / 'result.txt').exists())
+        for mode, split, trim in (('basal', 'auto', 25000), ('phasing', 'none', 25000),
+                                  ('phasing', 'auto', 0)):
+            with self.subTest(mode=mode, split=split, trim=trim):
+                options.update(mode=mode, split_length=split, alleles_trim_length=trim)
+                self.assertEqual(specs()['3']['config']['allelic_split_policy'], 'apply-v1')
 
 
 if __name__ == '__main__':

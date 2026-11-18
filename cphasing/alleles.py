@@ -1466,7 +1466,20 @@ def audit_groups(names, groups, sizes, high, low, allele_path, prune_path,
     if any(n not in sizes or sizes[n] <= 0 for n in flat):
         raise ValueError("Original contig sizes are missing or nonpositive")
     sizes = {n: int(sizes[n]) for n in flat}
-    counts, shared, blocked = read_evidence(names, allele_path, prune_path)
+    # A clipped terminal bin can retain graph contacts but has no sequence
+    # for minimizer scoring. Keep graph indices and fragment ownership intact.
+    allele_names = []
+    for name in names:
+        if '|' in name:
+            coordinates = name.rsplit('|', 1)[1]
+            try:
+                start, end = map(int, coordinates.split('_'))
+            except ValueError as exc:
+                raise ValueError(f"Invalid slice coordinates: {name}") from exc
+            if start == end and start >= 0:
+                continue
+        allele_names.append(name)
+    counts, shared, blocked = read_evidence(allele_names, allele_path, prune_path)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     report = {'mode': 'audit', 'applied': False, 'threshold': threshold,
@@ -1476,7 +1489,7 @@ def audit_groups(names, groups, sizes, high, low, allele_path, prune_path,
               'acceptance': 'Candidates generated; application is a separate policy step.',
               'groups': {}}
     for label, members in groups.items():
-        row = score_group(members, names, counts, shared)
+        row = score_group(members, allele_names, counts, shared)
         row['status'] = ('unknown_denominator' if row['score'] is None else
                          'incomplete_denominator' if row['denominator_coverage'] < .95 else
                          'below_threshold' if row['score'] < threshold else
@@ -1542,7 +1555,7 @@ def audit_groups(names, groups, sizes, high, low, allele_path, prune_path,
                                 for sign in (1, -1)]
                     child_rows = []
                     for child in children:
-                        value = score_group(child, names, counts, shared)
+                        value = score_group(child, allele_names, counts, shared)
                         value['bp'] = sum(sizes[n] for n in child)
                         child_rows.append(value)
                     cross_mass = sum(2 * mass for (u, v), mass in shared.items()

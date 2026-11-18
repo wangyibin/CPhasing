@@ -839,12 +839,15 @@ class Gfa:
         max_internal_bp=5_000_000,
         max_paths=100,
         max_states=None,
+        *,
+        either_target_orientation=False,
     ):
         """Enumerate bounded simple oriented paths between two anchor handles.
 
         ``source`` and ``target`` are ``(segment, orientation)`` tuples as they
         would appear in a scaffold tour. Only non-anchor nodes are restricted
-        by ``allowed_internal``.
+        by ``allowed_internal``. When either target orientation is accepted,
+        both orientations terminate a path and share the same search budget.
         """
         if max_hops < 1:
             raise ValueError("max_hops must be at least 1")
@@ -890,7 +893,7 @@ class Gfa:
                 self.oriented_successors(segment, orientation)
             ):
                 next_handle = (next_segment, next_orient)
-                if next_handle == target:
+                if next_handle == target or (either_target_orientation and next_segment == target[0]):
                     paths.append(
                         GfaPath(
                             segments=path + (next_handle,),
@@ -941,6 +944,25 @@ class Gfa:
             )
         )
         return GfaPathSearchResult(tuple(paths), truncated=truncated)
+
+    def find_bridge_paths(self, source, target, allowed_internal, max_hops,
+                          max_internal_bp, max_states):
+        """Find enough paths to decide whether a bridge is unique across strands."""
+        allowed = frozenset(allowed_internal)
+        limits = dict(allowed_internal=allowed, max_hops=max_hops,
+                      max_internal_bp=max_internal_bp, max_paths=2, max_states=max_states)
+        if target[0] not in allowed:
+            return self.find_paths_between_handles(source, target, either_target_orientation=True, **limits)
+
+        # With a traversable target one strand may be an interior node on a
+        # path ending at the other. Preserve independent state budgets here.
+        paths = []
+        truncated = False
+        for strand in ("+", "-"):
+            result = self.find_paths_between_handles(source, (target[0], strand), **limits)
+            paths.extend(result.paths)
+            truncated |= result.truncated
+        return GfaPathSearchResult(tuple(paths), truncated)
 
     def to_graph(self):
         if self._graph is not None:
@@ -3133,14 +3155,11 @@ class _GfaReassembly:
                 if row[4] == "W":
                     continue
                 a, b = rows[i - 1], rows[i + 1]
-                paths, truncated = [], False
-                for strand in ("+", "-"):
-                    result = self.g.find_paths_between_handles(
-                        self.handle(a), (b[5], strand), allowed_internal=allowed_internal,
-                        max_hops=self.hops, max_internal_bp=self.bp, max_paths=2, max_states=self.states,
-                    )
-                    paths.extend(result.paths)
-                    truncated |= result.truncated
+                result = self.g.find_bridge_paths(
+                    self.handle(a), self.handle(b), allowed_internal,
+                    self.hops, self.bp, self.states,
+                )
+                paths, truncated = result.paths, result.truncated
                 reason = None
                 if len(paths) > 1:
                     reason = "multiple_paths"

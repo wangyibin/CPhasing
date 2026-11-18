@@ -148,6 +148,33 @@ class EvidenceReassemblyTests(unittest.TestCase):
         _, report = self.run_case(restore_missing=True, contig_sizes=self.sizes)
         self.assertEqual(report["reason_counts"]["bridge:multiple_paths"], 1)
 
+    def test_bridge_search_checks_both_target_strands_in_one_traversal(self):
+        self.setup_case(dict(A=100, B=100),
+                        [("A", "+", "B", strand, "10M") for strand in ("+", "-")],
+                        [("chr", [("A", "+"), ("B", "+")])])
+        with patch.object(self.graph, "find_paths_between_handles",
+                          wraps=self.graph.find_paths_between_handles) as search:
+            _, report = self.run_case()
+        self.assertEqual(report["reason_counts"]["bridge:multiple_paths"], 1)
+        search.assert_called_once()
+
+    def test_traversable_target_preserves_paths_through_its_other_strand(self):
+        self.setup_case(dict.fromkeys("AXB", 100),
+                        [("A", "+", "B", "+", "10M"), ("B", "+", "X", "+", "10M"),
+                         ("X", "+", "B", "-", "10M")],
+                        [("chr", [("A", "+"), ("B", "-")])])
+        source, target, allowed = ("A", "+"), ("B", "-"), {"B", "X"}
+        for max_states in (1, 100):
+            with self.subTest(max_states=max_states):
+                separate = [self.graph.find_paths_between_handles(
+                    source, ("B", strand), allowed, max_hops=4, max_internal_bp=500,
+                    max_paths=2, max_states=max_states) for strand in ("+", "-")]
+                result = self.graph.find_bridge_paths(source, target, allowed, 4, 500, max_states)
+                self.assertEqual(result.paths, separate[0].paths + separate[1].paths)
+                self.assertEqual(result.truncated, any(r.truncated for r in separate))
+        self.assertIn((source, ("B", "+"), ("X", "+"), target),
+                      [p.segments for p in result.paths])
+
     def test_reverse_path_spells_reverse_component_coordinates(self):
         self.setup_case(dict(A=100, B=100, X=25),
                         [("A", "+", "X", "-", "15M"), ("X", "-", "B", "-", "15M")],

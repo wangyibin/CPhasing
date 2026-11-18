@@ -1336,6 +1336,10 @@ def cli(verbose, quiet):
 )
 @click.option("--meth-bed", type=click.Path(exists=True, dir_okay=False),
               help="Reference methylation bedGraph; align unaligned BAM/SAM with MM/ML tags using cphasing-rs align.")
+@click.option('--collapsed-edge-factor', type=click.FloatRange(min=0, max=1, min_open=True),
+              default=0.5, show_default=True,
+              help='Second-round edge multiplier for PQS cn.info contigs with CN>1. '
+                   'Use 1 to disable. Benefits vary by dataset; rescue evidence is unchanged.')
 def pipeline(fasta, 
              gfa,
              ul_data,
@@ -1433,7 +1437,7 @@ def pipeline(fasta,
             outdir,
             threads,
             meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True,
-            refine_inversions=True):
+            refine_inversions=True, collapsed_edge_factor=0.5):
     """
     A pipeline of diploid or polyploid phasing and scaffolding (a: pipe).\n
     Also support for haploid scaffolding.
@@ -1681,6 +1685,7 @@ def pipeline(fasta,
             blacklist=blacklist,
             collapsed_rescue=collapsed_rescue,
             collapsed_contigs=collapsed_contigs,
+            collapsed_edge_factor=collapsed_edge_factor,
             joint_rescue=joint_rescue,
             joint_rescue_evidence=joint_rescue_evidence,
             rescue_reassign=rescue_reassign,
@@ -4735,6 +4740,10 @@ def hypergraph(contacts,
               show_default=True, help='Group minimizer proxy fraction triggering split audit.')
 @click.option('--allelic-split-max-contigs', type=click.IntRange(min=2), default=1000,
               show_default=True, help='Maximum original contigs per binary audit candidate.')
+@click.option('--collapsed-edge-factor', type=click.FloatRange(min=0, max=1, min_open=True),
+              default=0.5, show_default=True,
+              help='Second-round edge multiplier for PQS cn.info contigs with CN>1. '
+                   'Use 1 to disable. Benefits vary by dataset; rescue evidence is unchanged.')
 def hyperpartition(hypergraph, 
                     contigsizes, 
                     output,
@@ -4800,6 +4809,7 @@ def hyperpartition(hypergraph,
                     allelic_split_audit=True,
                     allelic_split_threshold=0.30,
                     allelic_split_max_contigs=1000,
+                    collapsed_edge_factor=0.5,
                     ):
     """
     Separate contigs into groups based on hypergraph (a: hp).
@@ -4824,6 +4834,13 @@ def hyperpartition(hypergraph,
     )
     
     assert not all([porec, pairs]), "confilct parameters, only support one type data"
+    # Read metadata only: never rewrite PQS or downweight rescue incidence.
+    from .pqs import PQS
+    copy_numbers = (PQS(path=hypergraph)._load_cn_info()
+                    if collapsed_edge_factor != 1 and Path(hypergraph).is_dir() else {})
+    logger.info("Second-round collapsed edge factor=%s; %d CN>1 contigs.",
+                collapsed_edge_factor, sum(cn > 1 for cn in copy_numbers.values()))
+
 
     try:
         allelic_positive_factor = float(allelic_positive_factor)
@@ -5196,6 +5213,8 @@ def hyperpartition(hypergraph,
                             allelic_split_audit=allelic_split_audit,
                             allelic_split_threshold=allelic_split_threshold,
                             allelic_split_max_contigs=allelic_split_max_contigs,
+                            collapsed_edge_factor=collapsed_edge_factor,
+                            copy_numbers=copy_numbers,
                             )
     
   
@@ -5579,12 +5598,12 @@ def rescue(hypergraph, contigsizes, clustertable,
                 joint_evidence, rescue_edges = prepare_evidence_and_hypergraph(
                     hypergraph, contigsizes["length"].to_dict(), alleletable,
                     "collapsed.rescue.joint", contig_idx, min_quality=min_quality,
-                    threads=threads, cache=joint_rescue_evidence,
+                    threads=threads, cache=joint_rescue_evidence, persist=False,
                 )
             else:
                 joint_evidence = prepare_evidence(
                     hypergraph, contigsizes["length"].to_dict(), alleletable,
-                    "collapsed.rescue.joint", cache=joint_rescue_evidence,
+                    "collapsed.rescue.joint", cache=joint_rescue_evidence, persist=False,
                 )
         except (ValueError, OSError, KeyError) as exc:
             raise click.ClickException(str(exc)) from exc
@@ -5658,7 +5677,7 @@ def rescue(hypergraph, contigsizes, clustertable,
         try:
             reassignment = reassign_placements(
                 ct.data, joint_evidence, collapsed_contigs["CN"].to_dict(),
-                source_contacts, "collapsed.rescue.reassignment",
+                source_contacts, "collapsed.rescue.reassignment", threads=threads,
             )
             ct.data = reassignment.groups
         except (ValueError, RuntimeError, OSError, KeyError) as exc:

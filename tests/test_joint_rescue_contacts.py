@@ -49,8 +49,9 @@ def test_whole_molecule_counts_unique_contigs_and_fractional_edges(tmp_path):
     assert (tmp_path / "joint/evidence_source.json").is_file()
 
 
+@pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_reassignment_windows_keep_complete_molecules_and_deduplicate_sources(tmp_path, reverse):
+def test_reassignment_windows_keep_complete_molecules_and_deduplicate_sources(tmp_path, reverse, threads):
     from cphasing.collapse import reassignment_windows
 
     rows = []
@@ -80,11 +81,13 @@ def test_reassignment_windows_keep_complete_molecules_and_deduplicate_sources(tm
     alignment(6, "a", 3000200, 100)
     alignment(6, "b", 0, 200)
     source = tmp_path / "windows.concat.pqs"
-    sizes = make_pqs(source, frames=[pl.DataFrame(rows[::-1] if reverse else rows)])
+    ordered = rows[::-1] if reverse else rows
+    sizes = make_pqs(source, frames=[pl.DataFrame([r for r in ordered if r["read_idx"] % 2 == i])
+                                     for i in range(2)])
     sizes["a"] = 3000500
     (source / "_contigsizes").write_text("".join(f"{n}\t{s}\n" for n, s in sizes.items()))
     counts = reassignment_windows(source, sizes, ["a"], {"a": "self", "b": "target"},
-                                  ["self", "target"])["a"]
+                                  ["self", "target"], threads=threads)["a"]
     assert counts[0, 1] == counts[1, 1] == 1
     assert counts[300, 1] == 1
     assert counts.sum() == 3
@@ -439,13 +442,43 @@ def test_cache_rejects_changed_source_even_with_same_names(tmp_path):
         prepare_evidence(other, sizes, None, tmp_path / "second", tmp_path / "first/evidence")
 
 
-def test_source_sizes_must_match_before_building(tmp_path):
+@pytest.mark.parametrize("input_only", [False, True])
+def test_source_sizes_must_match_before_building(tmp_path, input_only):
     source = tmp_path / "source.concat.pqs"
     sizes = make_pqs(source)
+    if input_only:
+        sizes["unaligned"] = 1000
     sizes["a"] += 1
     with pytest.raises(ValueError, match="contig sizes differ"):
         prepare_evidence(source, sizes, None, tmp_path / "output")
     assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_input_only_contigs_keep_zero_evidence(tmp_path, caplog, shared):
+    source = tmp_path / "source.concat.pqs"
+    sizes = make_pqs(source)
+    baseline = prepare_evidence(source, sizes, None, tmp_path / "baseline")
+    sizes = dict(sizes, unaligned=1000)
+    if shared:
+        evidence, graph = prepare_evidence_and_hypergraph(
+            source, sizes, None, tmp_path / "joint", {n: i for i, n in enumerate(sizes)}, threads=2)
+        assert set(graph.idx) == set(sizes)
+    else:
+        evidence = prepare_evidence(source, sizes, None, tmp_path / "joint")
+    assert set(evidence.names) == set(sizes)
+    index = evidence.index["unaligned"]
+    for split in ("fit", "heldout"):
+        assert evidence.matrices[split].getrow(index).nnz == 0
+        assert evidence.matrices[split].getcol(index).nnz == 0
+        assert evidence.raw_exposure[split][index] == 0
+        np.testing.assert_array_equal(evidence.contact(baseline.names, baseline.names, split),
+                                      baseline.matrices[split].toarray())
+    assert "1 contigs absent from PQS" in caplog.text
+    cached = prepare_evidence(source, sizes, None, tmp_path / "cached", tmp_path / "joint/evidence")
+    assert cached.names == evidence.names
+    for split in ("fit", "heldout"):
+        assert (cached.matrices[split] != evidence.matrices[split]).nnz == 0
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -499,6 +532,7 @@ def test_unmatched_source_parents_are_still_rejected(tmp_path, fragments):
     source_sizes.update(fragments)
     (source / "_contigsizes").write_text("".join(f"{n}\t{s}\n" for n, s in source_sizes.items()))
     sizes = {n: s for n, s in source_sizes.items() if n != "a"}
+    sizes["unaligned"] = 1000
     with pytest.raises(ValueError, match="contig sizes differ"):
         prepare_evidence(source, sizes, None, tmp_path / "joint")
     assert not (tmp_path / "joint").exists()
@@ -553,7 +587,8 @@ def test_rescue_cli_builds_joint_evidence_by_default_and_can_disable(tmp_path, m
         str(clusters), str(collapsed), "--porec", *flags])
     assert result.exit_code == 0, result.output or repr(result.exception)
     assert isinstance(captured["joint_evidence"], ContactEvidence) == enabled
-    assert (tmp_path / "collapsed.rescue.joint/evidence/manifest.json").exists() == enabled
+    assert not (tmp_path / "collapsed.rescue.joint/evidence").exists()
+    assert (tmp_path / "collapsed.rescue.joint/evidence_source.json").exists() == enabled
     assert reads == {source / "q1/0.parquet": 1}
 
 
@@ -697,6 +732,11 @@ def test_rescue_cli_reuses_hypergraph_without_building_it_again(tmp_path, monkey
     monkeypatch.setattr(collapse.CollapsedRescue, "rescue", lambda self: None)
     reads = count_parquet_reads(monkeypatch)
     result = CliRunner().invoke(cli.rescue, [str(source), str(source / "_contigsizes"),
-        "clusters.txt", "collapsed.tsv", "--porec"])
+        "clusters.txt", "collapsed.tsv", "--porec",
+        *(["--joint-rescue-evidence", "collapsed.rescue.joint/evidence"] if evidence_cached else [])])
     assert result.exit_code == 0, result.output or repr(result.exception)
     assert reads == ({} if evidence_cached else {source / "q1/0.parquet": 1})
+    if not evidence_cached:
+        assert not (tmp_path / "collapsed.rescue.joint/evidence").exists()
+        audit = json.loads((tmp_path / "collapsed.rescue.joint/evidence_source.json").read_text())
+        assert audit["storage"] == "memory"

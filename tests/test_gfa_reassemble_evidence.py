@@ -84,6 +84,55 @@ class EvidenceReassemblyTests(unittest.TestCase):
         self.assertEqual(sum(r[4] == "U" for r in rows), 1)
         self.assertEqual(report["reason_counts"]["bridge:insufficient_contacts"], 1)
 
+    def test_path_search_snapshots_preserve_paths_and_limits(self):
+        self.setup_case(dict(A=100, X=50, Y=50, B=100),
+                        [("A", "+", s, "+", "10M") for s in "XY"] +
+                        [(s, "+", "B", "+", "10M") for s in "XY"],
+                        [("chr", [("A", "+"), ("B", "+")])])
+        for limits in ({}, {"max_paths": 1}, {"max_states": 2},
+                       {"max_hops": 1}, {"max_internal_bp": 1}):
+            for names in ([], ["X"], ["X", "Y"]):
+                expected = self.graph.find_paths_between_handles(
+                    ("A", "+"), ("B", "+"), allowed_internal=set(names), **limits)
+                for collection in (list(names), iter(names), frozenset(names)):
+                    with self.subTest(limits=limits, names=names, kind=type(collection)):
+                        actual = self.graph.find_paths_between_handles(
+                            ("A", "+"), ("B", "+"), allowed_internal=collection, **limits)
+                        self.assertEqual(actual, expected)
+
+    def test_shared_search_snapshot_preserves_bridge_output(self):
+        self.simple()
+        options = dict(restore_missing=True, contig_sizes=self.sizes)
+        expected = self.run_case(**options)
+        search = self.graph.find_paths_between_handles
+
+        def copied_search(*args, allowed_internal=None, **kwargs):
+            return search(*args, allowed_internal=set(allowed_internal), **kwargs)
+
+        with patch.object(self.graph, "find_paths_between_handles", side_effect=copied_search):
+            self.assertEqual(self.run_case(**options), expected)
+
+    def test_path_search_rejects_revisiting_segment_in_other_orientation(self):
+        self.setup_case(dict.fromkeys("AXYB", 100),
+                        [("A", "+", "X", "+", "10M"), ("X", "+", "Y", "+", "10M"),
+                         ("Y", "+", "X", "-", "10M"), ("X", "-", "B", "+", "10M")],
+                        [("chr", [("A", "+"), ("B", "+")])])
+        result = self.graph.find_paths_between_handles(
+            ("A", "+"), ("B", "+"), allowed_internal={"X", "Y"}, max_hops=20)
+        self.assertEqual(result.paths, ())
+        self.assertFalse(result.truncated)
+
+    def test_legacy_snapshot_updates_after_consuming_internal_source(self):
+        self.setup_case(dict.fromkeys("ABCDX", 100),
+                        [("A", "+", "X", "+", "10M"), ("X", "+", "B", "+", "10M"),
+                         ("C", "+", "X", "+", "10M"), ("X", "+", "D", "+", "10M")],
+                        [("chr1", [("A", "+"), ("B", "+")]),
+                         ("chr2", [("C", "+"), ("D", "+")]), ("X", [("X", "+")])])
+        rows, report = self.run_case(legacy_first=True)
+        self.assertEqual(sum(r[4] == "W" and r[5] == "X" for r in rows), 1)
+        self.assertEqual(report["after_legacy"]["gaps"], 1)
+        self.assertTrue(report["component_accounting_passed"])
+
     def test_compressed_reverse_contact_records_are_aggregated(self):
         self.simple()
         self.contacts = self.root / "contacts.tsv.gz"
@@ -450,7 +499,7 @@ class EvidenceReassemblyTests(unittest.TestCase):
                 return super().read(min(size, 16))
 
         engine = self.contact_engine()
-        with patch("cphasing.gfa.xopen", return_value=SmallReads(text)):
+        with patch("cphasing.gfa.open_compressed", return_value=SmallReads(text)):
             engine.load_contacts(set(engine.links))
         self.assertEqual(engine.counts[engine.key(("A", "+"), ("X", "+"))], 1e16)
         self.assertEqual(engine.counts[engine.key(("X", "+"), ("B", "+"))], 20)
@@ -499,7 +548,7 @@ class EvidenceReassemblyTests(unittest.TestCase):
 
         text = "# head\nA_1\tX_0\t2\n\nwrong\tB_0\t4\n"
         engine = self.contact_engine()
-        with patch("cphasing.gfa.xopen", return_value=SmallReads(text)):
+        with patch("cphasing.gfa.open_compressed", return_value=SmallReads(text)):
             with self.assertRaisesRegex(ValueError, "Invalid split-contact line 4:"):
                 engine.load_contacts(set(engine.links))
 
@@ -513,6 +562,16 @@ class EvidenceReassemblyTests(unittest.TestCase):
         with patch.object(engine, "_load_contact_lines", side_effect=AssertionError("unexpected slow path")):
             engine.load_contacts(set(engine.links))
         self.assertEqual(list(engine.counts.values()), [10])
+
+    def test_contact_reader_handles_concatenated_gzip_members(self):
+        self.simple()
+        self.contacts = self.root / "contacts.tsv.gz"
+        self.contacts.write_bytes(gzip.compress(b"A_1\tX_0\t2\n") +
+                                  gzip.compress(b"X_0\tA_1\t3\nX_1\tB_0\t5\n"))
+        engine = self.contact_engine()
+        engine.load_contacts(set(engine.links))
+        self.assertEqual(engine.counts[engine.key(("A", "+"), ("X", "+"))], 5)
+        self.assertEqual(engine.counts[engine.key(("X", "+"), ("B", "+"))], 5)
 
     def test_endpoint_only_reorder_candidates_match_full_block_reference(self):
         self.setup_case(dict.fromkeys("ABCDEFG", 100),

@@ -34,6 +34,7 @@ from scipy.signal import find_peaks
 from sklearn.mixture import GaussianMixture
 from collections import Counter, defaultdict, OrderedDict
 from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from itertools import combinations, product
 from scipy.optimize import Bounds, LinearConstraint, milp
@@ -45,6 +46,7 @@ from threading import Lock, get_ident
 from time import perf_counter
 
 try:
+    from ._config import HYPERGRAPH_ORDER_DTYPE
     from .algorithms.hypergraph import extract_incidence_matrix2, HyperGraph
     from .core import Tour
     from .pqs_validation import validate_pqs
@@ -61,6 +63,43 @@ except ImportError:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _rescue_clique_diagonal(H, min_weight):
+    """Compute the default rescue clique diagonal without materializing A.
+
+    Preserve float32 scaling and row accumulation order: a different reduction
+    can change which contigs pass the strict cis-weight threshold. Duplicate
+    indices need cross terms, and sparse dtype conversion can reorder indices,
+    so those inputs retain the original clique implementation.
+    """
+    def fallback():
+        return HyperGraph.clique_expansion_init(H, min_weight=min_weight).diagonal()
+
+    if (not isinstance(H, csr_matrix) or H.dtype != np.float32
+            or not np.isfinite(H.data).all()):
+        return fallback()
+    degree = H.getnnz(axis=0).astype(HYPERGRAPH_ORDER_DTYPE) - 1
+    scale = np.sqrt((1.0 / np.maximum(degree, 1)).astype(np.float32))
+    values = H.data.astype(np.float32, copy=True)
+    values *= scale[H.indices]
+    values *= values
+    del degree, scale
+    if not np.isfinite(values).all():
+        return fallback()
+    diagonal = np.zeros(H.shape[0], dtype=np.float32)
+    check_duplicates = not H.has_canonical_format
+    for row in np.flatnonzero(np.diff(H.indptr)):
+        begin, end = H.indptr[row:row+2]
+        if check_duplicates and end-begin > 1:
+            indices = H.indices[begin:end]
+            if len(np.unique(indices)) != end-begin:
+                return fallback()
+        diagonal[row] = np.cumsum(values[begin:end], dtype=np.float32)[-1]
+    if min_weight > 0:
+        diagonal[diagonal < min_weight] = 0
+    return diagonal
+
 
 def find_haploid_peak(raw_counts,
                       left_trim_quantile=0.005,
@@ -1207,7 +1246,9 @@ def validate_source(source, sizes=None):
         missing = sizes.keys() - source_sizes.keys()
         extra = source_sizes.keys() - sizes.keys() - retired
         mismatches = sorted(n for n in sizes.keys() & source_sizes.keys() if sizes[n] != source_sizes[n])
-        if missing or extra or mismatches:
+        # PAF-derived PQS lists only targets observed in the alignments. Assembly
+        # contigs absent from that list may remain as zero-contact evidence nodes.
+        if extra or mismatches:
             examples = []
             if missing:
                 examples.append(f"Absent from PQS: {', '.join(sorted(missing)[:3])}")
@@ -1223,6 +1264,12 @@ def validate_source(source, sizes=None):
                 f"Joint-rescue contig sizes differ from the input PQS ({source}): "
                 f"{len(missing)} input-only contigs, {len(extra)} unmatched PQS-only contigs, "
                 f"{len(mismatches)} length mismatches. {details}. {hint}"
+            )
+        if missing:
+            logger.warning(
+                "Joint-rescue input has %d contigs absent from PQS (%s); retaining them "
+                "without source contact evidence. Examples: %s",
+                len(missing), source, ", ".join(sorted(missing)[:3]),
             )
     def order(path):
         return (0, int(path.stem)) if path.stem.isdigit() else (1, path.name)
@@ -1403,7 +1450,8 @@ def load_conflicts(alleletable, similarity=.85):
     return conflicts
 
 
-def reassignment_windows(source, sizes, candidates, anchors, families, window_bp=10000):
+def reassignment_windows(source, sizes, candidates, anchors, families, window_bp=10000,
+                         *, threads=1):
     """Count candidate-window contacts to fixed source anchors, before duplication.
 
     Pore-C counts each (molecule, candidate window, anchor source) once. Filtering
@@ -1413,6 +1461,8 @@ def reassignment_windows(source, sizes, candidates, anchors, families, window_bp
     """
     if window_bp < 1:
         raise ValueError("Rescue reassignment window size must be positive")
+    if threads < 1:
+        raise ValueError("Rescue reassignment thread count must be positive")
     candidates = sorted(set(candidates))
     counts = {n: np.zeros(((sizes[n] + window_bp - 1) // window_bp, len(families)), dtype=float)
               for n in candidates}
@@ -1422,15 +1472,22 @@ def reassignment_windows(source, sizes, candidates, anchors, families, window_bp
     metadata = source_metadata(source)
     anchor_names = sorted(anchors)
     family_index = {name: i for i, name in enumerate(families)}
-    candidate_lengths = pl.DataFrame({"node": candidates, "length": [sizes[n] for n in candidates]})
+    lengths = pl.DataFrame({"node": candidates, "length": [sizes[n] for n in candidates]})
+    anchor_families = pl.DataFrame({
+        "anchor": anchor_names,
+        "family_index": [family_index[anchors[n]] for n in anchor_names],
+    })
 
-    def accumulate(frame):
-        for node, position, anchor, amount in frame.iter_rows():
-            # Invalid coordinates cannot provide evidence for a source window.
-            if position is not None and 0 <= position < sizes[node]:
-                counts[node][int(position) // window_bp, family_index[anchors[anchor]]] += amount
+    def aggregate(contacts):
+        return contacts.join(anchor_families, on="anchor").group_by(
+            "node", "window", "family_index").len()
 
-    for shard in shards:
+    def valid_windows(rows):
+        return rows.join(lengths, on="node").filter(
+            (pl.col("position") >= 0) & (pl.col("position") < pl.col("length"))).with_columns(
+                (pl.col("position") // window_bp).alias("window"))
+
+    def shard_counts(shard):
         lazy = pl.scan_parquet(shard)
         if metadata["format"] == "pairs":
             lazy = lazy.with_columns(pl.col("chrom1", "chrom2").cast(pl.String))
@@ -1441,36 +1498,50 @@ def reassignment_windows(source, sizes, candidates, anchors, families, window_bp
                 | (pl.col("chrom2").is_in(candidates) & pl.col("chrom1").is_in(anchor_names))
             ).filter(pl.col("chrom1") != pl.col("chrom2")).select(
                 "chrom1", "pos1", "chrom2", "pos2").collect()
+            batches = []
             for a, b in ((1, 2), (2, 1)):
                 endpoints = rows.filter(pl.col(f"chrom{a}").is_in(candidates)
                                         & pl.col(f"chrom{b}").is_in(anchor_names)).select(
                     pl.col(f"chrom{a}").alias("node"),
                     (pl.col(f"pos{a}").cast(pl.Int64) - 1).alias("position"),
                     pl.col(f"chrom{b}").alias("anchor"))
-                accumulate(endpoints.group_by("node", "position", "anchor").len())
-        else:
-            # Find candidate molecule IDs, then fetch ALL their alignments. Reading
-            # only candidate/anchor rows would conceal overlap and order violations.
-            ids = lazy.filter(pl.col("chrom").cast(pl.String).is_in(candidates)).select(
-                "read_idx").unique().collect().to_series()
-            if ids.is_empty():
-                continue
-            frame, _ = clean(lazy.filter(pl.col("read_idx").is_in(ids.to_list())).select(COLUMNS).collect())
-            candidate_rows = frame.filter(pl.col("chrom").is_in(candidates)).select(
-                "read_idx", pl.col("chrom").alias("node"),
-                ((pl.col("start").cast(pl.Int64) + pl.col("end").cast(pl.Int64)) // 2).alias("position"))
-            # Filter before deduplication: an out-of-range fragment in a terminal
-            # partial bin must not replace a valid fragment from the same molecule.
-            candidate_rows = candidate_rows.join(candidate_lengths, on="node").filter(
-                (pl.col("position") >= 0) & (pl.col("position") < pl.col("length")))
-            candidate_rows = candidate_rows.with_columns(
-                (pl.col("position") // window_bp).alias("window")).unique(
-                    subset=["read_idx", "node", "window"])
-            anchor_rows = frame.filter(pl.col("chrom").is_in(anchor_names)).select(
-                "read_idx", pl.col("chrom").alias("anchor")).unique()
-            contacts = candidate_rows.join(anchor_rows, on="read_idx").filter(
-                pl.col("node") != pl.col("anchor"))
-            accumulate(contacts.group_by("node", "position", "anchor").len())
+                batches.append(aggregate(valid_windows(endpoints)))
+            return batches
+        # Decode each shard once, then retain complete candidate molecules.
+        raw = lazy.select(COLUMNS).collect()
+        ids = raw.filter(pl.col("chrom").cast(pl.String).is_in(candidates))["read_idx"].unique()
+        if ids.is_empty():
+            return []
+        selected = raw.filter(pl.col("read_idx").is_in(ids.to_list()))
+        del raw
+        # Keep all alignments from candidate molecules until clean() has applied
+        # quality, deduplication, order and overlap checks, including non-anchors.
+        frame, _ = clean(selected)
+        candidate_rows = frame.filter(pl.col("chrom").is_in(candidates)).select(
+            "read_idx", pl.col("chrom").alias("node"),
+            ((pl.col("start").cast(pl.Int64) + pl.col("end").cast(pl.Int64)) // 2).alias("position"))
+        # Validate coordinates before deduplication in a terminal partial window.
+        candidate_rows = valid_windows(candidate_rows).select("read_idx", "node", "window").unique()
+        anchor_rows = frame.filter(pl.col("chrom").is_in(anchor_names)).select(
+            "read_idx", pl.col("chrom").alias("anchor")).unique()
+        contacts = candidate_rows.join(anchor_rows, on="read_idx").filter(pl.col("node") != pl.col("anchor"))
+        return [aggregate(contacts)]
+
+    def accumulate(batches):
+        for frame in batches:
+            for node, window, family_idx, amount in frame.iter_rows():
+                counts[node][int(window), family_idx] += amount
+
+    # Bound simultaneous decoded shards even when rescue uses many threads.
+    workers = min(threads, 8, max(1, len(shards)))
+    if workers == 1:
+        for shard in shards:
+            accumulate(shard_counts(shard))
+    else:
+        # Workers return only aggregated counts. Reduction stays in shard order.
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for batches in executor.map(shard_counts, shards):
+                accumulate(batches)
     return counts
 
 
@@ -1525,9 +1596,11 @@ class ContactCacheBuilder:
 
     recipe = RECIPE
 
-    def __init__(self, destination, source, sizes, shards):
+    def __init__(self, destination, source, sizes, shards, *, persist=True):
         self.destination, self.source = Path(destination), Path(source)
-        self.destination.mkdir(parents=True, exist_ok=True)
+        self.persist = persist
+        if persist:
+            self.destination.mkdir(parents=True, exist_ok=True)
         self.sizes, self.shards = sizes, shards
         self.names = sorted(sizes)
         self.contig_idx = {name: i for i, name in enumerate(self.names)}
@@ -1612,6 +1685,8 @@ class ContactCacheBuilder:
                 self.read_shard(path)
         if sha(self.source / "_metadata") != self.metadata_hash:
             raise ValueError("PQS metadata changed while building joint-rescue evidence")
+        if not self.persist:
+            return
         for split, matrix in self.matrices.items():
             save_npz(self.destination / f"{split}_upper.npz", matrix)
         metadata = dict(nodes=self.names, contig_sizes=self.sizes,
@@ -1632,10 +1707,10 @@ class PairContactCacheBuilder(ContactCacheBuilder):
 
     recipe = PAIRS_RECIPE
 
-    def __init__(self, destination, source, sizes, shards):
+    def __init__(self, destination, source, sizes, shards, *, persist=True):
         import pyarrow.parquet as pq
 
-        super().__init__(destination, source, sizes, shards)
+        super().__init__(destination, source, sizes, shards, persist=persist)
         self.with_mapq = source_metadata(source)["is_with_mapq"]
         self.columns = ["chrom1", "chrom2"] + (["mapq"] if self.with_mapq else [])
         rows = [pq.read_metadata(path).num_rows for path in shards]
@@ -1696,19 +1771,23 @@ def build_cache(destination, source, sizes, shards):
 
 
 def prepare_evidence_and_hypergraph(source, sizes, alleletable, output_dir,
-                                   contig_idx, min_quality=1, threads=1, cache=None):
-    """Build the rescue graph and joint evidence with one read per shared shard."""
+                                   contig_idx, min_quality=1, threads=1, cache=None, *, persist=True):
+    """Build graph and evidence with shared reads; persist=False keeps evidence in memory.
+
+    An explicitly supplied cache is always validated and reused. Otherwise the
+    in-memory path ignores implicit caches left by earlier runs.
+    """
     from .hypergraph import Extractor, HyperExtractor
 
     destination = Path(output_dir)
     evidence_path = Path(cache) if cache else destination / "evidence"
     builder = None
-    if cache or (evidence_path / "manifest.json").exists():
+    if cache or (persist and (evidence_path / "manifest.json").exists()):
         # Validate a supplied cache before doing any expensive graph work.
         evidence = prepare_evidence(source, sizes, alleletable, output_dir, cache=cache)
     else:
         shards = validate_source(source, sizes)
-        builder = contact_builder(source)(evidence_path, source, sizes, shards)
+        builder = contact_builder(source)(evidence_path, source, sizes, shards, persist=persist)
         logger.info("Building rescue hypergraph and joint contacts from shared PQS reads (%d workers)", threads)
     started = perf_counter()
     if source_metadata(source)["format"] == "pairs":
@@ -1723,7 +1802,10 @@ def prepare_evidence_and_hypergraph(source, sizes, alleletable, output_dir,
         with timing_step(builder.timings, "evidence_finish"):
             builder.finish()
         with timing_step(builder.timings, "evidence_load"):
-            evidence = prepare_evidence(source, sizes, alleletable, output_dir)
+            if persist:
+                evidence = prepare_evidence(source, sizes, alleletable, output_dir)
+            else:
+                evidence = _evidence_from_builder(builder, alleletable, output_dir)
         if builder.timings is not None:
             builder.timings.write(destination / "rescue_timing.json", mode="shared_build", threads=threads,
                                   pqs_shards=len(builder.shards), hypergraph_wall_seconds=graph_wall,
@@ -1731,11 +1813,53 @@ def prepare_evidence_and_hypergraph(source, sizes, alleletable, output_dir,
     return evidence, extractor.edges
 
 
-def prepare_evidence(source, sizes, alleletable, output_dir, cache=None):
+def _evidence_from_builder(builder, alleletable, output_dir):
+    """Use completed in-memory contacts, retaining source and matrix validation."""
+    shards = validate_source(builder.source, builder.sizes)
+    if sha(builder.source / "_metadata") != builder.metadata_hash:
+        raise ValueError("PQS metadata changed while building joint-rescue evidence")
+    if len(shards) != len(builder.stamps):
+        raise ValueError("Joint-rescue source shard set changed")
+    for path, stamp in zip(shards, builder.stamps):
+        stat = path.stat()
+        if (str(path.resolve()) != stamp["path"]
+                or (stat.st_size, stat.st_mtime_ns) != (stamp["size"], stamp["mtime_ns"])):
+            raise ValueError(f"Joint-rescue source shard changed: {path}")
+    if builder.next_index != len(shards) or builder.pending:
+        raise ValueError("Joint-rescue evidence has incomplete source shards")
+    matrices = {}
+    for split, upper in builder.matrices.items():
+        if (upper.diagonal() != 0).any() or (upper - triu(upper)).nnz:
+            raise ValueError("Joint-rescue contacts must contain only the strict upper triangle")
+        matrices[split] = (upper + upper.T).tocsr()
+    evidence = ContactEvidence(builder.names, builder.sizes, matrices, builder.exposure,
+                               load_conflicts(alleletable))
+    destination = Path(output_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / "evidence_source.json").write_text(json.dumps(dict(
+        source=str(builder.source.resolve()), storage="memory", cache=None,
+        contact_recipe=builder.recipe, source_metadata_sha256=builder.metadata_hash,
+        pqs_shards=builder.stamps, statistics=dict(builder.stats),
+        allele_table_sha256=sha(alleletable) if alleletable else None), indent=2)+"\n")
+    return evidence
+
+
+def prepare_evidence(source, sizes, alleletable, output_dir, cache=None, *, persist=True):
+    """Prepare contacts; persist=False skips cache I/O unless cache is explicit."""
     shards = validate_source(source, sizes)
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     evidence_path = Path(cache) if cache else destination / "evidence"
+    if not persist and not cache:
+        builder = contact_builder(source)(evidence_path, source, sizes, shards, persist=False)
+        started = perf_counter()
+        builder.finish()
+        evidence = _evidence_from_builder(builder, alleletable, destination)
+        if builder.timings is not None:
+            builder.timings.write(destination / "rescue_timing.json", mode="evidence_only",
+                                  evidence_build_wall_seconds=perf_counter()-started,
+                                  pqs_shards=len(shards))
+        return evidence
     if not (evidence_path / "manifest.json").exists():
         if cache:
             raise ValueError(f"Missing joint-rescue evidence manifest in {cache}")
@@ -1919,7 +2043,7 @@ class ReassignmentResult:
 
 
 def reassign_placements(groups, evidence, copy_numbers, source, output_dir,
-                        params=None, window_loader=None):
+                        params=None, window_loader=None, *, threads=1):
     """Move only whole, consistently supported sources; never split or delete them."""
     params = params or ReassignmentParameters()
     output_dir = Path(output_dir)
@@ -2007,10 +2131,12 @@ def reassign_placements(groups, evidence, copy_numbers, source, output_dir,
     summary["candidates"] = sum("target_family" in r for r in decisions)
     if not candidates:
         return save()
+    window_options = {"window_bp": params.window_bp}
     if window_loader is None:
         window_loader = reassignment_windows
+        window_options["threads"] = threads
     windows = window_loader(source, evidence.sizes, [r["contig"] for r in candidates],
-                            anchors, families, window_bp=params.window_bp)
+                            anchors, families, **window_options)
     group_names = sorted(groups)
     phase_membership = _matrix(evidence, group_names, {n: memberships[n] for n in anchors})
     phase_raw, phase_scores, phase_opportunity = _scores(evidence, phase_membership)
@@ -2137,36 +2263,13 @@ class CollapsedRescue:
         pass
 
     def filter_hypergraph(self):
-        
-        A = HyperGraph.clique_expansion_init(self.H, P_allelic_idx=None, min_weight=self.min_weight)
-        lengths = self.contigsizes.reindex(self.vertices).values.flatten()
-        lengths[np.isnan(lengths)] = 0
-        lengths_series = pd.Series(lengths, index=self.vertices)
-        
-        retain_idx1 = None # HyperGraph.filter_adjacency_matrix(A, self.vertices, lengths_series, invert=True)
-        if retain_idx1 is None:
-            retain_idx1 = np.arange(A.shape[0], dtype=np.int64)
-        else:
-            retain_idx1 = np.asarray(retain_idx1)
-            if retain_idx1.dtype == bool:
-                retain_idx1 = np.where(retain_idx1)[0].astype(np.int64)
-            else:
-                retain_idx1 = retain_idx1.astype(np.int64)
-
-        dia = A.diagonal()
-        raw_contig_counts = A.shape[0]
-        retain_idx = np.where(dia > self.min_cis_weight)[0]
-        dia = A.diagonal()
-        raw_contig_counts = A.shape[0]
-        retain_idx = np.where(dia > self.min_cis_weight)[0]
-        retain_idx = np.intersect1d(retain_idx, retain_idx1)
-        contig_counts = len(retain_idx)
-
+        diagonal = _rescue_clique_diagonal(self.H, min_weight=self.min_weight)
+        retain_idx = np.flatnonzero(diagonal > self.min_cis_weight)
+        raw_contig_counts = self.H.shape[0]
         if len(retain_idx) < raw_contig_counts:
-            A = A[retain_idx, :][:, retain_idx]
             self.H, _, _ = extract_incidence_matrix2(self.H, retain_idx)
             self.vertices = self.vertices[retain_idx]
-            logger.info(f"Filtered {raw_contig_counts - contig_counts} contigs with less than {self.min_cis_weight} cis weight")
+            logger.info(f"Filtered {raw_contig_counts - len(retain_idx)} contigs with less than {self.min_cis_weight} cis weight")
 
     def rescue1(self):
         vertices_idx = self.vertices_idx
@@ -2658,35 +2761,37 @@ class CollapsedRescue:
             
             logger.info(f"Attempting to pre-rescue {len(unplaced_collapsed)} unplaced collapsed contigs...")
           
+            # Cache invariant lengths and family membership. Preserve the exact
+            # original member order so floating-point means and tie breaks match.
+            source_names = [idx_to_vertices[sub_new2old[i]]
+                            for i in range(sub_raw_A.shape[0])]
+            lengths = self.contigsizes.reindex(source_names).values.flatten()
+            lengths[np.isnan(lengths) | (lengths == 0)] = median_len
+            relative_lengths = lengths / median_len
+
+            def family_indices(hap_group):
+                return np.fromiter(dict.fromkeys(
+                    idx for name in self.hap_group_names[hap_group]
+                    for idx in group_to_idx.get(name, [])
+                ), dtype=np.intp)
+
+            family_members = {hap: family_indices(hap) for hap in self.hap_groups}
+
             for u_contig in unplaced_collapsed:
                 u_idx_new = sub_old2new[vertices_idx[u_contig]]
+                # Expand one sparse row per candidate, instead of repeatedly
+                # slicing CSR for each chromosome family and haplotype.
+                raw_row = np.asarray(sub_raw_A[u_idx_new, :].toarray(), dtype=float).ravel()
+                raw_row /= relative_lengths
+                pruned_row = None
                 
                 hap_group_scores = {}
                 for hap_group, groups in self.hap_groups.items():
-                    hg_idx_new = []
-                    for i in range(len(groups)):
-                        g_name = self.hap_group_names[hap_group][i]
-                        if g_name in group_to_idx:
-                            hg_idx_new.extend(group_to_idx[g_name])
-                            
-                    if not hg_idx_new:
+                    hg_idx_new = family_members[hap_group]
+                    if len(hg_idx_new) == 0:
                         continue
-                    hg_idx_new = list(dict.fromkeys(hg_idx_new))
-                        
-                    interactions = sub_raw_A[u_idx_new, hg_idx_new]
-                    if hasattr(interactions, "toarray"):
-                        interactions = interactions.toarray()
-                    elif hasattr(interactions, "A"):
-                        interactions = interactions.A
-                    interactions = np.array(interactions, dtype=float).flatten()
-                    
-                    target_contigs = [idx_to_vertices[sub_new2old[idx]] for idx in hg_idx_new]
-                    lengths = self.contigsizes.reindex(target_contigs).values.flatten()
-                    lengths[np.isnan(lengths) | (lengths == 0)] = median_len
-                    rel_lengths = lengths / median_len
-                    
-                    norm_interactions = interactions / rel_lengths
-                    
+                    norm_interactions = raw_row[hg_idx_new]
+
                     score = norm_interactions.mean()
                     hap_group_scores[hap_group] = score
                     
@@ -2711,19 +2816,10 @@ class CollapsedRescue:
                     if not g_idx_new:
                         continue
 
-                    interactions = sub_A[u_idx_new, g_idx_new]
-                    if hasattr(interactions, "toarray"):
-                        interactions = interactions.toarray()
-                    elif hasattr(interactions, "A"):
-                        interactions = interactions.A
-                    interactions = np.array(interactions, dtype=float).flatten()
-                    
-                    target_contigs = [idx_to_vertices[sub_new2old[idx]] for idx in g_idx_new]
-                    lengths = self.contigsizes.reindex(target_contigs).values.flatten()
-                    lengths[np.isnan(lengths) | (lengths == 0)] = median_len
-                    rel_lengths = lengths / median_len
-                    
-                    norm_interactions = interactions / rel_lengths
+                    if pruned_row is None:
+                        pruned_row = np.asarray(sub_A[u_idx_new, :].toarray(), dtype=float).ravel()
+                        pruned_row /= relative_lengths
+                    norm_interactions = pruned_row[g_idx_new]
 
                     score = norm_interactions.mean()
 
@@ -2735,6 +2831,9 @@ class CollapsedRescue:
                     self.hap_groups[best_hap_group][best_sub_idx].append(u_contig)
                     best_g_name = self.hap_group_names[best_hap_group][best_sub_idx]
                     group_to_idx[best_g_name].append(u_idx_new)
+                    # Accepted candidates affect subsequent scores. Recompute
+                    # only this family, including its original deduplication order.
+                    family_members[best_hap_group] = family_indices(best_hap_group)
                     logger.debug(f"Pre-rescued unplaced {u_contig} to {best_g_name} (HG Score: {best_hg_score:.2f}, Sub Score: {best_sub_score:.2f})")
                 # elif best_hg_score > 0.01:
                 #     self.hap_groups[best_hap_group].append([u_contig])

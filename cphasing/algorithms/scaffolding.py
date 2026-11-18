@@ -256,7 +256,7 @@ class HaplotypeAlign:
 
         margin = 0.05
         if (neg_w > pos_w * (1.0 + margin)) or (score < 0 and neg_ratio > 0.50):
-            logger.info(f"    Reversing {tour2.filename} (neg_ratio={neg_ratio:.3f})")
+            logger.debug(f"    Reversing {tour2.filename} (neg_ratio={neg_ratio:.3f})")
             tour2.reverse()
             tour2.save(f"{workdir}/{tour2.filename}")
         else:

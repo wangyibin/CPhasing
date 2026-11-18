@@ -1,3 +1,7 @@
+#!/usr/bin/env python
+# -*- coding:utf-8 -*-
+
+
 """Refine sorter tours transactionally before HaplotypeAlign reads them."""
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
@@ -183,7 +187,7 @@ class ScaffoldInversionRefiner:
                 else:
                     shutil.copy2(original / f"{index}.tour", destination)
                 if record["status"] == "skipped":
-                    logger.warning("Inversion refinement retained %s: %s", group["name"], record["reason"])
+                    logger.debug("Inversion refinement retained %s: %s", group["name"], record["reason"])
             # All workers and audit serialization must succeed before publishing.
             for group in groups:
                 if hashlib.sha256(Path(group["path"]).read_bytes()).hexdigest() != group["input_sha256"]:

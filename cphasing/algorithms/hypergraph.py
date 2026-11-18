@@ -991,7 +991,33 @@ def extract_incidence_matrix2(mat, idx):
         remove_edges_idx = np.where(~non_zero_mask)[0]
 
         if len(non_zero_edges_idx) < A.shape[1]:
-            A = A.tocsc()[:, non_zero_edges_idx].tocsr()
+            if isinstance(A, csr_matrix):
+                # Filter stored entries directly, avoiding a full CSC conversion.
+                keep = non_zero_mask[A.indices]
+                nonempty = np.flatnonzero(np.diff(A.indptr))
+                counts = np.zeros(A.shape[0], dtype=A.indptr.dtype)
+                counts[nonempty] = np.add.reduceat(
+                    keep, A.indptr[nonempty], dtype=A.indptr.dtype)
+                indptr = np.empty(A.shape[0] + 1, dtype=A.indptr.dtype)
+                indptr[0] = 0
+                np.cumsum(counts, out=indptr[1:])
+                mapping = np.cumsum(non_zero_mask, dtype=A.indices.dtype) - 1
+                indices = mapping[A.indices[keep]]
+                data = A.data[keep]
+                A = csr_matrix((data, indices, indptr),
+                               shape=(A.shape[0], len(non_zero_edges_idx)))
+                # Match CSR -> CSC -> CSR ordering for downstream float sums.
+                A.sort_indices()
+                duplicates = A.indices[1:] == A.indices[:-1]
+                boundaries = A.indptr[1:-1]
+                boundaries = boundaries[(boundaries > 0) & (boundaries < A.nnz)]
+                duplicates[boundaries - 1] = False
+                if duplicates.any():
+                    # Sorting equal indices may reorder their values. Preserve
+                    # the original representation rather than merging entries.
+                    A = mat[idx].tocsc()[:, non_zero_edges_idx].tocsr()
+            else:
+                A = A.tocsc()[:, non_zero_edges_idx].tocsr()
     else:
         remove_edges_idx = np.array([])
         non_zero_edges_idx = np.array([])
@@ -1109,6 +1135,32 @@ def balance_matrix_vc(A):
 
     return A 
 
+def downweight_collapsed_edges(A, collapsed_mask=None, factor=1.0):
+    """Scale each off-diagonal edge incident to CN>1 once, without editing A.
+
+    Call after contact-count filtering. Missing CN information or factor=1 keeps
+    the original matrix; two collapsed endpoints do not square the factor.
+    """
+    if not 0 < factor <= 1:
+        raise ValueError("collapsed edge factor must be in (0, 1]")
+    if collapsed_mask is None or factor == 1:
+        return A
+    mask = np.asarray(collapsed_mask, dtype=bool)
+    if mask.shape != (A.shape[0],) or A.shape[0] != A.shape[1]:
+        raise ValueError("collapsed mask must match the square adjacency matrix")
+    if not mask.any():
+        return A
+    result = A.astype(np.result_type(A.dtype, np.float32), copy=True).tocsr()
+    # Bound temporary allocations by CSR row; do not materialize a dense graph.
+    for row in range(result.shape[0]):
+        start, end = result.indptr[row:row + 2]
+        cols = result.indices[start:end]
+        selected = (mask[row] | mask[cols]) & (cols != row)
+        values = result.data[start:end]
+        values[selected] *= factor
+    return result
+
+
 def IRMM(H, A=None,
             NW=None, 
             P_allelic_idx=None,
@@ -1122,7 +1174,7 @@ def IRMM(H, A=None,
             chunk=10000, 
             threads=10, 
             method="louvain",
-            outprefix="all"):
+            outprefix="all", collapsed_mask=None, collapsed_edge_factor=1.0):
     """
     Iteratively reweight modularity maximization. （Kumar et al. Applied Network Science）
     
@@ -1219,7 +1271,8 @@ def IRMM(H, A=None,
     #     threshold_val = np.percentile(A.data, 75)
     #     A.data[A.data < threshold_val] = 0.0
     #     A.eliminate_zeros()
-    A_upper = triu(A, format='csr')
+    A_upper = downweight_collapsed_edges(
+        triu(A, format='csr'), collapsed_mask, collapsed_edge_factor)
     A_upper.eliminate_zeros() 
     
     random_state = 42
@@ -1393,7 +1446,8 @@ def IRMM(H, A=None,
                     A.data[offsets] = 0
 
         A.setdiag(0)
-        A_upper = triu(A, format='csr')
+        A_upper = downweight_collapsed_edges(
+            triu(A, format='csr'), collapsed_mask, collapsed_edge_factor)
         A_upper.eliminate_zeros()
 
         try:
@@ -1441,4 +1495,5 @@ def IRMM(H, A=None,
         
         iter_round += 1
     
-    return raw_A, A, cluster_assignments, cluster_results
+    weighted_A = downweight_collapsed_edges(A, collapsed_mask, collapsed_edge_factor)
+    return raw_A, weighted_A, cluster_assignments, cluster_results

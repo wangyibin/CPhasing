@@ -1382,7 +1382,7 @@ def run(fasta,
         outdir="cphasing_output",
         threads=4,
         meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True,
-        refine_inversions=True):
+        refine_inversions=True, collapsed_edge_factor=0.5):
 
     from ..resume import PipelineResume, pipeline_specs, snapshot_options, signature
     if joint_rescue_evidence and not joint_rescue:
@@ -2657,6 +2657,8 @@ def run(fasta,
                                 "-n",
                                 n,
                             ]
+        hyperpartition_args.extend(["--collapsed-edge-factor", str(collapsed_edge_factor)])
+
         if kprune_norm_method != "auto":
             hyperpartition_args.extend(["-knm", kprune_norm_method])
             if kprune_norm_method == "re":

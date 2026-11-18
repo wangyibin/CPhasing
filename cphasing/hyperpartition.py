@@ -174,8 +174,13 @@ class HyperPartition:
                     allelic_split_audit=True,
                     allelic_split_threshold=0.30,
                     allelic_split_max_contigs=1000,
+                    collapsed_edge_factor=0.5, copy_numbers=None,
                     ):
         
+        if not 0 < collapsed_edge_factor <= 1:
+            raise ValueError("collapsed edge factor must be in (0, 1]")
+        self.collapsed_edge_factor = collapsed_edge_factor
+        self.copy_numbers = copy_numbers or {}
         self.edges = edges
         self.allelic_split_audit = allelic_split_audit
         self.allelic_split_threshold = allelic_split_threshold
@@ -1330,7 +1335,8 @@ class HyperPartition:
                                 cluster_method="louvain",
                                 pairwise_filter_projection=False,
                                 allelic_split_audit=True, allelic_split_threshold=0.30,
-                                allelic_split_max_contigs=1000, original_sizes=None):
+                                allelic_split_max_contigs=1000, original_sizes=None,
+                                collapsed_edge_factor=0.5, copy_numbers=None):
         """
         single function for incremental_partition.
         """
@@ -1397,6 +1403,11 @@ class HyperPartition:
 
         sub_vertices = np.array(list(idx_to_vertices[i] for i in K))
         sub_vertives_idx = dict(zip(sub_vertices, range(len(sub_vertices))))
+        collapsed_mask = np.array([
+            (copy_numbers or {}).get(name.split('|', 1)[0], 1) > 1
+            for name in sub_vertices
+        ], dtype=bool)
+
 
         if collapsed_contigs_df is not None:
             sub_collapsed_contigs_df = collapsed_contigs_df[collapsed_contigs_df[0].isin(sub_vertices)]
@@ -1492,7 +1503,9 @@ class HyperPartition:
                                             threshold, 
                                             max_round, 
                                             threads=1, 
-                                            method=cluster_method)
+                                            method=cluster_method,
+                                            collapsed_mask=collapsed_mask,
+                                            collapsed_edge_factor=collapsed_edge_factor)
         
             new_K = list(filter(
                                     lambda x: sub_vertices_new_idx_sizes.reindex(x).sum().values[0] \
@@ -1517,7 +1530,9 @@ class HyperPartition:
                                                         threshold, 
                                                         max_round, 
                                                         threads=1, 
-                                                        method=cluster_method)
+                                                        method=cluster_method,
+                                                        collapsed_mask=collapsed_mask,
+                                                        collapsed_edge_factor=collapsed_edge_factor)
                     new_K = list(filter(
                                     lambda x: sub_vertices_new_idx_sizes.reindex(x).sum().values[0] \
                                         >= min_scaffold_length, new_K)
@@ -1549,7 +1564,9 @@ class HyperPartition:
                                                         threshold, 
                                                         max_round, 
                                                         threads=1, 
-                                                        method=cluster_method)
+                                                        method=cluster_method,
+                                                        collapsed_mask=collapsed_mask,
+                                                        collapsed_edge_factor=collapsed_edge_factor)
                     new_K = list(filter(
                                     lambda x: sub_vertices_new_idx_sizes.reindex(x).sum().values[0] \
                                         >= min_scaffold_length, new_K)
@@ -1579,7 +1596,9 @@ class HyperPartition:
                                                     threshold, 
                                                     max_round, 
                                                     threads=1, 
-                                                    method=cluster_method)
+                                                    method=cluster_method,
+                                                    collapsed_mask=collapsed_mask,
+                                                    collapsed_edge_factor=collapsed_edge_factor)
 
         
     
@@ -2309,7 +2328,8 @@ class HyperPartition:
                         self.pairwise_filter_projection,
                         self.allelic_split_audit, self.allelic_split_threshold,
                         self.allelic_split_max_contigs,
-                        self.get_raw_contigsizes() if self.allelic_split_audit else None))
+                        self.get_raw_contigsizes() if self.allelic_split_audit else None,
+                        self.collapsed_edge_factor, self.copy_numbers))
             
             # results.append(HyperPartition._incremental_partition(args[-1])
 

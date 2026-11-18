@@ -155,6 +155,8 @@ tests/
 !/tests/
 /tests/*
 !/tests/test_rescue_reassignment.py
+!/tests/test_reassignment_windows.py
+!/tests/test_rescue_memory_evidence.py
 !/tests/test_allelic_split.py
 !/tests/test_hyperpartition_conflicts.py
 !/tests/test_release_packaging.py
@@ -170,7 +172,10 @@ tests/
 !/tests/test_plot_export.py
 !/tests/test_joint_rescue.py
 !/tests/test_joint_rescue_contacts.py
+!/tests/test_joint_rescue_pairs.py
 !/tests/test_collapsed_rescue.py
+!/tests/test_collapsed_rescue_filter.py
+!/tests/test_incidence_extraction.py
 !/tests/test_pipeline_collapsed_rescue_input.py
 
 # Reassignment audit output, written in the rescue working directory.

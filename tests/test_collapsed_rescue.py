@@ -75,6 +75,42 @@ def test_rescue_preserves_placement_and_adds_missing_copies(
     assert len((tmp_path / "collapsed.rescue.contigs.list").read_text().splitlines()) == len(expected_groups) - 1
 
 
+@pytest.mark.parametrize("second_group", ["Chr1g2", "Chr2g1"])
+def test_pre_rescue_updates_membership_before_scoring_next_candidate(
+    tmp_path, monkeypatch, second_group,
+):
+    monkeypatch.chdir(tmp_path)
+    names = ["a", "b", "first", "next"]
+    sizes = {"a": 1000, "b": 1000, "first": 2000, "next": 1000}
+    rows, cols = [], []
+    # "first" belongs with a. "next" has no direct contact with a, but
+    # strongly supports the newly rescued "first" over its weak b contact.
+    # A stale group/family cache would incorrectly place "next" with b.
+    for first, second, contacts in [(0, 2, 10), (2, 3, 50), (1, 3, 1)]:
+        for _ in range(contacts):
+            edge = len(cols) // 2
+            rows.extend([first, second])
+            cols.extend([edge, edge])
+    edges = hypergraph_module.HyperEdges(
+        idx=dict(zip(names, range(len(names)))), row=np.array(rows), col=np.array(cols),
+        count=np.ones(len(rows), dtype=np.uint32), contigsizes=sizes, mapq=[],
+    )
+    clusters = ClusterTable.from_dict({"Chr1g1": ["a"], second_group: ["b"]})
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters, alleletable=None,
+        contigsizes=pd.DataFrame({"length": sizes}),
+        # Reverse input order: the longer candidate must still be handled first.
+        collapsed_contigs=pd.DataFrame({"depth": [20, 20], "CN": [1, 1]},
+                                       index=["next", "first"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, threads=1,
+    )
+    rescue.filter_hypergraph()
+    rescue.rescue()
+
+    assert clusters.data == {"Chr1g1": ["a", "first", "next"], second_group: ["b"]}
+    assert (tmp_path / "collapsed.rescue.contigs.list").read_text() == ""
+
+
 class EmptyHyperGraph:
     nodes = np.array([], dtype=object)
 

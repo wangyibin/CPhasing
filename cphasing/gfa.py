@@ -26,8 +26,10 @@ from collections import Counter, defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from pyranges import PyRanges
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from xopen import xopen as open_compressed
 
 from .utilities import xopen
 
@@ -860,7 +862,9 @@ class Gfa:
         if source[1] not in ("+", "-") or target[1] not in ("+", "-"):
             raise ValueError("source and target orientations must be '+' or '-'")
 
-        allowed = set(allowed_internal) if allowed_internal is not None else None
+        # Reuse an immutable snapshot across searches; mutable inputs and
+        # iterators still get a private snapshot for this call.
+        allowed = frozenset(allowed_internal) if allowed_internal is not None else None
         queue = deque(
             [
                 (
@@ -869,7 +873,7 @@ class Gfa:
                     (source,),
                     (),
                     0,
-                    frozenset((source[0],)),
+                    (source[0],),
                 )
             ]
         )
@@ -921,7 +925,9 @@ class Gfa:
                         path + (next_handle,),
                         path_links + (link,),
                         next_internal_bp,
-                        visited | {next_segment},
+                        # Paths are hop-bounded; copying a short tuple avoids
+                        # rebuilding a hash table for every queued state.
+                        visited + (next_segment,),
                     )
                 )
             if len(paths) >= max_paths:
@@ -2360,7 +2366,7 @@ class Gfa:
             return max(0, required_overlap - already_trimmed)
     
         if rescue:
-
+            allowed_unplaced = frozenset(unplaced)
             for chr_name, cseq in scaffolds.items():
                 w_idx = [
                     i
@@ -2387,7 +2393,7 @@ class Gfa:
                         result = self.find_paths_between_handles(
                             (u, u_str),
                             (v, v_expected_str),
-                            allowed_internal=unplaced,
+                            allowed_internal=allowed_unplaced,
                             max_hops=max_path_hops,
                             max_internal_bp=max_path_bp,
                             # Two paths are sufficient to establish ambiguity.
@@ -2478,6 +2484,9 @@ class Gfa:
                         ]
                         for segment, _ in internal_handles:
                             unplaced.discard(segment)
+                        # Only a successful internal rescue changes availability.
+                        # Refresh before the next gap so sources cannot be reused.
+                        allowed_unplaced = frozenset(unplaced)
                         rescued_internal += 1
                         rescued_internal_segments += len(internal_handles)
                         logger.debug(
@@ -2987,10 +2996,12 @@ class _GfaReassembly:
                             variant = [reversed_endpoints[k] if rev else endpoints[k] for k, rev in zip(perm, revs)]
                             around = ([endpoints[start - 1]] if start else []) + variant + ([endpoints[stop]] if stop < len(blocks) else [])
                             edges = [edge(a[-1], b[0]) for a, b in zip(around, around[1:])]
-                            keys = [key for key, _ in edges]
                             joins = [key for key, joined in edges if joined]
+                            if len(joins) <= len(oldjoins):
+                                continue
+                            keys = [key for key, _ in edges]
                             changed = set(keys) - oldset
-                            if len(joins) > len(oldjoins) and changed:
+                            if changed:
                                 options.append(dict(obj=obj, start=start, stop=stop, perm=perm, revs=revs,
                                                     old=oldkeys, new=keys, changed=changed, joins=joins, oldjoins=oldjoins))
         return options
@@ -3013,7 +3024,9 @@ class _GfaReassembly:
             pairs.extend(((left, right, index), (right, left, index)))
         wanted_frame = pl.DataFrame(pairs, schema={"a": pl.String, "b": pl.String, "key": pl.Int64}, orient="row")
         offset = 0
-        with xopen(self.contacts_file) as stream:
+        # Use the existing xopen dependency's accelerated gzip backend, with
+        # its standard-library fallback and without extra worker processes.
+        with open_compressed(self.contacts_file, threads=0) as stream:
             while True:
                 chunk = stream.read(8 * 1024 * 1024)
                 if not chunk:
@@ -3110,6 +3123,9 @@ class _GfaReassembly:
 
     def bridge(self, objects):
         candidates = []
+        # Availability stays fixed during candidate discovery. Allocation and
+        # conflicts are resolved afterwards, so all searches share one snapshot.
+        allowed_internal = frozenset(self.available)
         for obj, rows in objects.items():
             if obj in self.singleton_objects:
                 continue
@@ -3120,7 +3136,7 @@ class _GfaReassembly:
                 paths, truncated = [], False
                 for strand in ("+", "-"):
                     result = self.g.find_paths_between_handles(
-                        self.handle(a), (b[5], strand), allowed_internal=self.available,
+                        self.handle(a), (b[5], strand), allowed_internal=allowed_internal,
                         max_hops=self.hops, max_internal_bp=self.bp, max_paths=2, max_states=self.states,
                     )
                     paths.extend(result.paths)
@@ -3348,17 +3364,29 @@ class _GfaReassembly:
         self.available = set(self.singleton_rows)
         if self.restore_missing:
             self.available.update(set(self.g.segments) - self.original_sources)
+        started = perf_counter()
         options = self.reorder_options(objects)
+        logger.info("Reassembly candidate enumeration: %.2fs (%d candidates)",
+                    perf_counter() - started, len(options))
+        started = perf_counter()
         wanted = set(self.links)
         for option in options:
             wanted.update(option["old"])
             wanted.update(option["new"])
         self.load_contacts(wanted)
+        logger.info("Reassembly contact loading: %.2fs (%d requested end pairs)",
+                    perf_counter() - started, len(wanted))
+        started = perf_counter()
         if self.local_reorder:
             self.reorder(objects, options)
+        logger.info("Reassembly local reorder: %.2fs", perf_counter() - started)
+        started = perf_counter()
         self.bridge(objects)
+        logger.info("Reassembly bridge search and allocation: %.2fs", perf_counter() - started)
+        started = perf_counter()
         if self.extend_ends:
             self.extend(objects)
+        logger.info("Reassembly end extension: %.2fs", perf_counter() - started)
         after = self.summary(objects)
         if after["gaps"] > baseline_summary["gaps"]:
             raise ValueError("Incremental reassembly increased baseline gaps; no AGP was written")

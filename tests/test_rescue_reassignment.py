@@ -226,11 +226,12 @@ def test_cli_corrects_before_real_rescue_and_joint_finalizer(tmp_path, monkeypat
     monkeypatch.setattr("cphasing.collapse.prepare_evidence_and_hypergraph", lambda *a, **k: (evidence, edges))
     def windows(actual_source, *args, **kwargs):
         assert actual_source == str(source)  # CLI must retain PQS path after loading HG.
+        assert kwargs.pop("threads") == 2
         return coherent_windows(actual_source, *args, **kwargs)
     monkeypatch.setattr("cphasing.collapse.reassignment_windows", windows)
     result = CliRunner().invoke(cli.rescue, [str(source), str(sizes), str(clusters), str(collapsed),
                                              "--pairs", "-n", "4", "-mc", "1", "-mw", "0.1",
-                                             "-mcw", "0", "-t", "1", *flags])
+                                             "-mcw", "0", "-t", "2", *flags])
     assert result.exit_code == 0, result.output or repr(result.exception)
     final = ClusterTable("collapsed.rescue.clusters.txt").data
     targets = {g for g, nodes in final.items() if "misplaced" in nodes}
@@ -246,8 +247,9 @@ def test_cli_corrects_before_real_rescue_and_joint_finalizer(tmp_path, monkeypat
         assert not (tmp_path / "collapsed.rescue.reassignment").exists()
 
 
+@pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("with_mapq", [True, False])
-def test_pair_windows_use_both_endpoints_and_original_rows(tmp_path, with_mapq):
+def test_pair_windows_use_both_endpoints_and_original_rows(tmp_path, with_mapq, threads):
     import polars as pl
     from cphasing.collapse import reassignment_windows
 
@@ -263,12 +265,13 @@ def test_pair_windows_use_both_endpoints_and_original_rows(tmp_path, with_mapq):
     for quality in ("q0", "q1"):
         (source / quality).mkdir()
         if quality == "q0" or with_mapq:
-            frame.write_parquet(source / quality / "0.parquet")
+            for i in range(2):
+                frame.slice(i * 3, 3).write_parquet(source / quality / f"{i}.parquet")
     (source / "_metadata").write_text(repr(dict(
         is_pqs=True, format="pairs", is_with_mapq=with_mapq, columns=frame.columns, schema={})))
     (source / "_contigsizes").write_text("".join(f"{n}\t{s}\n" for n, s in sizes.items()))
     counts = reassignment_windows(source, sizes, ["a"], {"b": "first", "c": "second"},
-                                  ["first", "second"])["a"]
+                                  ["first", "second"], threads=threads)["a"]
     # Repeated legacy read IDs are independent pairs; MAPQ 0 and 255 are excluded.
     assert counts[0, 0] == 3
     assert counts[0, 1] == (0 if with_mapq else 2)

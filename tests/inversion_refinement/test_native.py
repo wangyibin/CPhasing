@@ -51,6 +51,40 @@ def test_native_scores_match_numpy_bitwise(dropout):
 
 
 @native_only
+@pytest.mark.parametrize('order', ['triangular', 'missing_cell', 'shuffled'])
+def test_large_cell_tables_preserve_numpy_sum_order(order):
+    rng = np.random.default_rng(71)
+    units = np.arange(20, dtype=np.int32)
+    owners = np.repeat(units, 3)
+    ca, cb = np.triu_indices(len(owners), 1)
+    cells = np.flatnonzero(owners[ca] != owners[cb])
+    if order == 'missing_cell':
+        cells = np.delete(cells, len(cells) // 2)
+    elif order == 'shuffled':
+        cells = rng.permutation(cells)
+    ca, cb = ca[cells].astype(np.int32), cb[cells].astype(np.int32)
+    left, right = owners[ca], owners[cb]
+    counts, exposure = rng.random(len(cells)), rng.random(len(cells))
+    positions = rng.integers(0, 1200, len(owners)).astype(float) + .5
+    f = np.linspace(3., .01, 127)
+    logf = np.log(f)
+    old = rng.normal(size=len(cells)) * np.exp2(rng.integers(-30, 31, len(cells)))
+    updated = kernels.cell_contributions(positions, ca, cb, counts, exposure, f, logf, 7.)
+    context = native._native.prepare(ca, cb, left, right, counts, exposure, f, logf,
+                                     7., len(units), len(owners))
+    for mask in (units < 9, units % 2, np.isin(units, [0, 8, 19])):
+        inside = mask.astype(np.uint8)
+        crossing = inside[left] != inside[right]
+        expected = np.cumsum(np.where(crossing, updated, old))[-1]
+        score, changed = native._native.score(context, inside, old, positions)
+        assert np.float64(score).tobytes() == expected.tobytes()
+        assert changed == np.count_nonzero(crossing)
+    old.fill(-0.)
+    score, changed = native._native.score(context, np.zeros(len(units), np.uint8), old, positions)
+    assert changed == 0 and score == 0. and np.signbit(score)
+
+
+@native_only
 def test_empty_native_model_and_buffer_validation():
     i = np.empty(0, dtype=np.int32)
     f = np.empty(0)

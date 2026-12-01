@@ -15,6 +15,27 @@ from cphasing.alleles import (audit_groups, read_evidence, score_group,
 from cphasing.hyperpartition import HyperPartition
 
 
+def test_split_allele_merge_matches_pandas_for_tied_strands(tmp_path, monkeypatch):
+    from cphasing import alleles as alleles_module
+
+    source = tmp_path / "split.allele.table"
+    rows = ["#B|0_2 2 1 1"]
+    for i in range(80):
+        for offset, strand in enumerate((-1, 1)):
+            name = f"C{i}|{offset}_{offset + 1}"
+            rows.append(f"1\t1\t{name}\tB|0_2\t10\t20\t{i % 7 + 1}\t0.9\t{strand}")
+    rows.append("1\t1\tC0|0_1\tB|0_2\t90\t90\t90\t1.0\t1")
+    source.write_text("\n".join(rows) + "\n")
+
+    result = tmp_path / "result.table"
+    reference = tmp_path / "reference.table"
+    assert alleles_module.merge_split_allele_table(source, result)
+    monkeypatch.setattr(alleles_module, "_try_write_split_allele_rows", lambda frame, out: False)
+    assert alleles_module.merge_split_allele_table(source, reference)
+    assert result.read_bytes() == reference.read_bytes()
+    assert b"C0\tB\t20\t40\t2\t0.9\t" in result.read_bytes()
+
+
 class TestAllelicSplit(unittest.TestCase):
     def setUp(self):
         # Keep fixtures in the checkout, including environments with unwritable HOME.

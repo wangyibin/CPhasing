@@ -25,6 +25,7 @@ from collections import Counter, OrderedDict, defaultdict
 from joblib import Parallel, delayed
 from itertools import combinations
 from multiprocessing import Process, Pool
+from natsort import natsorted
 from pathlib import Path
 from pandarallel import pandarallel
 from rich.table import Table
@@ -1266,20 +1267,21 @@ class ClusterTable:
         table = Table(title=None, header_style="bold")
         table.add_column("Group", justify="left", style="cyan")
         table.add_column("NContigs", justify="right", style="magenta")
+        group_stats = natsorted(self.stat.items(), key=lambda item: item[0])
         
         if contigsizes is not None:
             contigsizes_df = contigsizes
             contigsizes_db = contigsizes_df.to_dict()['length']
             table.add_column("Length", justify="right", style="green")
             
-            for group, ncontigs in self.stat.items():
+            for group, ncontigs in group_stats:
                 group_len = sum(contigsizes_db.get(ctg, 0) for ctg in self.data[group])
                 table.add_row(str(group), str(ncontigs), f"{group_len:,}")
             if hasattr(table, "add_section"):
                 table.add_section()
             table.add_row("Total", str(self.ncontigs), f"{sum(contigsizes_db.get(ctg, 0) for ctg in self.contigs):,}", style="bold")
         else:
-            for group, ncontigs in self.stat.items():
+            for group, ncontigs in group_stats:
                 table.add_row(str(group), str(ncontigs))
             if hasattr(table, "add_section"):
                 table.add_section()

@@ -28,6 +28,7 @@ from shutil import which
 from . import __version__, __epilog__
 from ._config import *
 from ._threads import configure_polars_threads, polars_thread_budget
+from ._numeric_threads import single_threaded_numeric_libraries
 from .core import (
     ClusterTable, 
     CountRE, 
@@ -224,10 +225,10 @@ PIPE_OPTION_GROUPS = [
                           "--min-quality1", "--min-quality2", "--cluster-method",
                            "--min-scaffold-length", "--allelic-factor",
                           "--allelic-similarity", "--min-allelic-overlap",
-                          "--disable-merge-in-first", "--disable-merge-use-allele",
+                          "--contact-only-first-round", "--disable-merge-in-first", "--disable-merge-use-allele",
                           "--allelic-positive-factor", "--exclude-group-from-first",
                           "--exclude-group-to-second", "--enable-misassembly-remove",
-                          "--refine", "--disable-recluster-by-linkage", "--output-hg"
+                          "--refine", "--disable-recluster-by-linkage", "--output-hg", "--collapsed-edge-factor"
                           ]
         },
         {
@@ -907,6 +908,11 @@ def cli(verbose, quiet):
     help='Skip final post-scaffolding reference orientation and group-name standardization.',
 )
 @click.option(
+    '--contact-only-first-round', is_flag=True,
+    help='Use the previous first-round phasing method. Skips joint contact/allele review; '
+         'the existing allelic weighting and merging options still apply.',
+)
+@click.option(
     '--disable-merge-in-first',
     '--disable-merge-first',
     help="""
@@ -1437,7 +1443,7 @@ def pipeline(fasta,
             outdir,
             threads,
             meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True,
-            refine_inversions=True, collapsed_edge_factor=0.5):
+            refine_inversions=True, collapsed_edge_factor=0.5, contact_only_first_round=False):
     """
     A pipeline of diploid or polyploid phasing and scaffolding (a: pipe).\n
     Also support for haploid scaffolding.
@@ -1677,6 +1683,7 @@ def pipeline(fasta,
             normalize=normalize,
             allelic_factor=allelic_factor,
             disable_merge_in_first=disable_merge_in_first,
+            contact_only_first_round=contact_only_first_round,
             disable_merge_use_allele=disable_merge_use_allele,
             allelic_positive_factor=allelic_positive_factor,
             exclude_group_to_second=exclude_group_to_second,
@@ -4446,6 +4453,11 @@ def hypergraph(contacts,
     show_default=True
 )
 @click.option(
+    '--contact-only-first-round', is_flag=True,
+    help='Use the previous first-round phasing method. Skips joint contact/allele review; '
+         'the existing allelic weighting and merging options still apply.',
+)
+@click.option(
     '--disable-merge-in-first',
     '--disable-merge-first',
     help="""
@@ -4810,6 +4822,7 @@ def hyperpartition(hypergraph,
                     allelic_split_threshold=0.30,
                     allelic_split_max_contigs=1000,
                     collapsed_edge_factor=0.5,
+                    contact_only_first_round=False,
                     ):
     """
     Separate contigs into groups based on hypergraph (a: hp).
@@ -5215,6 +5228,7 @@ def hyperpartition(hypergraph,
                             allelic_split_max_contigs=allelic_split_max_contigs,
                             collapsed_edge_factor=collapsed_edge_factor,
                             copy_numbers=copy_numbers,
+                            contact_only_first_round=contact_only_first_round,
                             )
     
   
@@ -5310,6 +5324,7 @@ def collapse(ctx):
     default=None,
     show_default=True,
 )
+@single_threaded_numeric_libraries()
 def from_gfa(gfa, chimeric_bed, main_peak):
     from .collapse import CollapseFromGfa
     from .gfa import Gfa 
@@ -6223,7 +6238,7 @@ def scaffolding(clustertable, count_re, clm,
             redundant_percent=gfa_redundant_percent,
             threads=threads,
         )
-        prepared = gfa_processor.prepare()
+        prepared = gfa_processor.prepare(group_contacts=method in ("precision", "fast"))
         clustertable = prepared.cluster_table
         count_re = prepared.count_re
         split_contacts = prepared.split_contacts
@@ -7670,8 +7685,8 @@ def pairs_merge(pairs, output):
 @click.option(
     '--low-memory/--no-low-memory',
     help=(
-        "Force low-memory or fast mode. If omitted, select automatically "
-        "from the input and available memory."
+        "Force the Python low-memory or fast converter. By default, use "
+        "cphasing-rs pairs2cool when available."
     ),
     default=None,
 )
@@ -7711,20 +7726,30 @@ def pairs2cool(pairs, chromsize, outcool,
 
         OUT_COOL_PATH : Output path of cool file.
     """
+    Path("logs").mkdir(exist_ok=True)
+
+    binsize = humanized2numeric(binsize)
+    logger.info(f"Load pairs: `{pairs}`.")
+    logger.info(f"Matrix's bin size: {to_humanized2(binsize)}")
+
+    if low_memory is None and not fofn and "::" not in str(outcool):
+        from .pairs2cool import convert_with_rust
+
+        ctx = click.get_current_context(silent=True)
+        chunk_size = None
+        if ctx and ctx.get_parameter_source("chunksize") == ParameterSource.COMMANDLINE:
+            chunk_size = int(chunksize)
+        if convert_with_rust(pairs, chromsize, outcool, binsize, min_mapq,
+                             use_cn, threads, chunk_size):
+            return
+
     from subprocess import PIPE, Popen
     from cooler.cli.cload import pairs as cload_pairs
     import cooler
     from .core import Pairs2
     from .utilities import adaptive_cooler_storage
     from .pqs import PQS
-    
 
-    Path("logs").mkdir(exist_ok=True)
-
-    binsize = humanized2numeric(binsize)
-    logger.info(f"Load pairs: `{pairs}`.")
-    logger.info(f"Matrix's bin size: {to_humanized2(binsize)}")
-    
     low_memory = select_pairs2cool_low_memory(
         pairs,
         chromsize,
@@ -8568,8 +8593,8 @@ def plot(matrix,
     cool = cooler.Cooler(matrix)
     cool_binsize = cool.info['bin-size']
     
-    bins = cool.bins()[:]
     if cool_binsize is None:
+        bins = cool.bins()[:]
         cool_binsize = np.argmax(np.bincount(bins['end'] - bins['start']))
    
         

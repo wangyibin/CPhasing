@@ -503,6 +503,74 @@ class CPhasingRsAllele:
         logger.info(f'Successful output allele table in `{self.output}`.')
 
 
+def _parent_codes(column):
+    """Split each distinct region name once; assign codes in parent name order."""
+    split_codes, split_names = pd.factorize(column)
+    if split_codes.min() < 0 or not all(isinstance(name, str) for name in split_names):
+        return None
+    parents = [name.partition("|")[0] for name in split_names]
+    # Use the pandas CSV path for labels requiring special quoting.
+    if any(not name or any(char in name for char in '\t\n\r"') for name in parents):
+        return None
+    parent_codes, names = pd.factorize(np.asarray(parents, dtype=object), sort=True)
+    return parent_codes[split_codes], names
+
+
+def _try_write_split_allele_rows(frame, out):
+    """Merge integer minimizer counts for the standard numeric allele2 schema."""
+    import polars as pl
+
+    counts = ('mz1', 'mz2', 'mzShared', 'strand')
+    if any(frame[c].dtype != np.dtype('int64') for c in counts):
+        return False
+    scores = frame['similarity'].to_numpy()
+    if scores.dtype not in (np.dtype('float64'), np.dtype('int64')):
+        return False
+    if scores.dtype.kind == 'f' and (np.isnan(scores).any()
+                                      or np.any((scores == 0) & np.signbit(scores))):
+        return False
+    left_data, right_data = _parent_codes(frame[1]), _parent_codes(frame[2])
+    if left_data is None or right_data is None:
+        return False
+    left, left_names = left_data
+    right, right_names = right_data
+    strand = frame['strand'].to_numpy()
+    # This order matches the original sorted groupby on (left, right, strand).
+    order = np.lexsort((strand, right, left))
+    left, right, strand = left[order], right[order], strand[order]
+    pair_change = (left[1:] != left[:-1]) | (right[1:] != right[:-1])
+    pair_starts = np.r_[0, np.flatnonzero(pair_change) + 1]
+    strand_starts = np.r_[0, np.flatnonzero(pair_change | (strand[1:] != strand[:-1])) + 1]
+    shared = frame['mzShared'].to_numpy()[order]
+    by_strand = np.add.reduceat(shared, strand_starts)
+
+    # Ties in the original function depend on pandas' sort over ALL strand
+    # groups. Sorting tied pairs separately would change some selected strands.
+    sorted_groups = pd.Series(by_strand).sort_values().index.to_numpy()
+    ranks = np.empty_like(sorted_groups)
+    ranks[sorted_groups] = np.arange(len(sorted_groups))
+    best_rank = np.maximum.reduceat(ranks, np.searchsorted(strand_starts, pair_starts))
+    winners = strand[strand_starts[sorted_groups[best_rank]]]
+
+    similarity = np.maximum.reduceat(scores[order], pair_starts)
+    # Use the same decimal rendering as pandas (including scientific notation).
+    sim_codes, sim_values = pd.factorize(similarity)
+    sim_text = pl.Series(sim_values.astype(str).tolist()).gather(sim_codes)
+    row_ids = np.arange(len(pair_starts))
+    rows = pl.DataFrame({
+        "index1": row_ids, "index2": row_ids,
+        "left": pl.Series(left_names).gather(left[pair_starts]),
+        "right": pl.Series(right_names).gather(right[pair_starts]),
+        "mz1": np.add.reduceat(frame['mz1'].to_numpy()[order], pair_starts),
+        "mz2": np.add.reduceat(frame['mz2'].to_numpy()[order], pair_starts),
+        "mzShared": np.add.reduceat(shared, pair_starts),
+        "similarity": sim_text, "strand": winners,
+    })
+    out.flush()
+    rows.write_csv(out, separator="\t", include_header=False)
+    return True
+
+
 def merge_split_allele_table(output_split, output):
     """Merge a split-contig allele table back to original contig names."""
     allele_df = AlleleTable(output_split, sort=False, fmt="allele2").data
@@ -527,6 +595,10 @@ def merge_split_allele_table(output_split, output):
     with open(output, 'w') as out:
         for contig, totals in contig_totals.items():
             print(f"#{contig} {totals[0]} {totals[1]} {totals[2]}", file=out)
+
+        if _try_write_split_allele_rows(allele_df, out):
+            logger.info(f"Merged allele table saved to `{output}`.")
+            return True
 
         allele_df[1] = allele_df[1].str.split("|", n=1).str[0]
         allele_df[2] = allele_df[2].str.split("|", n=1).str[0]

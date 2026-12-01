@@ -14,6 +14,8 @@ import math
 import os
 import os.path as op
 import sys
+import struct
+import subprocess
 
 import re
 
@@ -31,7 +33,7 @@ from pyranges import PyRanges
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from xopen import xopen as open_compressed
 
-from .utilities import xopen
+from .utilities import rust_binary_candidate, xopen
 
 logger = logging.getLogger(__name__)
 
@@ -3029,6 +3031,50 @@ class _GfaReassembly:
         return options
 
     def load_contacts(self, wanted):
+        if not self._load_contacts_native(wanted):
+            self._load_contacts_python(wanted)
+
+    def _load_contacts_native(self, wanted):
+        path = Path(self.contacts_file)
+        executable = rust_binary_candidate()
+        if not executable or self.counts or not path.is_file():
+            return False
+        if path.suffix.lower() in {".xz", ".bz2", ".zst", ".zstd"}:
+            return False
+        with path.open("rb") as handle:
+            magic = handle.read(6)
+        if (magic.startswith((b"BZh", b"\xfd7zXZ\0", b"\x28\xb5\x2f\xfd"))
+                or (path.suffix.lower() == ".gz" and not magic.startswith(b"\x1f\x8b"))):
+            return False
+
+        keys = []
+        query = bytearray()
+        for a, b in wanted:
+            if a.segment == b.segment:
+                continue
+            if any(c in name for name in (a.segment, b.segment) for c in ("\n", "\r", "\t")):
+                return False
+            keys.append((a, b))
+            query.extend(f"{a.segment}_{int(a.side == 'R')}\t{b.segment}_{int(b.side == 'R')}\n".encode())
+
+        # Commit only a complete result. Replaying the text parser preserves its
+        # line-number diagnostics and supports older cphasing-rs executables.
+        try:
+            result = subprocess.run([executable, "gfa", "query-contacts", str(path)],
+                                    input=query, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as error:
+            logger.debug("Could not start native contact query: %s", error)
+            return False
+        if result.returncode or len(result.stdout) != 8 * len(keys):
+            logger.debug("Using Python contact parser after native query (exit %s): %s",
+                         result.returncode, result.stderr.decode(errors="replace").strip())
+            return False
+        for key, (value,) in zip(keys, struct.iter_unpack("<d", result.stdout)):
+            if not math.isnan(value):
+                self.counts[key] = value
+        return True
+
+    def _load_contacts_python(self, wanted):
         # Parse/filter bounded batches in Polars, then add only selected rows
         # in file order. This preserves Python float summation and does not
         # materialize the entire decompressed genome-scale contact matrix.

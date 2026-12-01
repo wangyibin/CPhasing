@@ -3,6 +3,7 @@ import json
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -58,13 +59,13 @@ class NativeActivation(unittest.TestCase):
         self.binaries(self.root)
         (self.root / '.native-install.json').write_text(json.dumps(
             {'components': self.specs, 'architecture': 'x86_64'}))
-        actual_version = ['0.3.4']
+        actual_version = ['0.3.6']
         def run(args, **kwargs):
             output = 'cphasing-rs ' + actual_version[0] if args[-1] == '--version' else 'help'
             return subprocess.CompletedProcess(args, 0, stdout=output)
         def worker(args, **kwargs):
             self.worker(args, **kwargs)
-            actual_version[0] = '0.3.6'
+            actual_version[0] = self.specs['cphasing-rs']['conda']['version']
         with patch.object(native.native_provider, 'compatible', side_effect=REAL_COMPATIBLE), \
              patch.object(native.native_provider.subprocess, 'run', side_effect=run), \
              patch.object(native.release, 'architecture', return_value='x86_64'), \
@@ -80,11 +81,12 @@ class NativeActivation(unittest.TestCase):
     def test_bad_new_version_is_not_published(self):
         self.binaries(self.root)
         old = (self.root / 'bin/cphasing-rs').read_bytes()
+        version = self.specs['cphasing-rs']['conda']['version']
         with patch.object(native.native_provider, 'compatible', return_value=False), \
              patch.object(native.release, 'architecture', return_value='x86_64'), \
              patch.object(native.release, 'command', side_effect=self.worker), \
              patch.object(native.release, 'verify_runtime'):
-            with self.assertRaisesRegex(ValueError, 'required 0.3.6'):
+            with self.assertRaisesRegex(ValueError, re.escape(f'required {version}')):
                 native.ensure(self.root)
         self.assertEqual((self.root / 'bin/cphasing-rs').read_bytes(), old)
         self.assertFalse((self.root / '.native-install-cphasing-rs.json').exists())
@@ -197,7 +199,7 @@ class NativeActivation(unittest.TestCase):
         (self.root / 'bin/cphasing-rs').unlink()
         def download(spec, arch, work, stage):
             self.binaries(stage, ('bin/cphasing-rs',))
-            return {'rust_release': {'tag': 'v0.3.6'}}
+            return {'rust_release': {'tag': spec['release']['tag']}}
         with patch.object(native.native_release, 'install', side_effect=download), \
              patch.object(native.native_provider, 'select') as select, \
              patch.object(native.release, 'architecture', return_value='x86_64'), \
@@ -207,7 +209,7 @@ class NativeActivation(unittest.TestCase):
         select.assert_not_called()
         build.assert_not_called()
         info = json.loads((self.root / '.native-install-cphasing-rs.json').read_text())
-        self.assertEqual(info['rust_release']['tag'], 'v0.3.6')
+        self.assertEqual(info['rust_release']['tag'], self.specs['cphasing-rs']['release']['tag'])
 
 
 
@@ -311,12 +313,13 @@ class ProviderSelection(unittest.TestCase):
         prefix = self.root / 'provider with spaces'
         binary = prefix / 'bin/cphasing-rs'
         binary.parent.mkdir(parents=True)
-        binary.write_text('#!/bin/sh\ncase "$1" in\n--version) echo "cphasing-rs 0.3.6";;\n'
+        version = self.spec['conda']['version']
+        binary.write_text(f'#!/bin/sh\ncase "$1" in\n--version) echo "cphasing-rs {version}";;\n'
                           'pairs-filter|concat2pairs|bam2fastq) exit 0;;\n'
                           '*) printf "%s\\n" "$PWD" "$LD_LIBRARY_PATH" "$@";;\nesac\n')
         binary.chmod(0o755)
         self.assertTrue(native.native_provider.compatible(prefix, self.spec['conda']))
-        wrong = dict(self.spec['conda'], version='0.3.3')
+        wrong = dict(self.spec['conda'], version='0.3.6')
         self.assertFalse(native.native_provider.compatible(prefix, wrong))
         binary.write_text(binary.read_text().replace('bam2fastq) exit 0', 'bam2fastq) exit 1'))
         self.assertFalse(native.native_provider.compatible(prefix, self.spec['conda']))
@@ -387,7 +390,7 @@ class ReleaseDownloads(unittest.TestCase):
                  patch.object(native.native_provider, 'compatible', return_value=True):
                 info = native.native_release.install(self.spec, arch, work, self.stage)
             self.assertIn(arch, download.call_args.args[0])
-            self.assertEqual(info['rust_release']['tag'], 'v0.3.6')
+            self.assertEqual(info['rust_release']['tag'], self.spec['release']['tag'])
             self.assertTrue((self.stage / 'bin/cphasing-rs').is_file())
 
     def test_checksum_mismatch_stops(self):

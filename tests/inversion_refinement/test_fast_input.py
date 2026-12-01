@@ -220,7 +220,8 @@ def test_radix_rejects_readonly_values_and_short_summary():
 
 def test_public_refiner_completes_native_pqs_then_parallel_search(tmp_path):
     import json
-    from cphasing.algorithms.inversion.runner import ScaffoldInversionRefiner
+    from unittest.mock import patch
+    from cphasing.algorithms.inversion import runner
 
     source = tmp_path / 'input.pqs'
     (source / 'q0').mkdir(parents=True)
@@ -231,8 +232,10 @@ def test_public_refiner_completes_native_pqs_then_parallel_search(tmp_path):
     for path, text in zip(tours, ['a+ b-\n', 'c- d+\n']):
         path.write_text(text)
     original = [path.read_bytes() for path in tours]
-    summary = ScaffoldInversionRefiner(source, tmp_path / 'audit').run(
-        tours, {name: 1000 for name in 'abcd'}, threads=2)
+    with patch.object(runner, 'ProcessPoolExecutor', wraps=runner.ProcessPoolExecutor) as search_pool:
+        summary = runner.ScaffoldInversionRefiner(source, tmp_path / 'audit').run(
+            tours, {name: 1000 for name in 'abcd'}, threads=2)
+    assert search_pool.call_args.kwargs['mp_context'].get_start_method() == 'spawn'
     assert summary['status'] == 'complete' and summary['workers'] == 2
     assert summary['contacts']['preparation']['backend'] == 'native-pqs'
     assert summary['contacts']['molecules'] == 2

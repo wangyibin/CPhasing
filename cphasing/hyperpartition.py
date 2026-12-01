@@ -174,13 +174,14 @@ class HyperPartition:
                     allelic_split_audit=True,
                     allelic_split_threshold=0.30,
                     allelic_split_max_contigs=1000,
-                    collapsed_edge_factor=0.5, copy_numbers=None,
+                    collapsed_edge_factor=0.5, copy_numbers=None, contact_only_first_round=False,
                     ):
         
         if not 0 < collapsed_edge_factor <= 1:
             raise ValueError("collapsed edge factor must be in (0, 1]")
         self.collapsed_edge_factor = collapsed_edge_factor
         self.copy_numbers = copy_numbers or {}
+        self.contact_only_first_round = contact_only_first_round
         self.edges = edges
         self.allelic_split_audit = allelic_split_audit
         self.allelic_split_threshold = allelic_split_threshold
@@ -1871,6 +1872,8 @@ class HyperPartition:
         logger.debug(f"Resolution1: {self.resolution1} InitResolution1: {self.init_resolution1} Resolution2: {self.resolution2} InitResolution2: {self.init_resolution2}")
         if not first_cluster:
             logger.info("Starting first round partition ...")
+            if self.contact_only_first_round:
+                logger.info("Skipping joint first-round review (--contact-only-first-round).")
         
         self.P_allelic_idx, self.P_weak_idx = None, None
         if self.pairwise_filter_projection:
@@ -2154,6 +2157,20 @@ class HyperPartition:
                 reclustered_count = self.recluster_by_linkage(A=raw_A, min_ratio=1.5, iter_count=iter_count)
                 
             
+
+            if not self.contact_only_first_round and not self.disable_merge_in_first and self.merge_use_allele:
+                from .algorithms.first_round import review_partition
+                # Group-indexed second-round instructions refer to the ordered baseline.
+                if self.exclude_group_from_first or self.exclude_group_to_second or (len(k) > 1 and isinstance(k[1], dict)):
+                    logger.info("Joint first-round review skipped for group-indexed instructions.")
+                elif at_df is not None and not at_df.empty:
+                    self.K, decision = review_partition(
+                        raw_A, at_df, self.K, self.vertices, vertices_idx_sizes["length"],
+                        k[0], self.min_scaffold_length, self.split,
+                    )
+                    logger.info("Joint first-round review: %s", decision)
+                else:
+                    logger.info("Joint first-round review kept baseline: no weighted allele table.")
 
             if self.exclude_group_from_first:
                 for i in self.exclude_group_from_first:
@@ -4264,47 +4281,34 @@ class HyperPartition:
         return self._cached_raw_contigsizes
 
     def parse_trimmed_contig(self):
-        contigsizes = self.contigsizes.copy()
-        contigsizes.reset_index(inplace=True)
-        contigsizes[['source_chrom', 'start_end']] = contigsizes['chrom'].str.rsplit("|", n=1, expand=True)
-      
-        contigsizes[['start', 'end']] = contigsizes['start_end'].str.split("_", n=1, expand=True).dropna().astype(int)
+        contigsizes = self.contigsizes.reset_index()
+        regions = contigsizes['chrom'].str.rsplit('|', n=1, expand=True)
+        regions.columns = ['source', 'interval']
+        coordinates = regions['interval'].str.split('_', n=1, expand=True).dropna().astype(int)
+        regions['start'] = coordinates[0]
 
+        # binnify emits increasing starts. For other inputs retain the original
+        # per-contig sort, including its choice of endpoints when starts tie.
+        groups = regions.groupby('source', sort=False)
+        unordered = groups['start'].diff().le(0) | regions['start'].isna()
+        if unordered.any():
+            affected = regions['source'].isin(regions.loc[unordered, 'source'])
+            order = np.arange(len(regions))
+            for _, group in regions.loc[affected].groupby('source', sort=False):
+                order[group.index] = group.sort_values('start').index
+            regions = regions.iloc[order]
 
-        for i, df in contigsizes.groupby('source_chrom', sort=False):
-            df = df.sort_values('start')
-            if len(df) > 1:
-                first_idx = df.index[0]
-                last_idx = df.index[-1] 
-                sum_length = df['length'].sum()
-                trim_length = df.loc[first_idx, 'start'] 
-                if trim_length <= 0:
-                    continue 
-                # if sum_length <= 3 * trim_length:
-                #     continue
+        first = ~regions['source'].duplicated()
+        last = ~regions['source'].duplicated(keep='last')
+        trim = regions.loc[first].set_index('source')['start'].clip(lower=0)
+        # A single interval receives the trim at both ends.
+        ends = regions.loc[first | last, 'source']
+        end_count = first.loc[ends.index].astype(int) + last.loc[ends.index]
+        correction = ends.map(trim) * end_count
+        contigsizes.loc[ends.index, 'length'] += correction
 
-                df.loc[first_idx, 'length'] += trim_length
-
-                df.loc[last_idx, 'length'] += trim_length
-
-            elif len(df) == 1:
-                sum_length = df['length'].sum()
-                first_idx = df.index[0]
-                trim_length = df.loc[first_idx, 'start'] 
-                if trim_length <= 0:
-                    continue 
-                # if sum_length <= 3 * trim_length:
-                #     continue
-
-                df.loc[first_idx, 'length'] += trim_length * 2
-
-            else:
-                pass
-            contigsizes.loc[df.index, 'length'] = df['length']
-        
         self.contigsizes = contigsizes.set_index('chrom')[['length']]
-        # self.contigsizes.to_csv('test.contigsizes', sep='\t', header=None, index=True)
-        self.contig_sizes = dict(zip(self.contigsizes.index, self.contigsizes['length']))
+        self.contig_sizes = self.contigsizes['length'].to_dict()
 
     def merge_split(self, secondary=False, confidence_threshold=0.0):
         idx_to_vertices = self.idx_to_vertices

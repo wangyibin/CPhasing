@@ -44,6 +44,7 @@ from ..cli import (mapper as porec_mapper,
 from ..core import Pairs2
 from .._config import *
 from .._threads import with_polars_threads
+from .._numeric_threads import single_threaded_numeric_libraries
 from ..expection import *
 from ..hic.cli import mapper as hic_mapper
 from ..pqs import PQS
@@ -1285,6 +1286,7 @@ def _run_standard_agp_rename(
 
 
 @with_polars_threads
+@single_threaded_numeric_libraries()
 def run(fasta,
         gfa,
         ul_data,
@@ -1382,7 +1384,7 @@ def run(fasta,
         outdir="cphasing_output",
         threads=4,
         meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True,
-        refine_inversions=True, collapsed_edge_factor=0.5):
+        refine_inversions=True, collapsed_edge_factor=0.5, contact_only_first_round=False):
 
     from ..resume import PipelineResume, pipeline_specs, snapshot_options, signature
     if joint_rescue_evidence and not joint_rescue:
@@ -2675,6 +2677,9 @@ def run(fasta,
         if allelic_factor != -1:
             hyperpartition_args.extend(["-af", allelic_factor])
         
+        if contact_only_first_round:
+            hyperpartition_args.append("--contact-only-first-round")
+
         if disable_merge_in_first:
             hyperpartition_args.append("--disable-merge-in-first")
         
@@ -3375,16 +3380,6 @@ def run(fasta,
 
         if not is_file_changed(f"../{pairs}") and Path(out_small_cool).exists():
             logger.warning(f"`{out_small_cool}` exists, skipped `pairs2cool`.")
-            args = [
-                    f"../{pairs}",
-                    f"../{contigsizes}",
-                    out_small_cool,
-                    "-q", 
-                    plot_mapq,
-                    "-bs",
-                    init_binsize,
-                    ]
-
         else:
             if filtered_pairs:
                 pairs = filtered_pairs
@@ -3397,6 +3392,8 @@ def run(fasta,
                     plot_mapq,
                     "-bs",
                     init_binsize,
+                    "-t",
+                    str(threads),
                     ]
 
             try:
@@ -3418,7 +3415,7 @@ def run(fasta,
                         f"../{scaffolding_dir}/{input_agp}", 
                         plot_mapq, init_binsize,
                         binsize, colormap, 
-                        whitered, balance, mode,)
+                        whitered, balance, mode, threads=threads)
         args = [
                 "-a",
                 f"../{scaffolding_dir}/{input_agp}",

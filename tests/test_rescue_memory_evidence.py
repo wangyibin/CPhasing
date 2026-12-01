@@ -1,5 +1,6 @@
 import json
 import os
+from threading import local
 
 import numpy as np
 import pytest
@@ -33,6 +34,57 @@ def forbid_matrix_io(monkeypatch):
         pytest.fail('In-memory rescue must not save or load NPZ evidence')
     monkeypatch.setattr(c, 'save_npz', forbidden)
     monkeypatch.setattr(c, 'load_npz', forbidden)
+
+
+@pytest.mark.parametrize('kind', ['concat', 'pairs'])
+@pytest.mark.parametrize('threads', [1, 2])
+def test_shared_rescue_limits_mkl_in_parallel_workers(tmp_path, monkeypatch, kind, threads):
+    source = tmp_path / 'source.pqs'
+    sizes = filtered_fixture(source) if kind == 'concat' else make_pairs(source)[0]
+    state = local()
+    changes = []
+    observed = []
+    project = c.project_molecules
+
+    def set_limit(limit):
+        previous = getattr(state, 'limit', 3)
+        state.limit = limit
+        changes.append(limit)
+        return previous
+
+    def check_projection(*args):
+        observed.append(getattr(state, 'limit', 3))
+        return project(*args)
+
+    monkeypatch.setattr(c, 'mkl_set_num_threads_local', set_limit)
+    monkeypatch.setattr(c, 'project_molecules', check_projection)
+    c.prepare_evidence_and_hypergraph(source, sizes, None, tmp_path / 'joint',
+                                      {name: i for i, name in enumerate(sizes)},
+                                      threads=threads, persist=False)
+    assert set(observed) == ({1} if threads > 1 else {3})
+    assert sorted(changes) == ([1, 1, 3, 3] if threads > 1 else [])
+
+
+def test_shard_error_restores_inherited_mkl_setting(tmp_path, monkeypatch):
+    source = tmp_path / 'source.pqs'
+    sizes = filtered_fixture(source)
+    builder = c.ContactCacheBuilder(tmp_path, source, sizes, c.validate_source(source, sizes))
+    changes = []
+
+    def set_limit(limit):
+        changes.append(limit)
+        return 0  # No previous thread-local override.
+
+    def fail(*args, **kwargs):
+        raise ValueError('invalid shard')
+
+    monkeypatch.setattr(c, 'mkl_set_num_threads_local', set_limit)
+    monkeypatch.setattr(builder, 'read_shard', fail)
+    with pytest.raises(ValueError, match='invalid shard'):
+        builder.shard_reader(2)(source, columns=[])
+    assert changes == [1, 0]
+    monkeypatch.setattr(c, 'mkl_set_num_threads_local', None)
+    assert builder.shard_reader(2) is fail
 
 
 @pytest.mark.parametrize('shared', [False, True])

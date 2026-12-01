@@ -18,6 +18,60 @@ from cphasing import cli
 pipeline = importlib.import_module("cphasing.pipeline.pipeline")
 
 
+@pytest.mark.parametrize(("args", "expected"), [
+    (["-vv", "pipeline"], "1"), (["pipe"], "1"), (["collapse", "from-gfa"], "1"),
+    (["collapsed", "from-gfa"], "1"), (["collapse", "rescue"], "6"),
+])
+def test_cli_numeric_budget_before_import(args, expected):
+    script = """
+import os, sys
+from cphasing.__main__ import main
+
+class CheckImport:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "cphasing.cli":
+            assert "numpy" not in sys.modules
+            print(os.environ["OMP_NUM_THREADS"], os.environ["MKL_NUM_THREADS"])
+            raise SystemExit()
+
+sys.meta_path.insert(0, CheckImport())
+main()
+"""
+    env = dict(os.environ, OMP_NUM_THREADS="6", MKL_NUM_THREADS="6")
+    result = subprocess.run([sys.executable, "-c", script, *args], env=env,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.split() == [expected, expected]
+
+
+def test_from_gfa_budget_for_loaded_libraries_and_children(tmp_path, monkeypatch):
+    from cphasing.collapse import CollapseFromGfa
+    from threadpoolctl import threadpool_info, threadpool_limits
+
+    source = tmp_path / "sample.gfa"
+    source.touch()
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.delenv("BLIS_NUM_THREADS", raising=False)
+
+    def check(_self):
+        assert all(p["num_threads"] == 1 for p in threadpool_info()
+                   if p["user_api"] in ("blas", "openmp"))
+        child = subprocess.check_output([sys.executable, "-c",
+            "import os; print(os.environ['OMP_NUM_THREADS'], os.environ['BLIS_NUM_THREADS'])"],
+            text=True)
+        assert child.strip() == "1 1"
+        raise ValueError("fixture failure")
+
+    monkeypatch.setattr(CollapseFromGfa, "run", check)
+    with threadpool_limits(limits=3):
+        original = {p["filepath"]: p["num_threads"] for p in threadpool_info()}
+        with pytest.raises(ValueError, match="fixture failure"):
+            cli.from_gfa.main(args=[str(source)], standalone_mode=False)
+        restored = {p["filepath"]: p["num_threads"] for p in threadpool_info()}
+        assert all(restored[path] == limit for path, limit in original.items())
+    assert os.environ["OMP_NUM_THREADS"] == "4"
+    assert "BLIS_NUM_THREADS" not in os.environ
+
+
 def _make_pqs(path, contact_format):
     path = Path(path)
     path.mkdir(parents=True)
@@ -78,6 +132,25 @@ def test_concat2pairs_receives_threads_and_records_reproducible_command(contacts
     recorded = next(shlex.split(line) for line in script.splitlines()
                     if line.startswith("cphasing-rs concat2pairs "))
     assert recorded[recorded.index("--threads") + 1] == str(threads)
+
+
+@pytest.mark.parametrize("threads", [1, 32])
+def test_porec_mapper_passes_threads_to_concat2pairs(tmp_path, monkeypatch, threads):
+    from cphasing import mapper
+
+    monkeypatch.chdir(tmp_path)
+    Path("ref.fa").write_text(">ctg1\nAAAA\n")
+    Path("ref.contigsizes").write_text("ctg1\t4\n")
+    monkeypatch.setattr(mapper, "which", lambda tool: tool)
+    run_cmd = Mock(return_value=0)
+    monkeypatch.setattr(mapper, "run_cmd", run_cmd)
+
+    mapper.PoreCMapper("ref.fa", ["reads.fq"], threads=threads).porec2pairs()
+
+    command = run_cmd.call_args.args[0]
+    assert command[:2] == ["cphasing-rs", "concat2pairs"]
+    assert command[command.index("--threads") + 1] == str(threads)
+    assert shlex.split(Path("reads.mapper.cmd.sh").read_text()) == command
 
 
 def test_concat2pairs_resume_respects_thread_budget(contacts):
@@ -574,6 +647,47 @@ def test_pipeline_passes_thread_budget_to_hitig(tmp_path, monkeypatch):
     recorded = next(shlex.split(line) for line in script.splitlines()
                     if line.startswith("cphasing hitig pipeline "))
     assert recorded[recorded.index("-t") + 1] == "2"
+
+
+@pytest.mark.parametrize(("threads", "cached"), [(1, False), (32, False), (3, True)])
+def test_pipeline_passes_threads_to_pairs2cool_and_script(tmp_path, monkeypatch, threads, cached):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("POLARS_MAX_THREADS", str(threads))
+    source = _make_pqs(tmp_path / "sample.pairs.pqs", "pairs")
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">ctg1\n" + "A" * 1000 + "\n")
+    output = tmp_path / "output"
+    scaffolding = output / "4.scaffolding"
+    scaffolding.mkdir(parents=True)
+    (scaffolding / "groups.final.agp").write_text("chr1\t1\t1000\t1\tW\tctg1\t1\t1000\t+\n")
+    (output / "ref.contigsizes").write_text("ctg1\t1000\n")
+    matrix = output / "5.plot" / "input.q2.10k.cool"
+    if cached:
+        matrix.parent.mkdir()
+        matrix.touch()
+
+    class ReachedPlot(Exception):
+        pass
+
+    resume = Mock(active={"5"}, dirty=set())
+    monkeypatch.setattr("cphasing.resume.PipelineResume", Mock(return_value=resume))
+    monkeypatch.setattr(pipeline, "is_file_changed", lambda _: False)
+    convert = Mock(return_value=True)
+    monkeypatch.setattr("cphasing.pairs2cool.convert_with_rust", convert)
+    monkeypatch.setattr(pipeline.plot, "main", Mock(side_effect=ReachedPlot))
+    with pytest.raises(ReachedPlot):
+        pipeline.run(str(fasta), None, None, None, None, None, str(source),
+                     steps={"5"}, mode="basal", outdir=str(output), threads=threads)
+
+    if cached:
+        convert.assert_not_called()
+    else:
+        convert.assert_called_once_with("../input.pairs.pqs", "../ref.contigsizes",
+                                        matrix.name, 10000, 2, False, threads, None)
+    script = (matrix.parent / "plot.cmd.sh").read_text().replace("\\\n", "")
+    recorded = next(shlex.split(line) for line in script.splitlines()
+                    if line.lstrip().startswith("cphasing pairs2cool "))
+    assert recorded[recorded.index("-t") + 1] == str(threads)
 
 
 @pytest.mark.parametrize("contact_type", ["pairs", "concat"])

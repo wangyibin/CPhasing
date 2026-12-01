@@ -11,6 +11,7 @@ class PQSValidation:
     q0_records: int = 0
     q1_records: int = 0
     error: str = None
+    with_mapq: bool = True
 
 
 def validate_pqs(path, expected_format=None):
@@ -115,6 +116,6 @@ def validate_pqs(path, expected_format=None):
             if counts is not None and rows != counts[f"{quality}_records"]:
                 raise ValueError(f"{quality} record count mismatch: found {rows}, expected {counts[f'{quality}_records']}")
             totals.append(rows)
-        return PQSValidation(True, contact_format, *totals)
+        return PQSValidation(True, contact_format, *totals, with_mapq=with_mapq)
     except Exception as exc:
         return PQSValidation(False, error=str(exc))

@@ -27,27 +27,51 @@ static int index_at(double distance, double step, int nf)
     return (int)x;
 }
 
+/* The same unit segments recur in the block-8 scan and block-2 refinement.
+ * These moments depend only on the parent layout, not on the reversal. */
+#define CACHED_BLOCK 8
+typedef struct {
+    double mass, lower_center, upper_center;
+} BiasSegment;
+
+static BiasSegment bias_segment(const double *bias, const double *bias_pos, double gamma,
+                               int start, int end)
+{
+    double mass=bias[end]-bias[start], moment=bias_pos[end]-bias_pos[start];
+    double emass=gamma*(fabs(bias[end])+fabs(bias[start]));
+    double emoment=gamma*(fabs(bias_pos[end])+fabs(bias_pos[start]));
+    BiasSegment result={0.,0.,0.};
+    if (mass>emass) {
+        result.mass=mass-emass;
+        result.lower_center=(moment-emoment)/(mass+emass);
+        result.upper_center=(moment+emoment)/result.mass;
+    }
+    return result;
+}
+
+static BiasSegment segment_for(const BiasSegment *cache, const double *bias,
+                               const double *bias_pos, double gamma, int start, int end)
+{
+    return cache ? cache[start*CACHED_BLOCK + (end-start-1)]
+                 : bias_segment(bias,bias_pos,gamma,start,end);
+}
+
 static double cross_bound(const double *counts, const double *moment,
                           const double *bias, const double *bias_pos,
                           const double *low, const double *high,
                           const double *f, const double *logf, int nf,
                           double step, int n, int a, int b, int c, int d,
                           double reflection, int side, int block,
-                          double gamma_cell, double gamma_bias)
+                          double gamma_cell, double gamma_bias, const BiasSegment *segments)
 {
     double sum=0.;
     for (int i=a;i<b;) {
         int ie=next_block(i,b,block);
-        double bx=bias[ie]-bias[i], px=bias_pos[ie]-bias_pos[i];
-        double ebx=gamma_bias*(fabs(bias[ie])+fabs(bias[i]));
-        double epx=gamma_bias*(fabs(bias_pos[ie])+fabs(bias_pos[i]));
+        BiasSegment x=segment_for(segments,bias,bias_pos,gamma_bias,i,ie);
         for (int j=c;j<d;) {
             int je=next_block(j,d,block);
             double count=rect(counts,n+1,i,ie,j,je);
             double ec=rect_error(counts,n+1,i,ie,j,je,gamma_cell);
-            double by=bias[je]-bias[j], py=bias_pos[je]-bias_pos[j];
-            double eby=gamma_bias*(fabs(bias[je])+fabs(bias[j]));
-            double epy=gamma_bias*(fabs(bias_pos[je])+fabs(bias_pos[j]));
             double near,far;
             if (side<0) {
                 near=reflection-high[ie-1]-high[je-1];
@@ -75,12 +99,13 @@ static double cross_bound(const double *counts, const double *moment,
              * original step function. Jensen bounds expected contacts.
              * Exposure factors into bin biases; bound their weighted mean. */
             double expected=0.;
-            if (bx>ebx && by>eby) {
+            BiasSegment y=segment_for(segments,bias,bias_pos,gamma_bias,j,je);
+            if (x.mass>0. && y.mass>0.) {
                 double mean;
                 if (side<0)
-                    mean=reflection-(px-epx)/(bx+ebx)-(py-epy)/(by+eby);
+                    mean=reflection-x.lower_center-y.lower_center;
                 else
-                    mean=(px+epx)/(bx-ebx)+(py+epy)/(by-eby)-reflection;
+                    mean=x.upper_center+y.upper_center-reflection;
                 mean+=16*DBL_EPSILON*(fabs(reflection)+high[ie-1]+high[je-1]+1.);
                 int ix=index_at(mean,step,nf);
                 double value=f[ix];
@@ -88,7 +113,7 @@ static double cross_bound(const double *counts, const double *moment,
                     double fraction=mean/step-ix;
                     value+=(f[ix+1]-f[ix])*fraction;
                 }
-                expected=(bx-ebx)*(by-eby)*(1.-4*DBL_EPSILON)*value;
+                expected=x.mass*y.mass*(1.-4*DBL_EPSILON)*value;
                 expected-=16*DBL_EPSILON*(fabs(expected)+1.);
             }
             sum+=observed-expected;
@@ -106,16 +131,16 @@ static void reversal_bounds(const double *counts, const double *old, const doubl
                      const double *f, const double *logf, int nf, double step,
                      int n, const int32_t *aa, const int32_t *bb, int size,
                      int block, double baseline, double margin,
-                     double gamma_cell, double gamma_bias, double *out)
+                     double gamma_cell, double gamma_bias, const BiasSegment *segments, double *out)
 {
     for (int k=0;k<size;++k) {
         int a=aa[k],b=bb[k]+1;
         double reflection=starts[a]+ends[b-1];
         double before=rect(old,n+1,0,a,a,b)+rect(old,n+1,a,b,b,n);
         double after=cross_bound(counts,moment,bias,bias_pos,low,high,f,logf,nf,
-                       step,n,0,a,a,b,reflection,-1,block,gamma_cell,gamma_bias)
+                       step,n,0,a,a,b,reflection,-1,block,gamma_cell,gamma_bias,segments)
                     +cross_bound(counts,moment,bias,bias_pos,low,high,f,logf,nf,
-                       step,n,a,b,b,n,reflection,1,block,gamma_cell,gamma_bias);
+                       step,n,a,b,b,n,reflection,1,block,gamma_cell,gamma_bias,segments);
         out[k]=baseline-before+after+margin;
     }
 }
@@ -181,6 +206,8 @@ static int graph_reversals(const int32_t *right,const int32_t *left,const double
 
 typedef struct {
     Py_buffer arrays[11];
+    Py_buffer crossing[4];  /* unit offsets, bin positions, counts, exposure */
+    BiasSegment *segments;
     int n, nf;
     double step, baseline, margin, gamma_cell, gamma_bias;
 } BoundsContext;
@@ -243,6 +270,8 @@ static int separate_output(const Py_buffer *output, const Py_buffer *inputs, int
 
 static void free_bounds(BoundsContext *context)
 {
+    PyMem_Free(context->segments);
+    release_arrays(context->crossing,4);
     release_arrays(context->arrays,11);
     PyMem_Free(context);
 }
@@ -297,12 +326,151 @@ PyObject *inversion_prepare_bounds(PyObject *self, PyObject *args)
             }
         }
     }
+    if (n<=512) {
+        context->segments=PyMem_New(BiasSegment,n*CACHED_BLOCK);
+        if (context->segments) {
+            for (int i=0;i<n;++i) {
+                for (int length=1;length<=CACHED_BLOCK && i+length<=n;++length)
+                    context->segments[i*CACHED_BLOCK+length-1]=bias_segment(
+                        context->arrays[3].buf,context->arrays[4].buf,gamma_bias,i,i+length);
+            }
+        }
+    }
     PyObject *capsule=PyCapsule_New(context,BOUNDS_NAME,destroy_bounds);
     if (!capsule) goto error;
     return capsule;
 error:
     free_bounds(context);
     return NULL;
+}
+
+static void run_bounds(BoundsContext *c, const int32_t *a, const int32_t *b, int size,
+                       int block, double *out)
+{
+    reversal_bounds(c->arrays[0].buf,c->arrays[1].buf,c->arrays[2].buf,
+        c->arrays[3].buf,c->arrays[4].buf,c->arrays[5].buf,c->arrays[6].buf,
+        c->arrays[7].buf,c->arrays[8].buf,c->arrays[9].buf,c->arrays[10].buf,
+        c->nf,c->step,c->n,a,b,size,block,c->baseline,c->margin,c->gamma_cell,c->gamma_bias,
+        block<=CACHED_BLOCK ? c->segments : NULL,out);
+}
+
+PyObject *inversion_fine_bound(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *capsule;
+    int a,b;
+    if (!PyArg_ParseTuple(args,"Oii",&capsule,&a,&b))
+        return NULL;
+    BoundsContext *c=PyCapsule_GetPointer(capsule,BOUNDS_NAME);
+    if (!c) return NULL;
+    if (a<0 || a>b || b>=c->n) {
+        PyErr_SetString(PyExc_ValueError,"Inversion scan interval is out of bounds.");
+        return NULL;
+    }
+    int32_t lo=a,hi=b;
+    double out;
+    run_bounds(c,&lo,&hi,1,2,&out);
+    return PyFloat_FromDouble(isfinite(out) ? out : INFINITY);
+}
+
+PyObject *inversion_prepare_crossings(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *capsule, *objects[4];
+    Py_buffer grid[4] = {{0}};
+    if (!PyArg_ParseTuple(args, "OOOOO", &capsule, &objects[0], &objects[1], &objects[2], &objects[3]))
+        return NULL;
+    BoundsContext *c = PyCapsule_GetPointer(capsule, BOUNDS_NAME);
+    if (!c) return NULL;
+    if (c->crossing[0].obj) {
+        PyErr_SetString(PyExc_ValueError, "Inversion crossing tables have already been prepared.");
+        return NULL;
+    }
+    if (scan_array(objects[0], &grid[0], 1, c->n+1, 0) < 0 ||
+        scan_array(objects[1], &grid[1], 0, -1, 0) < 0)
+        goto error;
+    Py_ssize_t bins = grid[1].len / sizeof(double);
+    if (bins < 1 || bins > 16384) {
+        PyErr_SetString(PyExc_ValueError, "Invalid inversion crossing table dimensions.");
+        goto error;
+    }
+    if (scan_array(objects[2], &grid[2], 0, bins*bins, 0) < 0 ||
+        scan_array(objects[3], &grid[3], 0, bins*bins, 0) < 0)
+        goto error;
+    const int32_t *offset = grid[0].buf;
+    if (offset[0] != 0 || offset[c->n] != bins) {
+        PyErr_SetString(PyExc_ValueError, "Inversion crossing offsets must span the bin table.");
+        goto error;
+    }
+    for (int i = 0; i < c->n; ++i)
+        if (offset[i+1] < offset[i]) {
+            PyErr_SetString(PyExc_ValueError, "Inversion crossing offsets must be monotone.");
+            goto error;
+        }
+    for (int i = 1; i < 4; ++i) {
+        const double *values = grid[i].buf;
+        for (Py_ssize_t j = 0; j < grid[i].len / (Py_ssize_t)sizeof(double); ++j)
+            if (!isfinite(values[j]) || values[j] < 0.) {
+                PyErr_SetString(PyExc_ValueError, "Inversion crossing buffers must be finite and nonnegative.");
+                goto error;
+            }
+    }
+    memcpy(c->crossing, grid, sizeof(grid));
+    Py_RETURN_NONE;
+error:
+    release_arrays(grid, 4);
+    return NULL;
+}
+
+/* Only pairs with one bin inside the reversal change distance. Parent positions
+ * lie on the checked half-base grid, so reflection preserves the distance index
+ * even when alignment globally reverses the candidate. */
+static double crossing_sum(const BoundsContext *c, int bins, int row_start, int row_end,
+                           int col_start, int col_end, double reflection)
+{
+    const double *p = c->crossing[1].buf;
+    const double *counts = c->crossing[2].buf, *exposure = c->crossing[3].buf;
+    const double *f = c->arrays[9].buf, *logf = c->arrays[10].buf;
+    double sum = 0.;
+    for (int i = row_start; i < row_end; ++i) {
+        double reflected = reflection - p[i];
+        Py_ssize_t row = (Py_ssize_t)i * bins;
+        for (int j = col_start; j < col_end; ++j) {
+            double index = fabs(reflected - p[j]) / c->step;
+            int ix = index < c->nf ? (int)index : c->nf-1;
+            sum += counts[row+j] * logf[ix] - exposure[row+j] * f[ix];
+        }
+    }
+    return sum;
+}
+
+PyObject *inversion_crossing_bound(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *capsule;
+    int a, b;
+    if (!PyArg_ParseTuple(args, "Oii", &capsule, &a, &b)) return NULL;
+    BoundsContext *c = PyCapsule_GetPointer(capsule, BOUNDS_NAME);
+    if (!c) return NULL;
+    if (!c->crossing[0].obj || a < 0 || a > b || b >= c->n) {
+        PyErr_SetString(PyExc_ValueError, "Unprepared crossing table or inversion interval out of bounds.");
+        return NULL;
+    }
+    const int32_t *offset = c->crossing[0].buf;
+    const double *old = c->arrays[1].buf, *starts = c->arrays[7].buf, *ends = c->arrays[8].buf;
+    double reflection = starts[a] + ends[b];
+    int lo = offset[a], hi = offset[b+1], bins = (int)(c->crossing[1].len / sizeof(double));
+    if (lo < 0 || hi < lo || hi > bins) {
+        PyErr_SetString(PyExc_ValueError, "Inversion crossing offsets are out of bounds.");
+        return NULL;
+    }
+    double before = rect(old,c->n+1,0,a,a,b+1) + rect(old,c->n+1,a,b+1,b+1,c->n);
+    double after = crossing_sum(c,bins,0,lo,lo,hi,reflection)
+                 + crossing_sum(c,bins,lo,hi,hi,bins,reflection);
+    /* The existing margin covers the reference reduction and prefix subtraction.
+     * Allow it again for summing the crossing contributions in bin order. */
+    double upper = (c->baseline - before) + after + 2.*c->margin;
+    return PyFloat_FromDouble(isfinite(upper) ? upper : INFINITY);
 }
 
 PyObject *inversion_reversal_bounds(PyObject *self, PyObject *args)
@@ -325,13 +493,10 @@ PyObject *inversion_reversal_bounds(PyObject *self, PyObject *args)
         scan_array(objects[2],&arrays[2],0,size,1)<0 ||
         scan_intervals(&arrays[0],&arrays[1],c->n)<0 ||
         separate_output(&arrays[2],arrays,2)<0 ||
-        separate_output(&arrays[2],c->arrays,11)<0)
+        separate_output(&arrays[2],c->arrays,11)<0 ||
+        separate_output(&arrays[2],c->crossing,4)<0)
         goto error;
-    reversal_bounds(c->arrays[0].buf,c->arrays[1].buf,c->arrays[2].buf,
-        c->arrays[3].buf,c->arrays[4].buf,c->arrays[5].buf,c->arrays[6].buf,
-        c->arrays[7].buf,c->arrays[8].buf,c->arrays[9].buf,c->arrays[10].buf,
-        c->nf,c->step,c->n,arrays[0].buf,arrays[1].buf,(int)size,block,
-        c->baseline,c->margin,c->gamma_cell,c->gamma_bias,arrays[2].buf);
+    run_bounds(c,arrays[0].buf,arrays[1].buf,(int)size,block,arrays[2].buf);
     release_arrays(arrays,3);
     Py_RETURN_NONE;
 error:

@@ -7,7 +7,7 @@ import numpy as np
 import polars as pl
 from polars.testing import assert_frame_equal, assert_series_equal
 import pytest
-from scipy.sparse import coo_matrix, csr_matrix, triu
+from scipy.sparse import coo_matrix, csc_matrix, csr_matrix, triu
 
 from cphasing.collapse import (
     COLUMNS, RescueTimings, _previous_read_end, _strict_upper_csr, clean, load_conflicts, mark_ids, molecule_incidence, prepare_evidence,
@@ -94,10 +94,63 @@ def test_reassignment_windows_keep_complete_molecules_and_deduplicate_sources(tm
     assert counts[:, 0].sum() == 0
 
 
+def incidence_frame(rows, read_dtype=pl.UInt64, chrom_dtype=pl.String):
+    return pl.DataFrame(rows, schema={"read_idx": read_dtype, "chrom": chrom_dtype,
+                                      "mapping_quality": pl.UInt8}, orient="row")
+
+
+@pytest.mark.parametrize("lazy_lookup", [False, True])
+def test_molecule_incidence_preserves_ids_and_binary_csr(lazy_lookup):
+    index = {"third": 2, "left": 0, "unused": 3, "right": 1}
+    lookup = pl.DataFrame({"chrom": list(index), "chrom_idx": list(index.values())})
+    large = 2**63 + 7
+    rows = [(large, "third", 1), (2, "right", 55), (large, "left", 15),
+            (large, "third", 60), (2, "third", 60), (50, "left", 4)]
+    H, ids = molecule_incidence(incidence_frame(rows), index, dict.fromkeys(index, 100),
+                                lookup.lazy() if lazy_lookup else lookup)
+    assert ids.dtype == np.uint64 and ids.tolist() == [2, 50, large]
+    assert H.format == "csr" and H.has_canonical_format and H.shape == (4, 3)
+    assert H.dtype == np.float32
+    np.testing.assert_array_equal(H.indptr, [0, 2, 3, 5, 5])
+    np.testing.assert_array_equal(H.indices, [1, 2, 0, 0, 2])
+    np.testing.assert_array_equal(H.data, np.ones(5, dtype=np.float32))
+
+
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_molecule_incidence_order_counts_distinct_contigs(all_rejected):
+    index = {f"ctg{i}": i for i in range(51)}
+    rows = [(30, name, 60) for name in index]
+    if not all_rejected:
+        rows += [(10, f"ctg{i}", 60) for i in range(50)] + [(20, "ctg3", 1)] * 60
+    frame = incidence_frame(rows[::-1], read_dtype=pl.UInt32, chrom_dtype=pl.Categorical)
+    H, ids = molecule_incidence(frame, index, dict.fromkeys(index, 100), None)
+    assert ids.dtype == np.uint32 and ids.tolist() == ([] if all_rejected else [10, 20])
+    assert H.shape == (len(index), len(ids))
+    assert H.getnnz(axis=0).tolist() == ([] if all_rejected else [50, 1])
+
+
+def test_molecule_incidence_preserves_typed_empty_input():
+    index = {"z": 0, "x": 1}
+    frame = incidence_frame([], read_dtype=pl.UInt32, chrom_dtype=pl.Categorical)
+    H, ids = molecule_incidence(frame, index, dict.fromkeys(index, 100), None)
+    assert H.shape == (2, 0) and H.nnz == 0 and H.dtype == np.float32
+    assert len(ids) == 0 and ids.dtype == np.uint32
+
+
+def test_molecule_incidence_builds_categorical_lookup():
+    frame = incidence_frame([(8, "a", 10), (8, "b", 15), (7, "b", 20)], chrom_dtype=pl.Categorical)
+    H, ids = molecule_incidence(frame, {"a": 1, "b": 0}, {"a": 100, "b": 100}, None)
+    assert ids.tolist() == [7, 8] and H.toarray().tolist() == [[1, 1], [0, 1]]
+
+
+def test_molecule_incidence_rejects_unknown_contig():
+    with pytest.raises(ValueError, match="Unknown source contig in joint-rescue PQS evidence"):
+        molecule_incidence(incidence_frame([(2, "missing", 60)]), {"known": 0}, {"known": 100}, None)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_shared_loader_and_clique_match_explicit_joint_pairs(tmp_path, monkeypatch, reverse):
-    from cphasing import hypergraph
-    from cphasing.algorithms.hypergraph import HyperGraph
+    from cphasing import collapse
 
     names = [f"ctg{i:02}" for i in range(50)]
     molecules = {2: [names[0]] * 2, 6: names[:2], 17: [names[0], *names[:3]],
@@ -119,23 +172,23 @@ def test_shared_loader_and_clique_match_explicit_joint_pairs(tmp_path, monkeypat
     assert ids.tolist() == sorted(molecules)
     assert not np.array_equal(split_ids(ids), split_ids(np.arange(len(ids))))
 
-    loader, clique = hypergraph.process_pore_c_table, HyperGraph.clique_expansion_init
     calls = Counter()
 
-    def load(*args, **kwargs):
-        calls["loader"] += 1
-        assert kwargs["edge_length"] is None and kwargs["min_order"] == 1
-        assert kwargs["max_order"] == 50 and kwargs["dense_read_ids"] is False
-        return loader(*args, **kwargs)
+    def build_incidence(*args, **kwargs):
+        calls["incidence"] += 1
+        matrix, read_ids = molecule_incidence(*args, **kwargs)
+        np.testing.assert_array_equal(read_ids, ids)
+        for field in ("indptr", "indices", "data"):
+            np.testing.assert_array_equal(getattr(matrix, field), getattr(H, field))
+        return matrix, read_ids
 
-    def expand(H, **kwargs):
-        calls["clique"] += 1
-        assert kwargs == dict(min_weight=0, use_high_order=False)
+    def project(H, timings=None):
+        calls["projected_molecules"] += H.shape[1]
         assert np.all(H.data == 1)
-        return clique(H, **kwargs)
+        return project_molecules(H, timings)
 
-    monkeypatch.setattr(hypergraph, "process_pore_c_table", load)
-    monkeypatch.setattr(HyperGraph, "clique_expansion_init", staticmethod(expand))
+    monkeypatch.setattr(collapse, "molecule_incidence", build_incidence)
+    monkeypatch.setattr(collapse, "project_molecules", project)
     evidence = prepare_evidence(source, sizes, None, tmp_path / "joint")
     metadata = json.loads((tmp_path / "joint/evidence/metadata.json").read_text())
     expected = {split: np.zeros((50, 50)) for split in ("fit", "heldout")}
@@ -156,7 +209,7 @@ def test_shared_loader_and_clique_match_explicit_joint_pairs(tmp_path, monkeypat
     stats = json.loads((tmp_path / "joint/evidence/manifest.json").read_text())["statistics"]
     assert stats == dict(source_molecules=len(molecules), overlap_rejections=0,
                          undirected_observations=observations)
-    assert calls["loader"] == 1 and calls["clique"] >= 4
+    assert calls == {"incidence": 1, "projected_molecules": len(molecules)}
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int64])
@@ -212,29 +265,54 @@ def test_strict_upper_preserves_large_column_indices():
         np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
 
 
-def test_joint_projection_matches_original_upper_extraction_exactly(monkeypatch):
-    from cphasing import collapse
+@pytest.mark.parametrize("incidence", ["binary", "weighted", "noncanonical"])
+def test_joint_projection_matches_full_clique_by_degree_exactly(incidence):
+    from cphasing.algorithms.hypergraph import HyperGraph
 
     rng = np.random.default_rng(93)
-    H = csr_matrix((rng.random((37, 91)) < .15).astype(np.float32))
+    H = csc_matrix((rng.random((37, 91)) < .15).astype(np.float32))
+    if incidence == "weighted":
+        H.data[::3] = .25
+        H.data[1::7] = -1
+    elif incidence == "noncanonical":
+        H = csc_matrix((np.array([1., 1., 1., 0., 2., 1., 1.]),
+                        np.array([3, 1, 1, 2, 3, 0, 2]), [0, 4, 4, 7]), shape=(5, 3))
+    before = H.copy()
+    degrees = np.diff(H.indptr)
+    expected = csr_matrix((H.shape[0], H.shape[0]), dtype=np.float64)
+    for degree in np.unique(degrees[degrees >= 2]):
+        counts = HyperGraph.clique_expansion_init(H[:, degrees == degree], min_weight=0, use_high_order=False)
+        upper = triu(counts, k=1, format="csr").astype(np.float64)
+        upper.data /= int(degree) - 1
+        expected += upper
     actual = project_molecules(H)
-    monkeypatch.setattr(collapse, "_strict_upper_csr", lambda counts: triu(counts, k=1, format="csr"))
-    expected = project_molecules(H)
     assert actual.dtype == expected.dtype == np.float64
     for name in ("indptr", "indices", "data"):
         np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+        np.testing.assert_array_equal(getattr(H, name), getattr(before, name))
 
 
-def test_joint_projection_uses_clique_scipy_fallback(monkeypatch):
+@pytest.mark.parametrize("weighted", [False, True])
+def test_joint_projection_uses_clique_scipy_fallback(monkeypatch, weighted):
+    from cphasing import collapse
     from cphasing.algorithms import hypergraph
 
-    def unavailable(*args, **kwargs):
+    H = np.ones((4, 2))
+    if weighted:
+        H[0, 0] = 1.5
+    else:
+        monkeypatch.setattr(collapse, "_MAX_DIRECT_PAIRS", 1)
+    calls = []
+
+    def unavailable(left, right):
+        calls.append((left.shape, right.shape))
         raise RuntimeError("MKL unavailable")
 
     monkeypatch.setattr(hypergraph, "HAS_MKL", True)
     monkeypatch.setattr(hypergraph, "dot_product_mkl", unavailable, raising=False)
-    result = project_molecules(csr_matrix(np.ones((4, 2))))
-    np.testing.assert_allclose(result.toarray(), np.triu(np.full((4, 4), 2/3), k=1), rtol=0, atol=1e-15)
+    result = project_molecules(csr_matrix(H))
+    np.testing.assert_array_equal(result.toarray(), np.triu((H @ H.T) / 3, k=1))
+    assert calls == [((4, 2), (2, 4))]
 
 
 @pytest.mark.parametrize("columns", [0, 1])

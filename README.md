@@ -24,31 +24,6 @@ More details please check the documentation:
 [Documentation](https://wangyibin.github.io/CPhasing/) | [中文文档](https://wangyibin.github.io/CPhasing/zh)
 
 
-## Collapsed contigs in second-round clustering
-
-`cphasing pipeline` and `cphasing hyperpartition` now default to
-`--collapsed-edge-factor 0.5`. When the input PQS contains `cn.info`, second-round
-clustering halves each edge touching a contig with CN > 1, after the existing
-contact-count filtering and allele pruning. Two collapsed endpoints still incur
-only one factor of 0.5. Split contigs inherit the CN of their source contig.
-First-round clustering and the raw evidence used by collapsed rescue are unchanged.
-Without `cn.info`, no edges are downweighted. Set `--collapsed-edge-factor 1` to
-recover the previous edge weights; changing the option invalidates pipeline
-partition results and their downstream dependencies on resume.
-
-This is a dataset-dependent heuristic, not a guarantee of fewer allelic errors.
-Fixed-graph tests improved POJ Hi-C and potato overall, but slightly worsened
-alfalfa HiFi-only; some seeds lost short contigs or introduced new conflicts.
-The default does not enable the experimental post-rescue strict copy filter.
-
-Pipeline and standalone `collapse rescue` keep newly built joint-rescue contact
-evidence in memory for reassignment and final rescue. They write source/statistics
-to `collapsed.rescue.joint/evidence_source.json` without saving intermediate NPZ
-matrices. `--joint-rescue-evidence` still validates and reuses an explicitly
-supplied cache. Old implicit evidence caches are left untouched and are not used
-unless explicitly selected. The Python evidence helpers retain their cache-writing
-default for compatibility; pass `persist=False` to use the same in-memory path.
-
 ## Example Dataset
 
 A lightweight example dataset is available under `examples/` for verifying installation and demonstrating the basic C-Phasing workflow.

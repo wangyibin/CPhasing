@@ -6,9 +6,9 @@
   },
   "cphasing-rs": {
     "url": "https://github.com/wangyibin/cphasing-rs.git",
-    "commit": "c9ea9da94584826801785bde338839a1ed017ee5",
+    "commit": "17fed288b5e84a0a1888951f84565d1b2bcb12c0",
     "conda": {
-      "version": "0.3.6",
+      "version": "0.3.7",
       "commands": [
         "pairs-filter",
         "concat2pairs",
@@ -16,16 +16,16 @@
       ]
     },
     "release": {
-      "tag": "v0.3.6",
+      "tag": "v0.3.7",
       "assets": {
         "linux-64": {
-          "url": "https://github.com/wangyibin/cphasing-rs/releases/download/v0.3.6/cphasing-x86_64-unknown-linux-musl.tar.gz",
-          "sha256": "09a7adc15d927b8ef8c0da29ebdcddfbc9bf30dd784daf6040d481d0b6a184ca",
+          "url": "https://github.com/wangyibin/cphasing-rs/releases/download/v0.3.7/cphasing-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "ff5247b5600f9516a33d3e9fd7a4ff300533843d176b2b0e7abd8b1d3852c602",
           "binary": "cphasing-x86_64-unknown-linux-musl/cphasing-rs"
         },
         "linux-aarch64": {
-          "url": "https://github.com/wangyibin/cphasing-rs/releases/download/v0.3.6/cphasing-aarch64-unknown-linux-musl.tar.gz",
-          "sha256": "359e7c84cf892f4e04dd3799ce495fa95e88034b9b94d8e7a4c3d2c07ae4c53f",
+          "url": "https://github.com/wangyibin/cphasing-rs/releases/download/v0.3.7/cphasing-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "f856600f5b69052a51a6fd3bd264def7f9db55a4a03c4e513c21c285e839c549",
           "binary": "cphasing-aarch64-unknown-linux-musl/cphasing-rs"
         }
       }

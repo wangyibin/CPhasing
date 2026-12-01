@@ -12,8 +12,44 @@
 typedef struct {
     Py_buffer arrays[8];
     Py_ssize_t size, nf, units, positions;
+    Py_ssize_t rows, width, *row_ends, *run_ends;
     double step;
 } ScoreContext;
+
+/* Production rows have a fixed left bin and the same sequence of right
+ * owners with progressively shorter prefixes omitted. Check this once so
+ * arbitrary cell tables can still use the general scorer. */
+static void prepare_rows(ScoreContext *context)
+{
+    if (context->size < 1024)
+        return;
+    const int32_t *ca = context->arrays[0].buf;
+    const int32_t *owner_a = context->arrays[2].buf, *owner_b = context->arrays[3].buf;
+    Py_ssize_t rows = 0, width = 0;
+    for (Py_ssize_t start = 0; start < context->size;) {
+        Py_ssize_t end = start + 1;
+        while (end < context->size && ca[end] == ca[start] && owner_a[end] == owner_a[start])
+            ++end;
+        if (end < context->size && ca[end] <= ca[start])
+            return;
+        Py_ssize_t length = end - start;
+        if (rows == 0)
+            width = length;
+        else if (length > width || memcmp(owner_b + start, owner_b + width - length,
+                                           length * sizeof(*owner_b)) != 0)
+            return;
+        ++rows;
+        start = end;
+    }
+    context->row_ends = PyMem_New(Py_ssize_t, rows);
+    context->run_ends = PyMem_New(Py_ssize_t, width);
+    if (!context->row_ends || !context->run_ends)
+        return;
+    context->width = width;
+    for (Py_ssize_t k = 1; k <= context->size; ++k)
+        if (k == context->size || ca[k] != ca[k-1])
+            context->row_ends[context->rows++] = k;
+}
 
 static int get_array(PyObject *object, Py_buffer *view, const char *format,
                      Py_ssize_t itemsize, Py_ssize_t size)
@@ -33,6 +69,8 @@ static int get_array(PyObject *object, Py_buffer *view, const char *format,
 
 static void free_context(ScoreContext *context)
 {
+    PyMem_Free(context->row_ends);
+    PyMem_Free(context->run_ends);
     for (int i = 0; i < 8; ++i)
         if (context->arrays[i].obj)
             PyBuffer_Release(&context->arrays[i]);
@@ -89,6 +127,7 @@ static PyObject *prepare(PyObject *self, PyObject *args)
             }
         }
     }
+    prepare_rows(context);
     PyObject *capsule = PyCapsule_New(context, CONTEXT_NAME, destroy_context);
     if (!capsule)
         goto error;
@@ -96,6 +135,58 @@ static PyObject *prepare(PyObject *self, PyObject *args)
 error:
     free_context(context);
     return NULL;
+}
+
+static inline double changed_value(double pa, double pb, double count, double exposure,
+                                   const double *f, const double *logf,
+                                   double step, Py_ssize_t nf)
+{
+    double distance = fabs(pa - pb) / step;
+    Py_ssize_t ix = distance >= nf ? nf - 1 : (Py_ssize_t)distance;
+    return count * logf[ix] - exposure * f[ix];
+}
+
+static double score_rows(ScoreContext *context, const uint8_t *inside, const double *old_values,
+                         const double *p, Py_ssize_t *changed)
+{
+    const int32_t *ca = context->arrays[0].buf, *cb = context->arrays[1].buf;
+    const int32_t *owner_a = context->arrays[2].buf, *owner_b = context->arrays[3].buf;
+    const double *counts = context->arrays[4].buf, *exposure = context->arrays[5].buf;
+    const double *f = context->arrays[6].buf, *logf = context->arrays[7].buf;
+    const Py_ssize_t width = context->width;
+    Py_ssize_t *run_ends = context->run_ends;
+    /* Each column run is wholly inside or wholly outside the reversal. */
+    run_ends[width-1] = width;
+    for (Py_ssize_t col = width-1; col > 0; --col)
+        run_ends[col-1] = (inside[owner_b[col-1]] == inside[owner_b[col]]) ? run_ends[col] : col;
+
+    double total = old_values[0];
+    if (inside[owner_a[0]] != inside[owner_b[0]]) {
+        total = changed_value(p[ca[0]], p[cb[0]], counts[0], exposure[0],
+                              f, logf, context->step, context->nf);
+        ++*changed;
+    }
+    Py_ssize_t start = 0;
+    for (Py_ssize_t row = 0; row < context->rows; ++row) {
+        Py_ssize_t end = context->row_ends[row];
+        uint8_t left = inside[owner_a[start]];
+        double pa = p[ca[start]];
+        for (Py_ssize_t k = start == 0 ? 1 : start; k < end;) {
+            Py_ssize_t col = width - (end - k);
+            Py_ssize_t stop = end - (width - run_ends[col]);
+            if (left == inside[owner_b[col]]) {
+                for (; k < stop; ++k)
+                    total += old_values[k];
+            } else {
+                *changed += stop - k;
+                for (; k < stop; ++k)
+                    total += changed_value(pa, p[cb[k]], counts[k], exposure[k],
+                                           f, logf, context->step, context->nf);
+            }
+        }
+        start = end;
+    }
+    return total;
 }
 
 static PyObject *score(PyObject *self, PyObject *args)
@@ -126,12 +217,13 @@ static PyObject *score(PyObject *self, PyObject *args)
     }
     double total = 0.0;
     Py_ssize_t changed = 0;
-    for (Py_ssize_t k = 0; k < context->size; ++k) {
+    if (context->rows) {
+        total = score_rows(context, inside, old_values, p, &changed);
+    } else for (Py_ssize_t k = 0; k < context->size; ++k) {
         double value = old_values[k];
         if (inside[owner_a[k]] != inside[owner_b[k]]) {
-            double distance = fabs(p[ca[k]] - p[cb[k]]) / context->step;
-            Py_ssize_t ix = distance >= context->nf ? context->nf - 1 : (Py_ssize_t)distance;
-            value = counts[k] * logf[ix] - exposure[k] * f[ix];
+            value = changed_value(p[ca[k]], p[cb[k]], counts[k], exposure[k],
+                                  f, logf, context->step, context->nf);
             ++changed;
         }
         /* Match NumPy cumsum, including the sign of the first value. */
@@ -155,6 +247,9 @@ static PyMethodDef methods[] = {
     {"score", score, METH_VARARGS, "Recompute crossing cells and reduce in reference order."},
     {"prepare_bounds", inversion_prepare_bounds, METH_VARARGS, "Retain checked full-scan bound buffers."},
     {"reversal_bounds", inversion_reversal_bounds, METH_VARARGS, "Compute conservative interval score bounds."},
+    {"fine_bound", inversion_fine_bound, METH_VARARGS, "Refine a single interval score bound."},
+    {"prepare_crossings", inversion_prepare_crossings, METH_VARARGS, "Attach bin tables in parent layout order."},
+    {"crossing_bound", inversion_crossing_bound, METH_VARARGS, "Bound a reversal using its crossing bin pairs."},
     {"ordered_sums", inversion_ordered_sums, METH_VARARGS, "Probe compatibility with NumPy's pairwise sum."},
     {"graph_reversals", inversion_graph_reversals, METH_VARARGS, "Score reversal endpoint graphs in reference order."},
     {"input_hash_strings", inversion_hash_strings, METH_VARARGS, "Hash Arrow strings with exact BLAKE2b-64 molecule IDs."},

@@ -32,6 +32,15 @@ from ._threads import configure_polars_threads, PolarsLimitedLokyBackend
 
 logger = logging.getLogger(__name__)
 
+def rust_binary_candidate():
+    bundled = Path(__file__).resolve().parent.parent / "bin" / "cphasing-rs"
+    return (
+        os.environ.get("CPHASING_RS")
+        or (str(bundled) if bundled.is_file() else None)
+        or shutil.which("cphasing-rs")
+    )
+
+
 ## https://joblib.readthedocs.io/en/latest/auto_examples/parallel_generator.html#sphx-glr-auto-examples-parallel-generator-py
 class MemoryMonitor(Thread):
     """Monitor the memory usage in MB in a separate thread.
@@ -2152,8 +2161,9 @@ echo -e "\\e[1mFor C-Studio, run 'bash curation.c-studio.cmd.sh' and import the 
 def generate_plot_cmd(pairs, pairs_prefix, contigsizes, agp, 
                         min_quality, init_binsize,
                       binsize, colormap, whitered, balance, mode,
-                      output="plot.cmd.sh"):
+                      output="plot.cmd.sh", *, threads=None):
 
+    thread_arg = f" -t {threads}" if threads is not None else ""
     out_heatmap =  f"groups.q${{min_quality}}.${{heatmap_binsize}}.wg.png"
     out_heatmap2 =  f"groups.q${{min_quality}}.${{heatmap_binsize}}.wg.pdf"
     plot_another_args = ""
@@ -2177,7 +2187,7 @@ heatmap_binsize={to_humanized2(binsize)}
 if [ ! -f {pairs_prefix}.q${{min_quality}}.${{cool_binsize}}.cool ]; then
     cphasing pairs2cool {pairs} \\
         {contigsizes} {pairs_prefix}.q${{min_quality}}.${{cool_binsize}}.cool \\
-        -q ${{min_quality}} -bs ${{cool_binsize}}
+        -q ${{min_quality}} -bs ${{cool_binsize}}{thread_arg}
 fi
 cphasing plot -a {agp} \\
     -m {pairs_prefix}.q${{min_quality}}.${{cool_binsize}}.cool \\
@@ -2237,6 +2247,36 @@ def is_pairs_with_mapq(pairs):
                 else:
                     return False
 
+def _vectorized_bins(chromsizes, binsize, *, sort_contigs):
+    """Build fixed-width bins, or return None for inputs requiring the caller's fallback."""
+    if (not isinstance(binsize, (int, np.integer)) or not 0 < binsize <= 2**53
+            or chromsizes.empty or not chromsizes.index.is_unique):
+        return None
+    if sort_contigs:
+        ordered = sorted(chromsizes.items(), key=lambda item: item[0])
+        lengths = np.array([length for _, length in ordered])
+        codes = chromsizes.index.get_indexer([chrom for chrom, _ in ordered])
+    else:
+        lengths = chromsizes.to_numpy()
+        codes = np.arange(len(chromsizes))
+    # Outside float64's exact integer range, preserve the caller's ceil semantics.
+    if lengths.dtype.kind not in "iu" or np.any(lengths < 0) or np.any(lengths > 2**53):
+        return None
+    binsize = int(binsize)
+    lengths = lengths.astype(np.int64, copy=False)
+    counts = lengths // binsize + (lengths % binsize != 0)
+    total = sum(counts.tolist())
+    if not 0 < total <= np.iinfo(np.intp).max:
+        return None
+    offsets = np.cumsum(counts) - counts
+    starts = (np.arange(total, dtype=np.int64) - np.repeat(offsets, counts)) * binsize
+    ends = np.minimum(starts + binsize, np.repeat(lengths, counts))
+    chroms = pd.Categorical.from_codes(
+        np.repeat(codes, counts), categories=list(chromsizes.index), ordered=True,
+    )
+    return pd.DataFrame({"chrom": chroms, "start": starts, "end": ends})
+
+
 def binnify(chromsizes, binsize, trim_length=0):
     """
     Divide a genome into evenly sized bins.
@@ -2257,28 +2297,10 @@ def binnify(chromsizes, binsize, trim_length=0):
     """
 
     binsize = int(binsize)
-    if (not trim_length and 0 < binsize <= 2**53 and len(chromsizes)
-            and chromsizes.index.is_unique):
-        ordered = sorted(chromsizes.items(), key=lambda x: x[0])
-        lengths = np.array([length for _, length in ordered])
-        # Beyond float64's exact integer range, preserve the original ceil
-        # semantics below.  Keep the empty-table dtypes unchanged as well.
-        if (lengths.dtype.kind in "iu" and np.all(lengths >= 0)
-                and np.all(lengths <= 2**53)):
-            lengths = lengths.astype(np.int64, copy=False)
-            counts = lengths // binsize + (lengths % binsize != 0)
-            total = sum(counts.tolist())
-            if 0 < total <= np.iinfo(np.intp).max:
-                offsets = np.cumsum(counts) - counts
-                starts = (np.arange(total, dtype=np.int64)
-                          - np.repeat(offsets, counts)) * binsize
-                ends = np.minimum(starts + binsize, np.repeat(lengths, counts))
-                codes = chromsizes.index.get_indexer([chrom for chrom, _ in ordered])
-                chroms = pd.Categorical.from_codes(
-                    np.repeat(codes, counts),
-                    categories=list(chromsizes.index), ordered=True,
-                )
-                return pd.DataFrame({"chrom": chroms, "start": starts, "end": ends})
+    if not trim_length:
+        bins = _vectorized_bins(chromsizes, binsize, sort_contigs=True)
+        if bins is not None:
+            return bins
 
     chrom_list = []
     start_list = []

@@ -59,6 +59,32 @@ def test_every_bound_and_lazy_rank_match_original(seed,case):
     assert [x[1:] for x in ranked_candidates(rows,threshold)]==[x[1:] for x in expected if x[2]>threshold]
 
 
+@scan_only
+def test_fine_bound_and_legacy_refinement_match_batched_bounds(monkeypatch):
+    data, lengths = fixture(51, 'unequal')
+    model = HistogramModel(data, lengths, settings_for(1)['model'])
+    state = np.arange(model.n, dtype=np.int32), np.ones(model.n, dtype=np.int8)
+    joins = reference.initial_join_table(state)
+    bounds = ScanBounds(model, state, joins, 3.75)
+    assert bounds.valid
+    batched = bounds.bounds(bounds.aa, bounds.bb, 2)
+    if bounds.single_bound is not None:
+        scalar = [bounds.single_bound(bounds.context, a, b) for a, b in zip(bounds.aa, bounds.bb)]
+        assert np.asarray(scalar).tobytes() == batched.tobytes()
+        for a, b in ((-1, 1), (1, 0), (0, model.n)):
+            with pytest.raises(ValueError, match='out of bounds'):
+                bounds.single_bound(bounds.context, a, b)
+
+    monkeypatch.delattr(native._native, 'fine_bound', raising=False)
+    legacy = ScanBounds(model, state, joins, 3.75)
+    assert legacy.single_bound is None
+    for a, b, fine in zip(bounds.aa, bounds.bb, batched):
+        ticket = legacy.ticket(None, int(a), int(b))
+        expected = min(ticket.upper, fine - ticket.cost)
+        ticket.refine()
+        assert np.float64(ticket.upper).tobytes() == np.float64(expected).tobytes()
+
+
 @pytest.mark.parametrize('seed',[5,22])
 @pytest.mark.parametrize('case',['ordinary','unequal','missing','weighted','repeated','hotspot'])
 def test_complete_search_diagnostics_and_final_layout(seed,case):

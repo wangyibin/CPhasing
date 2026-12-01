@@ -7,6 +7,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
@@ -55,6 +56,14 @@ def read_tours(paths, lengths):
     return groups
 
 
+def _searchable_bin_count(lengths):
+    """Return the number of 250 kb model bins, or zero for groups outside the size limits."""
+    if not 2 <= len(lengths) <= 512:
+        return 0
+    bins = sum((int(length) - 1) // 250_000 + 1 for length in lengths)
+    return bins if bins <= 4096 else 0
+
+
 def refine_layout(pools, lengths, config):
     """Pure model adapter; coordinates and signs are relative to the input tour."""
     started = time.perf_counter()
@@ -72,7 +81,7 @@ def refine_layout(pools, lengths, config):
         reason = "no_inter_unit_training_contacts"
     # The current model is dense and the complete reversal scan is quadratic.
     # Abstain explicitly instead of silently coarsening the validated model.
-    elif len(lengths) > 512 or np.sum((lengths + 249999) // 250000) > 4096:
+    elif not _searchable_bin_count(lengths):
         reason = "model_size_limit"
     if reason:
         record.update(status="skipped", reason=reason, seconds=time.perf_counter() - started)
@@ -156,8 +165,10 @@ class ScaffoldInversionRefiner:
                 load_seconds = time.perf_counter() - started
                 workers = min(threads, len(groups), len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)
                 records = {}
-                # Long groups first reduces the tail without changing any decision.
-                indices = sorted(range(len(groups)), key=lambda i: (len(groups[i]["names"]), sum(groups[i]["lengths"])), reverse=True)
+                # Schedule the largest searchable models first, keeping input order for ties.
+                indices = sorted(range(len(groups)),
+                                 key=lambda i: _searchable_bin_count(groups[i]["lengths"]),
+                                 reverse=True)
                 logger.info("Inversion refinement: searching %d groups with %d processes (inversion kernel: %s) after %.1f s of contact preparation.",
                             len(groups), workers, inversion_backend(), load_seconds)
                 search_start = time.perf_counter()
@@ -172,7 +183,8 @@ class ScaffoldInversionRefiner:
                         _, record = _worker(index, groups[index], files[index], temporary, config)
                         completed(index, record)
                 else:
-                    with ProcessPoolExecutor(max_workers=workers) as pool:
+                    # Forking after contact preparation can crash threadpoolctl in a search worker.
+                    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
                         futures = [pool.submit(_worker, index, groups[index], files[index], temporary, config) for index in indices]
                         for future in as_completed(futures):
                             index, record = future.result()

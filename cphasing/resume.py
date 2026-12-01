@@ -80,7 +80,7 @@ STAGE_OPTIONS = {
     "2": "pattern hcr_bs mapping_quality",
     "3": "n mode use_pairs edge_length split_length resolution1 resolution2 init_resolution1 init_resolution2 "
          "first_cluster mono_ref mono_aligner mono_min_mapq mono_min_identity disable_mono_prepartition "
-         "collapsed_edge_factor normalize allelic_factor disable_merge_in_first disable_merge_use_allele allelic_positive_factor "
+         "contact_only_first_round collapsed_edge_factor normalize allelic_factor disable_merge_in_first disable_merge_use_allele allelic_positive_factor "
          "exclude_group_to_second exclude_group_from_first allelic_similarity min_allelic_overlap "
          "min_weight min_cis_weight min_quality1 min_quality2 min_contacts min_length cluster_method "
          "enable_misassembly_remove disable_recluster_by_linkage refine collapsed_rescue "

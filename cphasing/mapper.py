@@ -1492,7 +1492,7 @@ class PoreCMapper:
     def porec2pairs(self):
         cmd = ["cphasing-rs", "concat2pairs", f"{self.outporec}", 
                str(self.contigsizes), "-q", f"{self.min_quality}",
-                "-o", f"{self.outpairs}"]
+               "-o", f"{self.outpairs}", "--threads", str(self.threads)]
         with open(f"{self.prefix}.mapper.cmd.sh", "a") as f:
             f.write(" ".join(cmd) + "\n")
         flag = run_cmd(cmd, log=f'{self.log_dir}/{self.prefix}.porec2pairs.log')

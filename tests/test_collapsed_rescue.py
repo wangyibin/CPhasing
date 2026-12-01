@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +16,29 @@ from cphasing.algorithms import hypergraph as hypergraph_module
 from cphasing._threads import PolarsLimitedLokyBackend
 from cphasing.collapse import CollapsedRescue
 from cphasing.core import ClusterTable
+
+
+@pytest.mark.parametrize("include_lengths", [True, False])
+def test_rescue_stat_table_orders_chromosomes_and_groups_numerically(include_lengths):
+    groups = {
+        "Chr01g9": ["a"],
+        "Chr2g1": ["b"],
+        "Chr10g1": ["c"],
+        "Chr01g13": ["a", "c"],
+        "Chr01g12": ["b"],
+    }
+    clusters = ClusterTable.from_dict(groups)
+    sizes = pd.DataFrame({"length": {"a": 100, "b": 200, "c": 300}})
+
+    table = clusters.get_stat_table(sizes if include_lengths else None)
+
+    assert list(table.columns[0].cells) == [
+        "Chr01g9", "Chr01g12", "Chr01g13", "Chr2g1", "Chr10g1", "Total",
+    ]
+    assert list(table.columns[1].cells) == ["1", "1", "2", "1", "1", "6"]
+    if include_lengths:
+        assert list(table.columns[2].cells) == ["100", "200", "400", "200", "300", "1,200"]
+    assert list(clusters.data) == list(groups)
 
 
 @pytest.mark.parametrize(
@@ -75,6 +99,35 @@ def test_rescue_preserves_placement_and_adds_missing_copies(
     assert len((tmp_path / "collapsed.rescue.contigs.list").read_text().splitlines()) == len(expected_groups) - 1
 
 
+@pytest.mark.parametrize("min_weight", [0., 2.])
+@pytest.mark.parametrize("dtype", [np.float32, np.int32])
+def test_candidate_clique_matches_full_weighted_rows(dtype, min_weight):
+    from scipy.sparse import csr_matrix
+
+    # Unsorted incidence, a duplicate endpoint, an explicit zero, and an
+    # empty last row exercise column selection as well as float32 scaling.
+    H = csr_matrix((np.array([2, 1, 0, 4, 1, 2, 2, 3, 5, 4], dtype=dtype),
+                    np.array([5, 1, 0, 2, 2, 4, 1, 5, 2, 1]),
+                    [0, 3, 3, 6, 9, 10, 10]), shape=(6, 8))
+    before = H.copy()
+    full = hypergraph_module.HyperGraph.clique_expansion_init(H, min_weight=min_weight)
+    for first_candidate in (0, 2, 5, 6):
+        actual = collapse_module._candidate_clique(H, first_candidate, min_weight)
+        assert actual.shape == (6 - first_candidate, 6) and actual.dtype == np.float32
+        np.testing.assert_array_equal(actual.toarray(), full[first_candidate:].toarray())
+    for name in ("data", "indices", "indptr"):
+        np.testing.assert_array_equal(getattr(H, name), getattr(before, name))
+
+
+def test_candidate_pruning_preserves_directed_targets():
+    edges = [np.array([1, 4, 5, 4]), np.array([4, 3, 4, 5])]
+    rows, cols = collapse_module._candidate_mask(edges, 4)
+    np.testing.assert_array_equal(rows, [0, 1, 0])
+    np.testing.assert_array_equal(cols, [3, 4, 5])
+    assert collapse_module._candidate_mask(edges, 6) is None
+    assert collapse_module._candidate_mask(None, 0) is None
+
+
 @pytest.mark.parametrize("second_group", ["Chr1g2", "Chr2g1"])
 def test_pre_rescue_updates_membership_before_scoring_next_candidate(
     tmp_path, monkeypatch, second_group,
@@ -109,6 +162,159 @@ def test_pre_rescue_updates_membership_before_scoring_next_candidate(
 
     assert clusters.data == {"Chr1g1": ["a", "first", "next"], second_group: ["b"]}
     assert (tmp_path / "collapsed.rescue.contigs.list").read_text() == ""
+
+
+@pytest.mark.parametrize("partial_sizes", [False, True])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_copy_scoring_updates_membership_after_placement(
+    tmp_path, monkeypatch, caplog, partial_sizes, conflict,
+):
+    monkeypatch.chdir(tmp_path)
+    caplog.set_level("DEBUG", logger="cphasing.collapse")
+    sizes = {"first": 1, "second": 2, "target": 0, "mate": 1, "other": 2, "filled": 3, "missing": 1}
+    ids = {name: i for i, name in enumerate(sizes)}
+    rows, cols = [], []
+    for a, b, count in [("first", "second", 50), ("first", "target", 5), ("first", "other", 9),
+                        ("second", "other", 2), ("mate", "target", 1), ("other", "missing", 1),
+                        ("filled", "other", 1)]:
+        for _ in range(count):
+            edge = len(cols) // 2
+            rows.extend((ids[a], ids[b]))
+            cols.extend((edge, edge))
+    edges = hypergraph_module.HyperEdges(
+        idx=ids, row=np.array(rows), col=np.array(cols), count=np.ones(len(rows), dtype=np.uint32),
+        contigsizes=sizes, mapq=[],
+    )
+    clusters = ClusterTable.from_dict({
+        "Chr1g1": ["first", "second", "filled"], "Chr1g2": ["target", "mate"],
+        "Chr1g3": ["other", "missing"], "Chr1g4": ["unlinked"],
+    })
+    lengths = pd.DataFrame({"length": sizes})
+    if partial_sizes:
+        # Group 2 keeps integer lengths and fills zero with 1. Promoting the
+        # whole family to float would fill with 1.5 and send "first" to group 3.
+        lengths = lengths.drop(index="missing")
+    alleles = None
+    if conflict:
+        # Both target groups conflict equally, so the fallback breaks the tie by score.
+        alleles = SimpleNamespace(data=pd.DataFrame({1: ["first", "first"], 2: ["mate", "missing"],
+                                                     "similarity": [1.0, 1.0]}))
+        monkeypatch.setattr(CollapsedRescue, "_run_single_kprune_static", staticmethod(lambda *args: None))
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters, alleletable=alleles,
+        contigsizes=lengths, collapsed_contigs=pd.DataFrame(
+            {"depth": [20, 20, 10], "CN": [2, 2, 1]}, index=["first", "second", "filled"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, disable_conflict_check=False, threads=1,
+    )
+    rescue.filter_hypergraph()
+    rescue.rescue()
+
+    # "second" has no contact to the original group 2. Its placement depends on "first".
+    assert ("[Fallback] Rescued first" in caplog.text) == conflict
+    assert clusters.data == {
+        "Chr1g1": ["first", "second", "filled"], "Chr1g2": ["target", "mate", "first", "second"],
+        "Chr1g3": ["other", "missing"], "Chr1g4": ["unlinked"],
+    }
+
+
+@pytest.mark.parametrize("scipy_only", [False, True])
+def test_prepared_family_matrices_match_serial_csr(monkeypatch, scipy_only):
+    from scipy.sparse import csr_matrix
+
+    if scipy_only:
+        monkeypatch.setattr(hypergraph_module, "HAS_MKL", False)
+        monkeypatch.setattr(collapse_module, "mkl_set_num_threads_local", None)
+    names = ["shared", "a", "b", "c", "d"]
+    vertices = {name: i for i, name in enumerate(names)}
+    incidence = csr_matrix(np.array([
+        [1, 1, 0, 1], [1, 0, 1, 0], [0, 1, 1, 0], [1, 0, 0, 1], [0, 0, 1, 1],
+    ], dtype=np.float32))
+    families = {
+        "Z": [["shared", "a", "absent"], ["b", "shared"]],
+        "single": [["d"]],
+        "A": [["c", "shared"], ["d"]],
+    }
+    pairs = [("a", "shared"), ("shared", "c"), ("absent", "b"), ("b", "d")]
+    allele_table = pd.DataFrame({1: [a for a, _ in pairs], 2: [b for _, b in pairs], "similarity": .95})
+    rescue = object.__new__(CollapsedRescue)
+    rescue.H, rescue.HG = incidence, hypergraph_module.HyperGraph
+    rescue.threads, rescue.alleletable = 4, SimpleNamespace(data=allele_table)
+
+    seen = []
+    for family, groups, prepared in rescue._prepared_family_matrices(families, vertices):
+        seen.append(family)
+        if family == "single":
+            assert prepared is None
+            continue
+        contigs = dict.fromkeys(c for group in groups for c in group)
+        kept = [c for c in contigs if c in vertices]
+        lookup = {c: i for i, c in enumerate(kept)}
+        row, col = zip(*[(lookup[a], lookup[b]) for a, b in pairs if a in lookup and b in lookup])
+        subgraph = hypergraph_module.extract_incidence_matrix2(incidence, [vertices[c] for c in kept])[0]
+        expected = hypergraph_module.HyperGraph.clique_expansion_init(
+            subgraph, P_allelic_idx=[list(row), list(col)], allelic_factor=0,
+        )
+        actual = prepared[-1]
+        assert actual.shape == expected.shape
+        for field in ("indptr", "indices", "data"):
+            actual_values = getattr(actual, field)
+            expected_values = getattr(expected, field)
+            assert actual_values.dtype == expected_values.dtype
+            assert actual_values.tobytes() == expected_values.tobytes()
+    assert seen == list(families)
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("scipy_only", [False, True])
+def test_shared_copy_uses_original_family_order(tmp_path, monkeypatch, threads, scipy_only):
+    """The first family gets the last copy even if the second matrix finishes first."""
+    monkeypatch.chdir(tmp_path)
+    if scipy_only:
+        monkeypatch.setattr(hypergraph_module, "HAS_MKL", False)
+        monkeypatch.setattr(collapse_module, "mkl_set_num_threads_local", None)
+    groups = {
+        "Zg1": ["shared", "z1"], "Zg2": ["z2"], "Middleg1": ["solo"],
+        "Ag1": ["shared", "a1"], "Ag2": ["a2", "a3"],
+    }
+    names = list(dict.fromkeys(c for members in groups.values() for c in members))
+    vertices = {name: i for i, name in enumerate(names)}
+    sizes = dict.fromkeys(names, 1000)
+    rows, cols = [], []
+    for name in names[1:]:
+        for _ in range(12):
+            edge = len(cols) // 2
+            rows.extend((vertices["shared"], vertices[name]))
+            cols.extend((edge, edge))
+    edges = hypergraph_module.HyperEdges(
+        idx=vertices, row=np.array(rows), col=np.array(cols),
+        count=np.ones(len(rows), dtype=np.uint32), contigsizes=sizes, mapq=[],
+    )
+    clusters = ClusterTable.from_dict({key: list(value) for key, value in groups.items()})
+    graph = hypergraph_module.HyperGraph(edges)
+    rescue = CollapsedRescue(
+        HG=graph, clustertable=clusters, contigsizes=pd.DataFrame({"length": sizes}), alleletable=None,
+        collapsed_contigs=pd.DataFrame({"depth": [20], "CN": [3]}, index=["shared"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, threads=threads,
+    )
+    rescue.filter_hypergraph()
+    original = graph.clique_expansion_init
+    second_finished = Event()
+    finish_order = []
+
+    def build_family_matrix(matrix, **kwargs):
+        if threads > 1 and matrix.shape[0] == 3:
+            assert second_finished.wait(timeout=10), "Expected the two family matrix builds to overlap"
+        result = original(matrix, **kwargs)
+        finish_order.append(matrix.shape[0])
+        if matrix.shape[0] == 4:
+            second_finished.set()
+        return result
+
+    monkeypatch.setattr(graph, "clique_expansion_init", build_family_matrix)
+    rescue.rescue()
+    assert finish_order == ([3, 4] if threads == 1 else [4, 3])
+    expected = {**groups, "Zg2": ["z2", "shared"]}
+    assert list(clusters.data.items()) == list(expected.items())
 
 
 class EmptyHyperGraph:

@@ -117,6 +117,43 @@ def test_no_evidence_preserves_all_32_tours_exactly(tmp_path):
     assert len(list(Path(summary["output"]).glob("*.audit.json"))) == 32
 
 
+def test_refiner_schedules_searchable_groups_by_bin_count(tmp_path, monkeypatch):
+    group_lengths = {
+        "too_many_units": [1] * 513,
+        "three_short_units": [1, 1, 1],
+        "too_many_bins": [4095 * 250_000, 250_001],
+        "also_three_bins": [250_001, 1],
+        "at_both_limits": [2_000_000] * 512,
+        "single_unit": [8_000_000],
+        "five_bins": [500_001, 250_001],
+    }
+    tours, lengths = [], {}
+    for name, sizes in group_lengths.items():
+        units = [f"{name}_{i}" for i in range(len(sizes))]
+        lengths.update(zip(units, sizes))
+        tour = tmp_path / f"{name}.tour"
+        tour.write_text(" ".join(unit + "+" for unit in units) + "\n")
+        tours.append(tour)
+
+    submitted = []
+    worker = runner._worker
+
+    def record_group(index, group, *args):
+        submitted.append(group["name"])
+        return worker(index, group, *args)
+
+    monkeypatch.setattr(runner, "_worker", record_group)
+    source = write_pairs(tmp_path / "empty.pairs", [])
+    summary = ScaffoldInversionRefiner(source, tmp_path / "audit").run(tours, lengths, threads=1)
+    assert submitted == ["at_both_limits", "five_bins", "three_short_units", "also_three_bins",
+                         "too_many_units", "too_many_bins", "single_unit"]
+    for index, tour in enumerate(tours):
+        audit = json.loads((Path(summary["output"]) / f"{index}.audit.json").read_text())
+        assert audit["group"] == tour.stem
+        assert audit["reason"] == ("fewer_than_two_units" if tour.stem == "single_unit"
+                                   else "insufficient_independent_molecules")
+
+
 def test_failure_of_later_group_never_publishes_earlier_change(tmp_path, monkeypatch):
     first, second = tmp_path / "first.tour", tmp_path / "second.tour"
     first.write_text("a+ b+\n")

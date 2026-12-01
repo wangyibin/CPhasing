@@ -117,11 +117,12 @@ cargo() {
 
     def test_release_uses_download_and_builds_only_chromap(self):
         specs = release.components(ROOT / 'scripts/release-components.json')
-        with patch.object(native_release, 'install', return_value={'rust_release': {'tag': 'v0.3.6'}}), \
+        tag = specs['cphasing-rs']['release']['tag']
+        with patch.object(native_release, 'install', return_value={'rust_release': {'tag': tag}}), \
              patch.object(release, 'build_components', return_value={'pqsio_commit': 'fixture'}) as build:
             info = release.build_release_components(specs, self.root, self.root / 'stage', 2)
         build.assert_called_once_with(specs, self.root, self.root / 'stage', 2, build_rust=False)
-        self.assertEqual(info['rust_release']['tag'], 'v0.3.6')
+        self.assertEqual(info['rust_release']['tag'], tag)
         self.assertEqual(info['pqsio_commit'], 'fixture')
 
     def test_release_download_failure_does_not_build_rust(self):

@@ -100,6 +100,8 @@ class ScanBounds:
             model.counters['bound_state_fallbacks']+=1
             return
         aa,bb=np.triu_indices(n)
+        self.single_bound = getattr(native._native, 'fine_bound', None)
+        self.crossing_bound = self._prepare_crossings(rank, p)
         self.aa,self.bb=aa.astype(np.int32),bb.astype(np.int32)
         self.upper=np.zeros((n,n))
         self.upper[aa,bb]=self.bounds(self.aa,self.bb,8)
@@ -114,6 +116,40 @@ class ScanBounds:
         model.counters['bound_states']+=1
         model.counters['bound_intervals']+=len(aa)-1
         model.counters['bound_setup_seconds']+=time.perf_counter()-started
+
+    def _prepare_crossings(self, rank, positions):
+        model = self.model
+        bind = getattr(native._native, 'prepare_crossings', None)
+        evaluate = getattr(native._native, 'crossing_bound', None)
+        bins = len(positions)
+        # Each block-2 rectangle covers up to four unit pairs. Keep the
+        # geometric bound on bin-dense scaffolds and cap both tables at 16 MiB.
+        # Integer endpoints below 2**50 preserve half-base reflections exactly.
+        if (bind is None or evaluate is None or self.single_bound is None or
+                bins > min(1024, 3*self.n) or len(model.ca) < 1024 or self.ends[-1] >= 2**50 or
+                not np.issubdtype(model.lengths.dtype, np.integer)):
+            return None
+        # The ordinary model lists each unordered bin pair once. Keep the
+        # existing scorer for custom tables with repeated or unordered cells.
+        keys = model.ca.astype(np.int64) * bins + model.cb
+        if np.any(model.ca >= model.cb) or np.any(keys[1:] <= keys[:-1]):
+            return None
+        unit = rank[model.owners]
+        order = np.argsort(unit, kind='stable')
+        row = np.empty(bins, dtype=np.int32)
+        row[order] = np.arange(bins, dtype=np.int32)
+        x, y = row[model.ca], row[model.cb]
+        i, j = np.minimum(x, y), np.maximum(x, y)
+        offsets = np.r_[0, np.cumsum(np.bincount(unit, minlength=self.n))].astype(np.int32)
+        try:
+            counts = np.zeros((bins, bins))
+            exposure = np.zeros_like(counts)
+            counts[i, j] = model.counts
+            exposure[i, j] = model.exposure
+            bind(self.context, offsets, positions[order], counts.ravel(), exposure.ravel())
+        except MemoryError:
+            return None
+        return evaluate
 
     def bounds(self, aa, bb, block):
         result=np.empty(len(aa))
@@ -140,8 +176,14 @@ class ScoreTicket:
         started=time.perf_counter()
         context=self.bounds
         if self.level==0:
-            bound=float(context.bounds(np.array([self.a],np.int32),np.array([self.b],np.int32),2)[0])-self.cost
-            self.upper=min(self.upper,bound)
+            if context.crossing_bound is not None:
+                bound=context.crossing_bound(context.context,self.a,self.b)
+                context.model.counters['crossing_bound_evaluations']+=1
+            elif context.single_bound is None:
+                bound=context.bounds(np.array([self.a],np.int32),np.array([self.b],np.int32),2)[0]
+            else:
+                bound=context.single_bound(context.context,self.a,self.b)
+            self.upper=min(self.upper,float(bound)-self.cost)
             context.model.counters['bound_refinements']+=1
             context.model.counters['bound_refine_seconds']+=time.perf_counter()-started
             self.level=1

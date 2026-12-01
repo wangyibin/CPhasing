@@ -5,7 +5,6 @@ unplaced contacts. Source and row order remain unchanged for model reduction.
 """
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from functools import lru_cache
 import multiprocessing
 import os
 from pathlib import Path
@@ -27,15 +26,20 @@ logger = contacts.logger
 class PlacementIndex:
     def __init__(self, placements):
         self.placements = placements
-        self.segments = {}
-        for chrom, rows in placements.items():
+        self._names = pa.array(list(placements), type=pa.large_string())
+        # A lookup miss uses index -1, the final empty range.
+        self._ranges = np.zeros((len(placements) + 1, 2), dtype=np.int64)
+        self._dictionary_cache = ()
+        segments = []
+        for chrom_index, rows in enumerate(placements.values()):
+            first = len(segments)
             events = defaultdict(lambda: [[], []])
             for i, row in enumerate(rows):
                 if row[1] <= row[0]:
                     continue
                 events[row[0]][0].append(i)
                 events[row[1]][1].append(i)
-            active, segments = set(), []
+            active = set()
             points = sorted(events)
             for low, high in zip(points, points[1:]):
                 active.difference_update(events[low][1])
@@ -48,16 +52,21 @@ class PlacementIndex:
                     start, end, offset, orientation, group, node, length, sign = rows[next(iter(active))]
                     segments.append((low, high, start, end, offset, length,
                                      1 if orientation == '+' else -1, sign, group, node))
-            self.segments[chrom] = segments
+            self._ranges[chrom_index] = first, len(segments)
+        self.segments = np.array(segments, dtype=SEGMENT)
 
-    @lru_cache(maxsize=4)
     def dictionary(self, values):
-        rows, ranges = [], []
-        for chrom in values:
-            start = len(rows)
-            rows.extend(self.segments.get(chrom, ()))
-            ranges.extend((start, len(rows)))
-        return np.array(ranges, np.int64), np.array(rows, dtype=SEGMENT)
+        if not isinstance(values, pa.Array):
+            values = pa.array(values, type=pa.large_string())
+        # Arrow compares logical values, including order, nulls and slices.
+        for previous, ranges in self._dictionary_cache:
+            if values.equals(previous):
+                return ranges, self.segments
+        indices = pc.index_in(values.cast(pa.large_string()), value_set=self._names)
+        codes = pc.fill_null(indices, -1).to_numpy()
+        ranges = self._ranges[codes].ravel()
+        self._dictionary_cache = ((values, ranges),) + self._dictionary_cache[:3]
+        return ranges, self.segments
 
 
 def integer_array(column, keep, error):
@@ -85,7 +94,7 @@ def hash_ids(column, keep, scope, seed):
 def map_side(chrom, position, keep, index):
     if not pa.types.is_dictionary(chrom.type):
         chrom = chrom.dictionary_encode()
-    ranges, segments = index.dictionary(tuple(chrom.dictionary.to_pylist()))
+    ranges, segments = index.dictionary(chrom.dictionary)
     codes = np.ascontiguousarray(
         pc.fill_null(chrom.indices.cast(pa.int32()), -1).to_numpy(zero_copy_only=False), dtype=np.int32)
     positions = integer_array(position, keep, 'Inversion contacts contain missing endpoint coordinates.')

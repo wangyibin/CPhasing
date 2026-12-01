@@ -28,11 +28,12 @@ import seaborn as sns
 from matplotlib.ticker import MaxNLocator
 from joblib import Parallel, delayed
 from ._threads import PolarsLimitedLokyBackend
+from .utilities import _vectorized_bins
 from rich.console import Console
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
 from sklearn.mixture import GaussianMixture
-from collections import Counter, defaultdict, OrderedDict
+from collections import Counter, defaultdict, deque, OrderedDict
 from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
@@ -44,6 +45,11 @@ from pandarallel import pandarallel
 from pathlib import Path
 from threading import Lock, get_ident
 from time import perf_counter
+
+try:
+    from sparse_dot_mkl import mkl_set_num_threads_local
+except ImportError:
+    mkl_set_num_threads_local = None
 
 try:
     from ._config import HYPERGRAPH_ORDER_DTYPE
@@ -99,6 +105,53 @@ def _rescue_clique_diagonal(H, min_weight):
     if min_weight > 0:
         diagonal[diagonal < min_weight] = 0
     return diagonal
+
+
+def _clique_product(left, right):
+    """Multiply incidence rows against target rows with the clique kernel's backend."""
+    from .algorithms import hypergraph
+
+    if hypergraph.HAS_MKL:
+        try:
+            return hypergraph.dot_product_mkl(left, right.T)
+        except Exception:
+            pass
+    return left.dot(right.T)
+
+
+def _candidate_clique(H, first_candidate, min_weight):
+    """Project the candidate suffix against all targets, using full hyperedge degrees."""
+    H = H.tocsr()
+    n = H.shape[0]
+    candidate_edges = H.indices[H.indptr[first_candidate]:]
+    if not candidate_edges.size:
+        return csr_matrix((n - first_candidate, n), dtype=np.float32)
+
+    # Keep all vertices of each touched hyperedge so its degree and float32
+    # weight match the full projection. Column order is also preserved.
+    touched = np.zeros(H.shape[1], dtype=bool)
+    touched[candidate_edges] = True
+    retained = H[:, touched]
+    degree = retained.getnnz(axis=0).astype(HYPERGRAPH_ORDER_DTYPE) - 1
+    scales = np.sqrt((1.0 / np.maximum(degree, 1)).astype(np.float32))
+    scaled = retained.astype(np.float32, copy=False)
+    scaled.data *= scales[scaled.indices]
+    contacts = _clique_product(scaled[first_candidate:], scaled)
+    if min_weight > 0:
+        contacts.data[contacts.data < min_weight] = 0
+        contacts.eliminate_zeros()
+    return contacts
+
+
+def _candidate_mask(edges, first_candidate):
+    """Restrict directed pruning edges to candidate rows in the rectangular matrix."""
+    if edges is None:
+        return None
+    rows, cols = edges
+    keep = rows >= first_candidate
+    if not keep.any():
+        return None
+    return [rows[keep] - first_candidate, cols[keep]]
 
 
 def find_haploid_peak(raw_counts,
@@ -396,10 +449,10 @@ class CollapseFromGfa:
         self.overlap_db = overlap_db
 
     def split_depth_by_bin(self, binsize=10000):
-        length_df = pd.DataFrame(self.length_db.items(), columns=["chrom", "length"])
-        length_df.set_index('chrom', inplace=True)
-        
-        self.bins = cooler.util.binnify(length_df.iloc[:, 0], binsize)
+        lengths = pd.Series(self.length_db, name="length")
+        self.bins = _vectorized_bins(lengths, binsize, sort_contigs=False)
+        if self.bins is None:
+            self.bins = cooler.util.binnify(lengths, binsize)
     
     def get_depth_from_rd(self):
 
@@ -1363,20 +1416,31 @@ def clean(frame, timings=None):
 
 
 def molecule_incidence(frame, contig_idx, sizes, mapping_df, timings=None):
-    """Reuse the Pore-C loader, retaining original IDs and binary membership."""
-    from .hypergraph import process_pore_c_table
-
+    """Build binary molecule membership while retaining the original read IDs."""
     with timing_step(timings, "joint_contig_aggregation"):
         if not set(frame["chrom"].unique()) <= contig_idx.keys():
             raise ValueError("Unknown source contig in joint-rescue PQS evidence")
-        nodes = process_pore_c_table(frame, contig_idx, sizes, min_order=1, max_order=50,
-                                    edge_length=None, mapping_df=mapping_df, dense_read_ids=False)
+        if mapping_df is None:
+            mapping_df = pl.DataFrame(
+                {"chrom": list(contig_idx), "chrom_idx": list(contig_idx.values())},
+                schema_overrides={"chrom": frame.schema["chrom"]},
+            )
+        lookup = mapping_df.lazy() if isinstance(mapping_df, pl.DataFrame) else mapping_df
+        nodes = (frame.lazy().select("read_idx", "chrom").join(lookup, on="chrom", how="inner")
+                 .select("read_idx", pl.col("chrom_idx").cast(pl.UInt32)).collect())
     with timing_step(timings, "incidence_build"):
-        # Split by the original IDs, not the dense column indices needed by sparse H.
         read_ids, columns = np.unique(nodes["read_idx"].to_numpy(), return_inverse=True)
         H = csr_matrix((np.ones(nodes.height, dtype=np.float32),
                         (nodes["chrom_idx"].to_numpy(), columns)),
                        shape=(len(contig_idx), len(read_ids)))
+        # CSR combines repeated alignments to one contig. Each molecule contributes once.
+        H.data.fill(1)
+        # Cleaned reads already have at most 50 alignments. Preserve the order
+        # filter for callers that supply other frames, counting distinct contigs.
+        keep = H.getnnz(axis=0) <= 50
+        if not keep.all():
+            H = H[:, keep]
+            read_ids = read_ids[keep]
     return H, read_ids
 
 
@@ -1401,28 +1465,53 @@ def _strict_upper_csr(counts):
     return upper
 
 
+_MAX_DIRECT_PAIRS = 1_000_000  # Bound temporary endpoint arrays per shard worker.
+
+
+def _binary_upper_pairs(H, columns, degree):
+    """Enumerate pairs from equal-degree canonical CSC columns in contig order."""
+    offsets = np.arange(degree, dtype=H.indptr.dtype)
+    members = H.indices[H.indptr[columns, None] + offsets]
+    if degree == 2:
+        return members[:, 0], members[:, 1]
+    left, right = np.triu_indices(degree, k=1)
+    return members[:, left].ravel(), members[:, right].ravel()
+
+
 def project_molecules(H, timings=None):
-    """Use the unchanged clique kernel, applying joint weights in float64."""
+    """Count strict-upper contacts by degree before applying float64 joint weights."""
     with timing_step(timings, "projection_prepare"):
         H = H.tocsc()
+        binary = H.has_canonical_format and np.all(H.data == 1)
         degrees = np.diff(H.indptr)
         matrix = csr_matrix((H.shape[0], H.shape[0]), dtype=np.float64)
         active_degrees = np.unique(degrees[degrees >= 2])
     for degree in active_degrees:
         with timing_step(timings, "projection_prepare"):
+            degree = int(degree)
             columns = np.flatnonzero(degrees == degree)
-        # The public kernel uses float32. Unit-weight counts are exact up to
-        # 2**24; batch larger inputs before applying 1/(d-1) in float64.
+        # Up to 2**24, unit counts are exact in both float32 and float64.
+        # Preserve the original batch boundaries and degree accumulation order.
         for start in range(0, len(columns), 2**24):
             with timing_step(timings, "clique_expansion"):
-                counts = HyperGraph.clique_expansion_init(
-                    H[:, columns[start:start + 2**24]], min_weight=0, use_high_order=False)
+                batch = columns[start:start + 2**24]
+                direct = binary and len(batch) * degree * (degree - 1) // 2 <= _MAX_DIRECT_PAIRS
+                if direct:
+                    rows, cols = _binary_upper_pairs(H, batch, degree)
+                else:
+                    block = H[:, batch].astype(np.float32, copy=False).tocsr()
+                    counts = _clique_product(block, block)
             with timing_step(timings, "projection_upper_triangle"):
-                upper = _strict_upper_csr(counts)
+                if direct:
+                    # COO -> CSR sums repeated pairs before weighting.
+                    upper = csr_matrix((np.ones(len(rows), dtype=np.float64), (rows, cols)),
+                                       shape=matrix.shape)
+                else:
+                    upper = _strict_upper_csr(counts)
             with timing_step(timings, "projection_cast_float64"):
-                upper = upper.astype(np.float64)
+                upper = upper.astype(np.float64, copy=False)
             with timing_step(timings, "projection_weight"):
-                upper.data /= int(degree) - 1
+                upper.data /= degree - 1
             with timing_step(timings, "projection_accumulate"):
                 matrix += upper
     return matrix
@@ -1620,6 +1709,20 @@ class ContactCacheBuilder:
         self.lock = Lock()
         self.timings = RescueTimings() if os.environ.get("CPHASING_RESCUE_TIMING") == "1" else None
 
+    def shard_reader(self, threads):
+        if threads <= 1 or len(self.shards) <= 1 or mkl_set_num_threads_local is None:
+            return self.read_shard
+
+        def read(path, *, columns):
+            # Each joblib worker gets its own MKL limit for the shard projection.
+            previous = mkl_set_num_threads_local(1)
+            try:
+                return self.read_shard(path, columns=columns)
+            finally:
+                mkl_set_num_threads_local(previous)
+
+        return read
+
     def read_shard(self, path, *, columns=COLUMNS):
         index = self.positions.get(Path(path).absolute())
         if index is None:
@@ -1790,12 +1893,13 @@ def prepare_evidence_and_hypergraph(source, sizes, alleletable, output_dir,
         builder = contact_builder(source)(evidence_path, source, sizes, shards, persist=persist)
         logger.info("Building rescue hypergraph and joint contacts from shared PQS reads (%d workers)", threads)
     started = perf_counter()
+    read_shard = builder.shard_reader(threads) if builder is not None else None
     if source_metadata(source)["format"] == "pairs":
         extractor = Extractor(source, contig_idx, sizes, min_quality=min_quality, threads=threads,
-                              pairs_shard_reader=builder.read_shard if builder else None)
+                              pairs_shard_reader=read_shard)
     else:
         extractor = HyperExtractor(source, contig_idx, sizes, min_quality=min_quality, threads=threads,
-                                   concat_shard_reader=builder.read_shard if builder else None,
+                                   concat_shard_reader=read_shard,
                                    concat_shard_timings=builder.timings if builder else None)
     graph_wall = perf_counter()-started
     if builder is not None:
@@ -2515,7 +2619,55 @@ class CollapsedRescue:
         run_cmd(cmd, log=f"{log_dir}/collapsed.kprune.{hap_group}.log")
 
         return prune_table_path
-    
+
+    def _prepared_family_matrices(self, families, vertices_idx):
+        """Build independent contact matrices ahead of the ordered copy-placement loop."""
+        def inputs_for_families():
+            for hap_group, groups in families.items():
+                if len(groups) < 2:
+                    continue
+
+                # One graph vertex per source, even when it has several placed copies.
+                contigs = list(dict.fromkeys(list_flatten(groups)))
+                contigs_idx = [vertices_idx[c] for c in contigs if c in vertices_idx]
+                sub_old2new_idx = dict(zip(contigs_idx, range(len(contigs_idx))))
+                P_allelic_idx = P_allelic_sim = None
+                if self.alleletable is not None:
+                    data = self.alleletable.data
+                    sub_alleletable = data[data[1].isin(contigs) & data[2].isin(contigs)].copy()
+                    for col in (1, 2):
+                        sub_alleletable[col] = sub_alleletable[col].map(vertices_idx.get).map(sub_old2new_idx.get)
+                    sub_alleletable.dropna(axis=0, inplace=True)
+                    P_allelic_idx = [sub_alleletable[col].astype(int) for col in (1, 2)]
+                    P_allelic_sim = sub_alleletable['similarity'].astype(float).values
+                yield hap_group, groups, (contigs, contigs_idx, sub_old2new_idx, P_allelic_idx, P_allelic_sim)
+
+        def build(task):
+            hap_group, groups, inputs = task
+            _, contigs_idx, _, P_allelic_idx, _ = inputs
+            sub_H = extract_incidence_matrix2(self.H, contigs_idx)[0]
+            sub_A = self.HG.clique_expansion_init(sub_H, P_allelic_idx=P_allelic_idx, allelic_factor=0)
+            return hap_group, groups, (*inputs, sub_A)
+
+        workers = min(self.threads, sum(len(groups) > 1 for groups in families.values()), 4)
+        tasks = inputs_for_families()
+        # Sparse temporaries scale with the graph. Bound both work and queued results,
+        # and keep native MKL calls on one thread per pool worker.
+        executor = (ThreadPoolExecutor(max_workers=workers, initializer=mkl_set_num_threads_local, initargs=(1,))
+                    if workers > 1 else nullcontext())
+        with executor as pool:
+            pending = deque(pool.submit(build, next(tasks)) for _ in range(workers)) if pool else None
+            for hap_group, groups in families.items():
+                if len(groups) < 2:
+                    yield hap_group, groups, None
+                elif pool is None:
+                    yield build(next(tasks))
+                else:
+                    yield pending.popleft().result()
+                    task = next(tasks, None)
+                    if task is not None:
+                        pending.append(pool.submit(build, task))
+
     def rescue(self):
         """
         Rescue missing collapsed copies while preserving existing placements.
@@ -2619,11 +2771,9 @@ class CollapsedRescue:
         sub_old2new = dict(zip(involved_idx, range(len(involved_idx))))
         sub_new2old = {v: k for k, v in sub_old2new.items()} 
         
-        sub_H, _, _ = extract_incidence_matrix2(self.H, involved_idx)
-        sub_raw_A = HyperGraph.clique_expansion_init(
-            sub_H,
-            min_weight=self.min_weight,
-        )
+        sub_H = extract_incidence_matrix2(self.H, involved_idx)[0]
+        first_candidate = len(valid_placed)
+        sub_raw_A = _candidate_clique(sub_H, first_candidate, self.min_weight)
 
         # if self.alleletable is None:
         #     P_allelic_idx = None
@@ -2736,8 +2886,8 @@ class CollapsedRescue:
             
         sub_A = HyperGraph.reweight_adjacency_matrix(
             sub_raw_A, 
-            P_allelic_idx=sub_P_allelic_idx, 
-            P_weak_idx=sub_P_weak_idx, 
+            P_allelic_idx=_candidate_mask(sub_P_allelic_idx, first_candidate),
+            P_weak_idx=_candidate_mask(sub_P_weak_idx, first_candidate),
             allelic_factor=0
         )
         group_to_idx = {}
@@ -2764,7 +2914,7 @@ class CollapsedRescue:
             # Cache invariant lengths and family membership. Preserve the exact
             # original member order so floating-point means and tie breaks match.
             source_names = [idx_to_vertices[sub_new2old[i]]
-                            for i in range(sub_raw_A.shape[0])]
+                            for i in range(sub_raw_A.shape[1])]
             lengths = self.contigsizes.reindex(source_names).values.flatten()
             lengths[np.isnan(lengths) | (lengths == 0)] = median_len
             relative_lengths = lengths / median_len
@@ -2781,7 +2931,8 @@ class CollapsedRescue:
                 u_idx_new = sub_old2new[vertices_idx[u_contig]]
                 # Expand one sparse row per candidate, instead of repeatedly
                 # slicing CSR for each chromosome family and haplotype.
-                raw_row = np.asarray(sub_raw_A[u_idx_new, :].toarray(), dtype=float).ravel()
+                row_index = u_idx_new - first_candidate
+                raw_row = np.asarray(sub_raw_A[row_index, :].toarray(), dtype=float).ravel()
                 raw_row /= relative_lengths
                 pruned_row = None
                 
@@ -2817,7 +2968,7 @@ class CollapsedRescue:
                         continue
 
                     if pruned_row is None:
-                        pruned_row = np.asarray(sub_A[u_idx_new, :].toarray(), dtype=float).ravel()
+                        pruned_row = np.asarray(sub_A[row_index, :].toarray(), dtype=float).ravel()
                         pruned_row /= relative_lengths
                     norm_interactions = pruned_row[g_idx_new]
 
@@ -2874,9 +3025,10 @@ class CollapsedRescue:
             working_hap_groups = self.hap_groups
             global_name_map = self.hap_group_names
 
-        for k, hap_group in enumerate(working_hap_groups):
-            groups = working_hap_groups[hap_group]
-            if len(groups) < 2:
+        # The pre-rescue matrices can be released before allocating the family matrices.
+        del sub_H, sub_raw_A, sub_A
+        for hap_group, groups, prepared in self._prepared_family_matrices(working_hap_groups, vertices_idx):
+            if prepared is None:
                 for i, g_contigs in enumerate(groups):
                     if global_name_map:
                         g_name = global_name_map[hap_group][i]
@@ -2885,41 +3037,7 @@ class CollapsedRescue:
                     new_cluster_data[g_name] = g_contigs
                 continue
 
-            # One graph vertex per source, even when it has several placed copies.
-            contigs = list(dict.fromkeys(list_flatten(groups)))
-
-            contigs_idx = list(
-                filter(lambda x: x is not None, map(vertices_idx.get, contigs))
-            )
-            sub_old2new_idx = dict(zip(contigs_idx, range(len(contigs_idx))))
-
-            if self.alleletable is None:
-                sub_alleletable = None
-                P_allelic_idx = None
-                P_allelic_sim = None
-            else:
-                sub_alleletable = self.alleletable.data[
-                    self.alleletable.data[1].isin(contigs)
-                    & self.alleletable.data[2].isin(contigs)
-                ].copy()
-                sub_alleletable[1] = (
-                    sub_alleletable[1].map(vertices_idx.get).map(sub_old2new_idx.get)
-                )
-                sub_alleletable[2] = (
-                    sub_alleletable[2].map(vertices_idx.get).map(sub_old2new_idx.get)
-                )
-                sub_alleletable.dropna(axis=0, inplace=True)
-                P_allelic_idx = [
-                    sub_alleletable[1].astype(int),
-                    sub_alleletable[2].astype(int),
-                ]
-                P_allelic_sim = sub_alleletable['similarity'].astype(float).values
-                sub_alleletable.set_index([1], inplace=True)
-
-            sub_H, _, _ = extract_incidence_matrix2(self.H, contigs_idx)
-            sub_A = self.HG.clique_expansion_init(
-                sub_H, P_allelic_idx=P_allelic_idx, allelic_factor=0
-            )
+            contigs, contigs_idx, sub_old2new_idx, P_allelic_idx, P_allelic_sim, sub_A = prepared
 
             current_groups_idx = list(
                 map(
@@ -2962,33 +3080,49 @@ class CollapsedRescue:
             else:
                 contig_len_db = {}
             if not self.only_unplaced_rescue:
+                family_names = np.asarray([idx_to_vertices[idx] for idx in contigs_idx], dtype=object)
+
+                def relative_lengths(names):
+                    lengths = self.contigsizes.reindex(names).values.flatten()
+                    lengths[np.isnan(lengths) | (lengths == 0)] = median_len
+                    return lengths / median_len
+
+                # With partial size tables pandas may promote only groups containing
+                # a missing name to float. Preserve their original fill and division.
+                complete_sizes = (self.contigsizes.index.get_indexer(family_names) >= 0).all()
+                family_lengths = relative_lengths(family_names) if complete_sizes else None
+
+                def group_members(members):
+                    indices = np.asarray(members, dtype=np.intp)
+                    lengths = None if complete_sizes else relative_lengths(family_names[indices])
+                    return indices, lengths
+
+                member_cache = [group_members(members) for members in groups_new_idx]
 
                 for j in sub_collapsed_contigs_idx_new:
                     j_name = idx_to_vertices[contigs_idx[j]]
                     if j_name in self.fixed_assignments:
                         continue
+                    copy_number = sub_collapsed_contigs_cn_dict[j]
+                    if np.isfinite(copy_number) and round(copy_number) <= copy_inventory[j_name]:
+                        continue
+                    interactions = sub_A[j:j + 1]
+                    if hasattr(interactions, "toarray"):
+                        interactions = interactions.toarray()
+                    row = np.asarray(interactions).ravel()
+                    if complete_sizes:
+                        row = row / family_lengths
                     group_scores = []
-                    for i in range(len(groups_new_idx)):
-                        if len(groups_new_idx[i]) > 0:
-                            interactions = sub_A[j, groups_new_idx[i]]
-                            if hasattr(interactions, "toarray"):
-                                interactions = interactions.toarray()
-                            elif hasattr(interactions, "A"): 
-                                interactions = interactions.A
-                            interactions = np.asarray(interactions).flatten()
-            
-                            target_contigs = [idx_to_vertices[contigs_idx[idx]] for idx in groups_new_idx[i]]
-                            lengths = self.contigsizes.reindex(target_contigs).values.flatten()
-                            lengths[np.isnan(lengths) | (lengths == 0)] = median_len
-                            rel_lengths = lengths / median_len
-                            
-                            norm_interactions = interactions / rel_lengths
-                            
-                            score = norm_interactions.mean()
-                        else:
-                            score = 0
-                     
-                        group_scores.append(score)
+                    for i, members in enumerate(groups_new_idx):
+                        indices, lengths = member_cache[i]
+                        # Both placement paths only append. Refresh on the next score
+                        # so it sees the new member in exactly the original order.
+                        if indices.size != len(members):
+                            indices, lengths = member_cache[i] = group_members(members)
+                        values = row[indices]
+                        if lengths is not None:
+                            values = values / lengths
+                        group_scores.append(values.mean() if indices.size else 0)
 
                     group_scores = np.array(group_scores)
 
@@ -2998,7 +3132,7 @@ class CollapsedRescue:
                     if primary_score <= 0.01:
                         continue
 
-                    cn = int(round(sub_collapsed_contigs_cn_dict[j]))
+                    cn = int(round(copy_number))
                     remaining_copies = cn - copy_inventory[j_name]
                     if remaining_copies <= 0:
                         continue

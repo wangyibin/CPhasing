@@ -1,6 +1,10 @@
 #!/usr/bin/env python
 
 import logging
+import shlex
+import subprocess
+
+import click
 import importlib
 import os
 import os.path as op
@@ -41,7 +45,7 @@ from scipy.sparse import triu, coo_matrix, csr_matrix
 from .agp import import_agp
 from .paf import paf_identity
 from ._threads import configure_polars_threads
-from .utilities import to_humanized, to_humanized2, chrom_ticks_convert
+from .utilities import to_humanized, to_humanized2, chrom_ticks_convert, rust_binary_candidate
 
 # from line_profiler import profile 
 
@@ -1594,6 +1598,44 @@ def _aggregate_matrix_chunks(temp_path, nbins):
         return query.collect()
 
 
+def _adjust_matrix_with_rust(cool, agp, output, factor, threads, auto_copy):
+    """Return False if this binary or Cooler layout needs the Python backend."""
+    if (cool.root != "/" or cool.info.get("storage-mode") != "symmetric-upper"
+            or not isinstance(agp, (str, os.PathLike))
+            or Path(agp).suffix.lower() in {".gz", ".bz2", ".xz", ".zip", ".zst", ".tar"}):
+        return False
+    binary = rust_binary_candidate()
+    if not binary:
+        return False
+    try:
+        help_result = subprocess.run([binary, "chromcool", "--help"], capture_output=True,
+                                     text=True, timeout=10)
+    except FileNotFoundError:
+        if not os.environ.get("CPHASING_RS"):
+            return False
+        raise click.ClickException(f"Cannot find cphasing-rs at {binary}")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise click.ClickException(f"Cannot probe {binary}: {error}") from error
+    if (help_result.returncode or "--coarsen-factor" not in help_result.stdout
+            or "--no-auto-copy" not in help_result.stdout):
+        logger.info("Installed cphasing-rs lacks chromcool; using Python.")
+        return False
+    command = [binary, "chromcool", str(cool.filename), "--agp", str(agp),
+               "--coarsen-factor", str(factor), "--threads", str(threads),
+               "--auto-copy" if auto_copy else "--no-auto-copy", "-o", str(output)]
+    logger.info("Running %s", shlex.join(command))
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+    except OSError as error:
+        raise click.ClickException(f"Failed to run {binary}: {error}") from error
+    if result.returncode == 3:
+        logger.info("Using Python for this Cooler input: %s", result.stderr.strip())
+        return False
+    if result.returncode:
+        raise click.ClickException(f"cphasing-rs chromcool failed: {result.stderr.strip()}")
+    return True
+
+
 def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
                   coarsen_factor=1, auto_copy=True):
 
@@ -1603,16 +1645,6 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
     start_time = time.time()
     
     cool = cooler.Cooler(matrix)
-    agp_df, _ = import_agp(agp)
-    duplicated_contigs = agp_df['id'].duplicated(keep=False)
-    distribute_copies = auto_copy and duplicated_contigs.any()
-    if distribute_copies:
-        copy_counts = agp_df.loc[duplicated_contigs, 'id'].value_counts()
-        logger.info(
-            "Detected %d repeated AGP components; distributing their contact "
-            "signal across copies.",
-            len(copy_counts),
-        )
     bin_size = int(cool.binsize)
 
     target_bin_size = bin_size * coarsen_factor
@@ -1629,6 +1661,21 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
         
         outprefix = agpprefix + "." + outprefix
 
+    output_cool = f'{outprefix}.chrom.cool'
+    if _adjust_matrix_with_rust(cool, agp, output_cool, coarsen_factor, threads, auto_copy):
+        logger.info("Wrote chromosome-level Cooler %s in %.2f s", output_cool, time.time() - start_time)
+        return output_cool
+
+    agp_df, _ = import_agp(agp)
+    duplicated_contigs = agp_df['id'].duplicated(keep=False)
+    distribute_copies = auto_copy and duplicated_contigs.any()
+    if distribute_copies:
+        copy_counts = agp_df.loc[duplicated_contigs, 'id'].value_counts()
+        logger.info(
+            "Detected %d repeated AGP components; distributing their contact "
+            "signal across copies.",
+            len(copy_counts),
+        )
     logger.info(f"Generating bin mapping (Contig -> Chromosome) with coarsen factor {coarsen_factor}...")
     
     map_array, new_bins_df = build_bin_mapping(cool, agp_df, bin_size, coarsen_factor=coarsen_factor)
@@ -1648,6 +1695,7 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
 
     pixel_selector = cool.pixels()
 
+    Path(output_cool).parent.mkdir(parents=True, exist_ok=True)
     temp_dir = tempfile.TemporaryDirectory(
         dir=op.dirname(op.abspath(outprefix)) if outprefix else None, prefix="plot_tmp_"
     )
@@ -1698,7 +1746,6 @@ def adjust_matrix(matrix, agp, outprefix=None, chromSize=None, threads=4,
 
     temp_dir.cleanup()
     
-    output_cool = f'{outprefix}.chrom.cool'
     logger.info(f"Writing to cooler file `{output_cool}`")
     
     b1 = agg_df['bin1_id'].to_numpy()

@@ -29,7 +29,7 @@ import pandas as pd
 
 from .core import ClusterTable, CountRE
 from .gfa import EndContact, Gfa, SegmentEnd
-from .utilities import xopen
+from .utilities import rust_binary_candidate as _rust_binary_candidate, xopen
 
 
 logger = logging.getLogger(__name__)
@@ -174,16 +174,8 @@ def _system_sort(source, output, directory, keys, memory_limit):
 
 
 _RUST_GFA_CONTRACT_SUPPORT = {}
+_RUST_GFA_GROUPED_CONTACTS = set()
 _RUST_GFA_AGGREGATE_SUPPORT = {}
-
-
-def _rust_binary_candidate():
-    bundled = Path(__file__).resolve().parent.parent / "bin" / "cphasing-rs"
-    return (
-        os.environ.get("CPHASING_RS")
-        or (str(bundled) if bundled.is_file() else None)
-        or shutil.which("cphasing-rs")
-    )
 
 
 def _rust_gfa_contract_executable():
@@ -203,6 +195,8 @@ def _rust_gfa_contract_executable():
             _RUST_GFA_CONTRACT_SUPPORT[executable] = False
         else:
             help_text = probe.stdout + probe.stderr
+            if probe.returncode == 0 and "--contacts-output-dir" in help_text:
+                _RUST_GFA_GROUPED_CONTACTS.add(executable)
             _RUST_GFA_CONTRACT_SUPPORT[executable] = (
                 probe.returncode == 0
                 and "--contacts-output" in help_text
@@ -314,6 +308,7 @@ class GfaScaffoldingPreprocessor:
                 self.segment_groups[segment].add(group)
         self.redundant_segments = set()
         self.prepared_clusters = OrderedDict()
+        self._grouped_contacts_dirs = []
 
     def _redundant_segments(self):
         if self.redundant_percent is None:
@@ -896,11 +891,11 @@ class GfaScaffoldingPreprocessor:
                 )
 
     def _write_contacts_and_clm_with_rust(
-        self, contacts_path, clm_path, cluster_path
+        self, contacts_path, clm_path, cluster_path, group_contacts=False
     ):
         executable = _rust_gfa_contract_executable()
         if executable is None:
-            return False, clm_path
+            return False, contacts_path, clm_path
         mapping_path = self.output_dir / "blocks.remap.tsv"
         self._write_rust_remap_table(mapping_path)
         command = [
@@ -911,8 +906,6 @@ class GfaScaffoldingPreprocessor:
             str(mapping_path),
             "--contacts",
             self.split_contacts,
-            "--contacts-output",
-            str(contacts_path),
             "--tmp-dir",
             str(self.output_dir),
             "--sort-buffer",
@@ -920,6 +913,9 @@ class GfaScaffoldingPreprocessor:
             "--threads",
             str(self.threads),
         ]
+        grouped = group_contacts and executable in _RUST_GFA_GROUPED_CONTACTS
+        if clm_path or grouped:
+            command.extend(("--clusters", str(cluster_path)))
         if clm_path:
             split_clm_dir = self.output_dir / "blocks.clmb"
             if split_clm_dir.exists():
@@ -931,12 +927,15 @@ class GfaScaffoldingPreprocessor:
                 (
                     "--clm",
                     self.clm,
-                    "--clusters",
-                    str(cluster_path),
                     "--clm-output-dir",
                     str(split_clm_dir),
                 )
             )
+        if grouped:
+            contacts_path = Path(tempfile.mkdtemp(prefix="blocks.contacts.", dir=self.output_dir))
+            command.extend(("--contacts-output-dir", str(contacts_path)))
+        else:
+            command.extend(("--contacts-output", str(contacts_path)))
         started = perf_counter()
         try:
             result = subprocess.run(
@@ -945,6 +944,13 @@ class GfaScaffoldingPreprocessor:
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            if result.returncode != 0:
+                detail = result.stderr.strip() or "unknown error"
+                raise RuntimeError(f"cphasing-rs gfa contract-inputs failed: {detail}")
+        except BaseException:
+            if grouped:
+                shutil.rmtree(contacts_path)
+            raise
         finally:
             logger.debug(
                 "%s contract-inputs: %.3f s",
@@ -955,10 +961,9 @@ class GfaScaffoldingPreprocessor:
         for line in result.stderr.splitlines():
             if TIMING_LOG_PREFIX in line:
                 logger.debug(line[line.index(TIMING_LOG_PREFIX) :])
-        if result.returncode != 0:
-            detail = result.stderr.strip() or "unknown error"
-            raise RuntimeError(f"cphasing-rs gfa contract-inputs failed: {detail}")
-        return True, split_clm_dir if clm_path else None
+        if grouped:
+            self._grouped_contacts_dirs.append(contacts_path)
+        return True, contacts_path, split_clm_dir if clm_path else None
 
     def _write_block_map(self, path, audit, matching):
         with open(path, "w") as stream:
@@ -974,7 +979,7 @@ class GfaScaffoldingPreprocessor:
             self.output_dir / "gfa_link_selection.tsv", sep="\t", index=False
         )
 
-    def prepare(self):
+    def prepare(self, *, group_contacts=False):
         self.output_dir.mkdir(parents=True, exist_ok=True)
         matching, audit = self._select_units()
         cluster_path = self.output_dir / "blocks.clusters.txt"
@@ -984,8 +989,8 @@ class GfaScaffoldingPreprocessor:
         block_map_path = self.output_dir / "blocks.map.tsv"
         self._write_clusters(cluster_path)
         self._write_count_re(count_re_path)
-        used_rust, prepared_clm = self._write_contacts_and_clm_with_rust(
-            contacts_path, clm_path, cluster_path
+        used_rust, contacts_path, prepared_clm = self._write_contacts_and_clm_with_rust(
+            contacts_path, clm_path, cluster_path, group_contacts=group_contacts
         )
         if not used_rust:
             self._write_contacts(contacts_path)
@@ -1060,6 +1065,9 @@ class GfaScaffoldingPreprocessor:
             path = self.output_dir / filename
             if path.is_file():
                 path.unlink()
+        for directory in self._grouped_contacts_dirs:
+            shutil.rmtree(directory, ignore_errors=True)
+        self._grouped_contacts_dirs.clear()
         for dirname in ("blocks.clmb", "blocks.clm"):
             split_clm_dir = self.output_dir / dirname
             if split_clm_dir.is_dir():

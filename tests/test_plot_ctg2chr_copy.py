@@ -106,3 +106,43 @@ def test_adjust_matrix_can_disable_agp_copy_distribution(tmp_path):
     _assert_default_compression(output)
 
     assert pixels["count"].sum() == 72
+
+
+def test_native_conversion_error_does_not_retry_in_python(tmp_path, monkeypatch):
+    import click
+    from cphasing import plot as plot_module
+
+    matrix = tmp_path / "source.cool"
+    _write_contig_cool(matrix)
+    binary = tmp_path / "cphasing-rs"
+    binary.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$2\" = --help ]; then echo '--coarsen-factor --no-auto-copy'; exit 0; fi\n"
+        "echo 'cannot write output' >&2\nexit 1\n"
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("CPHASING_RS", str(binary))
+    with pytest.raises(click.ClickException, match="cannot write output"):
+        plot_module.adjust_matrix(str(matrix), str(tmp_path / "layout.agp"),
+                                  outprefix=tmp_path / "result")
+    assert not (tmp_path / "result.chrom.cool").exists()
+
+
+def test_unsupported_native_layout_falls_back_without_changing_copy_mode(tmp_path, monkeypatch):
+    matrix = tmp_path / "source.cool"
+    _write_contig_cool(matrix)
+    agp = tmp_path / "copies.agp"
+    agp.write_text("chrA1\t1\t20\t1\tW\tutgA\t1\t20\t+\n"
+                   "chrA2\t1\t20\t1\tW\tutgA\t1\t20\t-\n"
+                   "chrB\t1\t10\t1\tW\tutgB\t1\t10\t+\n")
+    binary = tmp_path / "cphasing-rs"
+    binary.write_text("#!/bin/sh\nif [ \"$2\" = --help ]; then "
+                      "echo '--coarsen-factor --no-auto-copy'; exit 0; fi\n"
+                      "echo 'unsupported pixel layout' >&2\nexit 3\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("CPHASING_RS", str(binary))
+    output = adjust_matrix(str(matrix), str(agp), outprefix=tmp_path / "nested" / "full",
+                           threads=1, auto_copy=False)
+    result = cooler.Cooler(output)
+    # Source counts 7 (two placements at both ends) and 11 (two at one end).
+    assert result.info["sum"] == 7 * 4 + 11 * 2

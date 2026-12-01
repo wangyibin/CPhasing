@@ -158,7 +158,10 @@ tests/
 !/tests/test_reassignment_windows.py
 !/tests/test_rescue_memory_evidence.py
 !/tests/test_allelic_split.py
+!/tests/test_haplotype_align.py
 !/tests/test_hyperpartition_conflicts.py
+!/tests/test_first_round_review.py
+!/tests/test_trimmed_contig_sizes.py
 !/tests/test_release_packaging.py
 !/tests/test_gfa_reassemble_evidence.py
 !/tests/test_matrix_aggregation.py
@@ -167,6 +170,8 @@ tests/
 !/tests/test_pqs_to_cool.py
 !/tests/test_cooler_io.py
 !/tests/test_pairs2cool_parallel.py
+!/tests/test_pairs2cool_native.py
+!/tests/pqs_fixtures.py
 !/tests/test_pipeline_contact_threads.py
 !/tests/test_plot_ctg2chr_copy.py
 !/tests/test_plot_export.py

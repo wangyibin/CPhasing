@@ -506,6 +506,20 @@ class EvidenceReassemblyTests(unittest.TestCase):
         return _GfaReassembly(self.graph, self.contacts, False, None, False, False,
                               5, 1.2, 20, 5000000, 10000, False, 100, None, False)
 
+    def test_native_query_failure_replays_python_without_partial_counts(self):
+        self.simple()
+        engine = self.contact_engine()
+        keys = set(engine.links)
+        self.contacts.write_text("A_1\tX_0\t2\n")
+        with patch("cphasing.gfa.rust_binary_candidate", return_value="old-cphasing-rs"), \
+             patch("cphasing.gfa.subprocess.run") as run:
+            run.return_value.returncode = 3
+            run.return_value.stdout = b"partial"
+            run.return_value.stderr = b""
+            engine.load_contacts(keys)
+            run.assert_called_once()
+        self.assertEqual(dict(engine.counts), {engine.key(("A", "+"), ("X", "+")): 2.0})
+
     def test_polars_contacts_preserve_order_reverse_pairs_and_non_graph_pairs(self):
         self.setup_case(dict(A=100, B=100, C=100), [("A", "+", "B", "+", "10M")],
                         [("chr", [("A", "+"), ("B", "+"), ("C", "+")])])
@@ -527,7 +541,7 @@ class EvidenceReassemblyTests(unittest.TestCase):
 
         engine = self.contact_engine()
         with patch("cphasing.gfa.open_compressed", return_value=SmallReads(text)):
-            engine.load_contacts(set(engine.links))
+            engine._load_contacts_python(set(engine.links))
         self.assertEqual(engine.counts[engine.key(("A", "+"), ("X", "+"))], 1e16)
         self.assertEqual(engine.counts[engine.key(("X", "+"), ("B", "+"))], 20)
 
@@ -577,7 +591,7 @@ class EvidenceReassemblyTests(unittest.TestCase):
         engine = self.contact_engine()
         with patch("cphasing.gfa.open_compressed", return_value=SmallReads(text)):
             with self.assertRaisesRegex(ValueError, "Invalid split-contact line 4:"):
-                engine.load_contacts(set(engine.links))
+                engine._load_contacts_python(set(engine.links))
 
     def test_polars_unicode_underscore_labels_and_gzip(self):
         self.setup_case({"甲_1": 100, "B_0": 100}, [("甲_1", "+", "B_0", "+", "10M")],

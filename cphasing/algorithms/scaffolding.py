@@ -328,14 +328,16 @@ class HaplotypeAlign:
         return total_w, reverse_flag
 
     def run(self):
-        logger.info("Adjust the tours to parallel among different haplotypes.")
-
         args = [
             (tours[0], tours[i], self.allele_data, self.workdir)
             for hap, tours in self.hap_tour_db.items()
             for i in range(1, len(tours))
         ]
+        if not args:
+            logger.info("Skipping haplotype alignment because no chromosome has multiple tours.")
+            return
 
+        logger.info("Adjust the tours to parallel among different haplotypes.")
         total_machine_cpu = cpu_count()
 
         # try:

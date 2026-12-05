@@ -175,6 +175,7 @@ class HyperPartition:
                     allelic_split_threshold=0.30,
                     allelic_split_max_contigs=1000,
                     collapsed_edge_factor=0.5, copy_numbers=None, contact_only_first_round=False,
+                    second_round_blacklist=None,
                     ):
         
         if not 0 < collapsed_edge_factor <= 1:
@@ -182,6 +183,7 @@ class HyperPartition:
         self.collapsed_edge_factor = collapsed_edge_factor
         self.copy_numbers = copy_numbers or {}
         self.contact_only_first_round = contact_only_first_round
+        self.second_round_blacklist = set(second_round_blacklist) if second_round_blacklist else None
         self.edges = edges
         self.allelic_split_audit = allelic_split_audit
         self.allelic_split_threshold = allelic_split_threshold
@@ -404,7 +406,7 @@ class HyperPartition:
             min_weight=self.min_weight,
         )
 
-    def filter_hypergraph(self, remove_contigs=set()):
+    def filter_hypergraph(self, remove_contigs=None):
         """
         remove too short contigs and according the whitelist or blacklist 
         to remove contigs
@@ -413,7 +415,7 @@ class HyperPartition:
         short_contigs = self.contigsizes[self.contigsizes < self.min_length]
         short_contigs = short_contigs.dropna().index.tolist()
 
-        remove_contigs.update(set(short_contigs))
+        remove_contigs = set(short_contigs).union(remove_contigs or ())
 
         if self.whitelist:
             if not self.split:
@@ -1320,6 +1322,67 @@ class HyperPartition:
         return self.K  
 
     @staticmethod
+    def _filter_detached_islands(groups, raw_A, sub_size_db, sub_prune_pair_df, allelic_similarity):
+        """Drop tiny disconnected contaminant islands with zero allelic links to siblings."""
+        if len(groups) < 2 or sub_prune_pair_df is None or sub_prune_pair_df.empty:
+            return groups
+
+        allelic_df = sub_prune_pair_df[
+            (sub_prune_pair_df['type'] == 0) &
+            (sub_prune_pair_df['similarity'] >= allelic_similarity)
+        ]
+        if allelic_df.empty:
+            return groups
+
+        node_to_group = {}
+        for g_idx, g_nodes in enumerate(groups):
+            for node in g_nodes:
+                node_to_group[int(node)] = g_idx
+
+        n_groups = len(groups)
+        allelic_cross = [0] * n_groups
+        for c1, c2 in zip(allelic_df['contig1'].values, allelic_df['contig2'].values):
+            g1 = node_to_group.get(int(c1))
+            g2 = node_to_group.get(int(c2))
+            if g1 is not None and g2 is not None and g1 != g2:
+                allelic_cross[g1] += 1
+                allelic_cross[g2] += 1
+
+        if not any(allelic_cross):
+            return groups
+
+        g_len = [sum(sub_size_db.get(item, 0) for item in g_nodes) for g_nodes in groups]
+        max_len = max(g_len) if g_len else 0
+        if max_len <= 0:
+            return groups
+
+        A_csr = raw_A.tocsr() if not isinstance(raw_A, csr_matrix) else raw_A
+        contact_cross = [0.0] * n_groups
+        all_nodes = sorted(node_to_group.keys())
+        for g_idx, g_nodes in enumerate(groups):
+            g_list = [int(n) for n in g_nodes]
+            other_list = [n for n in all_nodes if node_to_group[n] != g_idx]
+            if g_list and other_list:
+                contact_cross[g_idx] = float(A_csr[g_list, :][:, other_list].sum())
+
+        ref_cross = [contact_cross[i] for i in range(n_groups) if allelic_cross[i] > 0]
+        if not ref_cross:
+            return groups
+        median_ref_cross = float(np.median(ref_cross))
+        if median_ref_cross <= 0:
+            return groups
+
+        kept = [
+            g_nodes for i, g_nodes in enumerate(groups)
+            if not (
+                allelic_cross[i] == 0
+                and g_len[i] < 0.15 * max_len
+                and contact_cross[i] < 0.05 * median_ref_cross
+            )
+        ]
+        return kept if kept else groups
+
+    @staticmethod
     def _incremental_partition(
                                 # raw_K, raw_A, raw_idx_to_vertices, 
                                 K, 
@@ -1415,16 +1478,32 @@ class HyperPartition:
             sub_collapsed_contigs_df[0] = sub_collapsed_contigs_df[0].map(sub_vertives_idx.get)
        
         if alleletable:
-            ## extract sub alleletable
+            ## extract sub alleletable and preserve matching header minimizer counts
+            sub_vertex_set = set(sub_vertices)
+            header_lines = []
+            if Path(alleletable).is_file():
+                with open(alleletable, 'r') as _at_handle:
+                    for _line in _at_handle:
+                        if not _line.startswith('#'):
+                            continue
+                        _parts = _line[1:].strip().split()
+                        if _parts and _parts[0] in sub_vertex_set:
+                            header_lines.append(_line)
+
             at = AlleleTable(alleletable, fmt="allele2", sort=False)
             at_df = at.data
             at_df = at_df[
-                at_df[1].isin(sub_vertices) &
-                at_df[2].isin(sub_vertices)
+                at_df[1].isin(sub_vertex_set) &
+                at_df[2].isin(sub_vertex_set)
             ]
             at.data = at_df
             sub_alleletable = str(f"{output_dir}/kprune_workdir/{num}.alleletable")
             at.save(sub_alleletable, index=False)
+            if header_lines and Path(sub_alleletable).is_file():
+                _body = Path(sub_alleletable).read_text()
+                with open(sub_alleletable, 'w') as _sub_out:
+                    _sub_out.writelines(header_lines)
+                    _sub_out.write(_body)
 
             sub_output_contacts = f"{output_dir}/kprune_workdir/{num}.hypergraph.expansion.contacts"
             _sub_A = HyperGraph.clique_expansion_init(sub_H, 
@@ -1512,6 +1591,10 @@ class HyperPartition:
                                     lambda x: sub_vertices_new_idx_sizes.reindex(x).sum().values[0] \
                                         >= min_scaffold_length, new_K)
                     )
+            if k > 1:
+                new_K = HyperPartition._filter_detached_islands(
+                    new_K, sub_A, sub_size_db, sub_prune_pair_df, allelic_similarity
+                )
             result_K_length = len(new_K)
             auto_round = 2
 
@@ -1540,6 +1623,10 @@ class HyperPartition:
                     )
                 
                     new_K = list(map(list, new_K))
+                    if k > 1:
+                        new_K = HyperPartition._filter_detached_islands(
+                            new_K, sub_A, sub_size_db, sub_prune_pair_df, allelic_similarity
+                        )
                     tmp_resolution += 0.2  
                     
                     result_K_length = len(new_K)
@@ -1573,6 +1660,10 @@ class HyperPartition:
                                         >= min_scaffold_length, new_K)
                     )
                     new_K = list(map(list, new_K))
+                    if k > 1:
+                        new_K = HyperPartition._filter_detached_islands(
+                            new_K, sub_A, sub_size_db, sub_prune_pair_df, allelic_similarity
+                        )
                     if len(new_K) < k:
                         new_K = old_K
                         break
@@ -1613,6 +1704,10 @@ class HyperPartition:
         new_K = list(map(list, filter(
                         lambda x: sum(sub_size_db.get(item, 0) for item in x) >= min_scaffold_length, 
                         new_K)))
+        if k > 1:
+            new_K = HyperPartition._filter_detached_islands(
+                new_K, sub_A, sub_size_db, sub_prune_pair_df, allelic_similarity
+            )
         # filtered_K = list(filter(
         #                         lambda x: sub_vertices_new_idx_sizes.reindex(x).sum().values[0] \
         #                             < min_scaffold_length, new_K)
@@ -1794,7 +1889,7 @@ class HyperPartition:
                 ]
         if first_cluster:
             args.append("-fc")
-            args.append("first.clusters.txt")
+            args.append(str(first_cluster) if isinstance(first_cluster, (str, Path)) else "first.clusters.txt")
 
         if split:
             args.append("--split")
@@ -2232,23 +2327,25 @@ class HyperPartition:
 
         logger.info("Starting second round hyperpartition ...")
 
-        # raw_A = HyperGraph.clique_expansion_init(self.H, P_allelic_idx=self.P_allelic_idx, allelic_factor=0)
-        # raw_K = self.K.copy()
-        # raw_vertices = self.vertices.copy()
-        # raw_idx_to_vertices = self.idx_to_vertices
-        if self.HG.edges.mapq.size and (self.min_quality2 > self.min_quality1) and mapq_filter:
-            
-            idx_to_vertices = self.idx_to_vertices
+        deferred = set()
+        if self.second_round_blacklist:
+            for vertex in self.vertices:
+                base_name = parse_split_contigs(vertex)[0] if self.split else vertex
+                if base_name in self.second_round_blacklist:
+                    deferred.add(vertex)
 
-            tmp_K = list(map(lambda y: list(
-                            map(lambda x: idx_to_vertices[x], y)), 
-                            self.K))
-            
-            self.HG = HyperGraph(self.edges, min_quality=self.min_quality2)
+        rebuild_for_mapq = bool(self.HG.edges.mapq.size and (self.min_quality2 > self.min_quality1) and mapq_filter)
+        if rebuild_for_mapq or deferred:
+            idx_to_vertices = self.idx_to_vertices
+            first_groups = [[idx_to_vertices[x] for x in group] for group in self.K]
+            excluded = deferred.union(set(self.contigs).difference(self.vertices))
+            round2_min_q = self.min_quality2 if rebuild_for_mapq else self.HG.min_quality
+            round2_mapq_filter = True if rebuild_for_mapq else getattr(self.HG, "mapq_filter", False)
+            self.HG = HyperGraph(self.edges, min_quality=round2_min_q, mapq_filter=round2_mapq_filter)
 
             del self.edges
             gc.collect()
-            self.filter_hypergraph()
+            self.filter_hypergraph(excluded)
             self.H, self.vertices = self.get_hypergraph()
 
             raw_A = HyperGraph.clique_expansion_init(self.H, min_weight=self.min_weight, use_high_order=False)
@@ -2259,23 +2356,27 @@ class HyperPartition:
 
             vertices_idx_sizes = pd.DataFrame(self.vertices_idx_sizes, index=['length']).T
             vertices_idx = self.vertices_idx
-        
-            tmp_K = list(map(lambda x: list(
-                            filter(lambda y: y not in self.HG.remove_contigs, x)), tmp_K))
-           
-            tmp_K = list(map(lambda x: list(
-                            filter(lambda y: y in vertices_idx, x )), tmp_K))
-            self.K = list(map(lambda x: list(map(lambda y: vertices_idx[y], x)), tmp_K))
+            self.K = [
+                [vertices_idx[name] for name in group if name in vertices_idx]
+                for group in first_groups
+            ]
+            if deferred:
+                logger.info("Excluded %d contig vertices from the second round.", len(deferred))
+                if not any(self.K):
+                    raise ValueError(
+                        "No first-round family has a contig left for second-round partitioning. "
+                        "Check the collapsed-contig list or use --no-defer-collapsed in pipeline."
+                    )
+        else:
+            if hasattr(self, "edges"):
+                del self.edges
+            gc.collect()
 
         if self.prunetable:
             self.P_allelic_idx, self.P_weak_idx, self.prune_pair_df = self.get_prune_pairs()
             prune_pair_df = self.prune_pair_df.reset_index().set_index(['contig1', 'contig2'])
 
         elif self.alleletable:
-            # is_run = False if isinstance(first_cluster, ClusterTable) else True
-            # is_run = True
-            # self.kprune(self.alleletable, first_cluster_file, contacts=self.contacts, is_run=is_run)
-            # prune_pair_df = self.prune_pair_df.reset_index().set_index(['contig1', 'contig2'])
             prune_pair_df = None
         else:
             prune_pair_df = None
@@ -2290,6 +2391,9 @@ class HyperPartition:
         idx_to_vertices = self.idx_to_vertices
   
         if self.fasta is not None and self.alleletable is None and self.prunetable is None:
+            if deferred or (first_cluster and self.blacklist):
+                first_cluster_file = "second.backbone.clusters.txt"
+                self.to_cluster(first_cluster_file, merge=False)
             if k[1] is not None and k[1] != 0:
                 c = k[1] * 4
             else:
@@ -2364,15 +2468,18 @@ class HyperPartition:
                     results = Parallel(n_jobs=n_jobs)(
                                 delayed(HyperPartition._incremental_partition)(*a) for a in args)
                 
-                results = list(filter(lambda x: x[2] is not None, results))
+                # Keep a slot for families with no surviving subgroup, so later
+                # families retain their first-round chromosome number.
+                results = [(assignment, groups if groups is not None else [])
+                           for _, assignment, groups in results]
 
             for target_logger in ["cphasing.core", "cphasing.utilities"]:
                 logging.getLogger(target_logger).setLevel(logging.INFO)
 
         if results:
-            _, self.cluster_assignments, results = zip(*results)
+            self.cluster_assignments, results = zip(*results)
         else:
-            _, self.cluster_assignments, results = [], [], []
+            self.cluster_assignments, results = [], []
 
         # Worker-local prune tables are not installed on the parent. Retain
         # their source-level evidence for the final, post-merge output check.
@@ -2417,6 +2524,12 @@ class HyperPartition:
         
         if self.exclude_group_to_second:
             self.K.extend(self.exclude_groups)
+
+        if deferred and not self.K:
+            raise ValueError(
+                "No haplotype groups survived second-round filtering. "
+                "Check the collapsed-contig list and clustering thresholds."
+            )
 
         reclustered_count = 1 if self.is_recluster_by_linkage else 0
         iter_count = 0

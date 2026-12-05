@@ -1389,7 +1389,21 @@ def read_evidence(names, allele_path, prune_path):
             if kind == 0 and similarity >= .95 and original(a) != original(b):
                 trusted.add(pair(a, b))
     for line_number, line in enumerate(Path(allele_path).open(), 1):
-        if not line.strip() or line.startswith('#'):
+        if not line.strip():
+            continue
+        if line.startswith('#'):
+            fields = line[1:].split()
+            if len(fields) >= 3 and fields[0] in nodes:
+                try:
+                    _ = int(fields[1])
+                    count = int(fields[2])
+                except ValueError:
+                    continue
+                if count >= 0:
+                    node = fields[0]
+                    if node in counts and counts[node] != count:
+                        raise ValueError(f"Inconsistent minimizer denominator for {node}")
+                    counts[node] = count
             continue
         fields = line.split()
         try:

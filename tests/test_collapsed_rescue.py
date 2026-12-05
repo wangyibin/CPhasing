@@ -209,12 +209,106 @@ def test_copy_scoring_updates_membership_after_placement(
     rescue.filter_hypergraph()
     rescue.rescue()
 
-    # "second" has no contact to the original group 2. Its placement depends on "first".
-    assert ("[Fallback] Rescued first" in caplog.text) == conflict
-    assert clusters.data == {
-        "Chr1g1": ["first", "second", "filled"], "Chr1g2": ["target", "mate", "first", "second"],
-        "Chr1g3": ["other", "missing"], "Chr1g4": ["unlinked"],
-    }
+    # Strict strong-conflict blocking: full-length 1.0 similarity allelic
+    # conflicts must not be forcibly placed into Chr1g2/Chr1g3.
+    assert "[Fallback] Rescued first" not in caplog.text
+    if conflict:
+        assert "Skipped 1 copy placement(s) for first due to strong allelic conflict" in caplog.text
+        assert clusters.data == {
+            "Chr1g1": ["first", "second", "filled"], "Chr1g2": ["target", "mate"],
+            "Chr1g3": ["other", "missing"], "Chr1g4": ["unlinked"],
+        }
+    else:
+        assert clusters.data == {
+            "Chr1g1": ["first", "second", "filled"], "Chr1g2": ["target", "mate", "first", "second"],
+            "Chr1g3": ["other", "missing"], "Chr1g4": ["unlinked"],
+        }
+
+
+def test_rescue_blocks_small_collapsed_conflicting_with_large_backbone(tmp_path, monkeypatch):
+    """Regression: total_overlap_for_j accumulation must block small contig vs large backbone."""
+    monkeypatch.chdir(tmp_path)
+    sizes = {"small_c": 100, "big_backbone": 1000, "anchor2": 100}
+    ids = {name: i for i, name in enumerate(sizes)}
+    rows, cols = [], []
+    for a, b, count in [("small_c", "big_backbone", 20), ("small_c", "anchor2", 15)]:
+        for _ in range(count):
+            edge = len(cols) // 2
+            rows.extend((ids[a], ids[b]))
+            cols.extend((edge, edge))
+    edges = hypergraph_module.HyperEdges(
+        idx=ids, row=np.array(rows), col=np.array(cols), count=np.ones(len(rows), dtype=np.uint32),
+        contigsizes=sizes, mapq=[],
+    )
+    clusters = ClusterTable.from_dict({
+        "Chr1g1": ["big_backbone"], "Chr1g2": ["anchor2", "small_c"],
+    })
+    alleles = SimpleNamespace(data=pd.DataFrame({1: ["small_c"], 2: ["big_backbone"], "similarity": [0.99]}))
+    monkeypatch.setattr(CollapsedRescue, "_run_single_kprune_static", staticmethod(lambda *args: None))
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters, alleletable=alleles,
+        contigsizes=pd.DataFrame({"length": sizes}),
+        collapsed_contigs=pd.DataFrame({"depth": [20], "CN": [2]}, index=["small_c"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, disable_conflict_check=False, threads=1,
+    )
+    rescue.filter_hypergraph()
+    rescue.rescue()
+    assert clusters.data["Chr1g1"] == ["big_backbone"]
+    assert clusters.data["Chr1g2"] == ["anchor2", "small_c"]
+
+
+def test_prerescue_uses_first_family_prior_local_scoring_and_conflict_check(tmp_path, monkeypatch):
+    """Unplaced collapsed contigs use Round-1 prior + top-k local scoring and respect allelic conflicts."""
+    monkeypatch.chdir(tmp_path)
+    sizes = {"u_short": 10000}
+    for i in range(60):
+        sizes[f"f1_g1_{i}"] = 10000
+        sizes[f"f1_g2_{i}"] = 10000
+        sizes[f"f2_g1_{i}"] = 10000
+    sizes["f1_g1_0"] = 1000000  # large backbone contig in Chr1g1 conflicting with u_short
+    ids = {name: i for i, name in enumerate(sizes)}
+    rows, cols = [], []
+    # Give u_short strong local contact to one contig in Chr1g1 (conflicting) and Chr1g2 (clean),
+    # diluted below 0.01 under a 60-contig whole-group mean, plus noise contacts to Chr2g1.
+    for target, count in [("f1_g1_1", 5), ("f1_g2_0", 4), ("f2_g1_0", 1)]:
+        for _ in range(count):
+            edge = len(cols) // 2
+            rows.extend((ids["u_short"], ids[target]))
+            cols.extend((edge, edge))
+    # Keep all backbone contigs connected inside their own groups so min_contacts=1 keeps them.
+    for grp_prefix in ("f1_g1_", "f1_g2_", "f2_g1_"):
+        for i in range(1, 60):
+            edge = len(cols) // 2
+            rows.extend((ids[f"{grp_prefix}0"], ids[f"{grp_prefix}{i}"]))
+            cols.extend((edge, edge))
+    edges = hypergraph_module.HyperEdges(
+        idx=ids, row=np.array(rows), col=np.array(cols), count=np.ones(len(rows), dtype=np.uint32),
+        contigsizes=sizes, mapq=[],
+    )
+    clusters = ClusterTable.from_dict({
+        "Chr1g1": [f"f1_g1_{i}" for i in range(60)],
+        "Chr1g2": [f"f1_g2_{i}" for i in range(60)],
+        "Chr2g1": [f"f2_g1_{i}" for i in range(60)],
+        "Chr2g2": [],
+    })
+    first_clusters = ClusterTable.from_dict({
+        "Chr1": ["u_short"] + [f"f1_g1_{i}" for i in range(60)] + [f"f1_g2_{i}" for i in range(60)],
+        "Chr2": [f"f2_g1_{i}" for i in range(60)],
+    })
+    alleles = SimpleNamespace(data=pd.DataFrame({1: ["u_short"], 2: ["f1_g1_0"], "similarity": [0.99]}))
+    monkeypatch.setattr(CollapsedRescue, "_run_single_kprune_static", staticmethod(lambda *args: None))
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters, alleletable=alleles,
+        contigsizes=pd.DataFrame({"length": sizes}),
+        collapsed_contigs=pd.DataFrame({"depth": [20], "CN": [1]}, index=["u_short"]),
+        min_contacts=1, min_cis_weight=0, min_weight=2.0, disable_conflict_check=False,
+        threads=1, first_clusters=first_clusters,
+    )
+    rescue.filter_hypergraph()
+    rescue.rescue()
+    # Chr1g1 is skipped due to allelic conflict with f1_g1_0; u_short lands cleanly in Chr1g2.
+    assert "u_short" not in clusters.data["Chr1g1"]
+    assert "u_short" in clusters.data["Chr1g2"]
 
 
 @pytest.mark.parametrize("scipy_only", [False, True])
@@ -730,3 +824,67 @@ def test_joint_finalizer_runs_before_cluster_and_duplicate_export(tmp_path, monk
     assert clusters.data["Chr1g2"] == ["b"] and clusters.data["Chr1g3"] == ["collapsed"]
     assert ClusterTable("collapsed.rescue.clusters.txt").data == clusters.data
     assert (tmp_path / "collapsed.rescue.contigs.list").read_text().splitlines() == ["collapsed\tcollapsed_d2"]
+
+
+def test_rescue_allows_low_coverage_repeat_blocks_true_and_tiled_conflicts(tmp_path, monkeypatch):
+    """Real minimizer coverage (mzShared/mz) distinguishes small local repeats from >50% alleles."""
+    monkeypatch.chdir(tmp_path)
+    sizes = {
+        "rep_coll": 1000, "full_coll": 1000,
+        "a1": 1000, "b_rep": 5000, "b_full": 5000, "b_anchor": 1000,
+        "c_tile1": 1000, "c_tile2": 1000,
+    }
+    ids = {name: i for i, name in enumerate(sizes)}
+    rows, cols = [], []
+    # Keep all contigs linked inside Chr1g1..g3 and give both collapsed contigs contacts to Chr1g2/Chr1g3
+    for a, b, count in [
+        ("rep_coll", "a1", 25), ("rep_coll", "b_anchor", 30), ("rep_coll", "c_tile1", 5),
+        ("full_coll", "a1", 25), ("full_coll", "b_anchor", 30), ("full_coll", "c_tile1", 20),
+        ("b_rep", "b_anchor", 10), ("b_full", "b_anchor", 10), ("c_tile1", "c_tile2", 10),
+    ]:
+        for _ in range(count):
+            edge = len(cols) // 2
+            rows.extend((ids[a], ids[b]))
+            cols.extend((edge, edge))
+    edges = hypergraph_module.HyperEdges(
+        idx=ids, row=np.array(rows), col=np.array(cols), count=np.ones(len(rows), dtype=np.uint32),
+        contigsizes=sizes, mapq=[],
+    )
+    clusters = ClusterTable.from_dict({
+        "Chr1g1": ["a1", "rep_coll", "full_coll"],
+        "Chr1g2": ["b_rep", "b_full", "b_anchor"],
+        "Chr1g3": ["c_tile1", "c_tile2"],
+    })
+    # rep_coll vs b_rep: sim=0.96, but only 600/10000 = 6% minimizer coverage -> MUST NOT block!
+    # full_coll vs b_full: sim=0.96, 6000/10000 = 60% -> MUST block!
+    # full_coll vs c_tile1 & c_tile2: 35% + 25% = 60% tiled coverage -> MUST block!
+    # Also verify <5% noise hits across many contigs do not accumulate in _check_allelic_conflict.
+    alleles = SimpleNamespace(data=pd.DataFrame({
+        1: ["rep_coll", "full_coll", "full_coll", "full_coll"],
+        2: ["b_rep", "b_full", "c_tile1", "c_tile2"],
+        "mz1": [10000, 10000, 10000, 10000],
+        "mz2": [50000, 50000, 10000, 10000],
+        "mzShared": [600, 6000, 3500, 2500],
+        "similarity": [0.96, 0.96, 0.96, 0.96],
+    }))
+    monkeypatch.setattr(CollapsedRescue, "_run_single_kprune_static", staticmethod(lambda *args: None))
+    rescue = CollapsedRescue(
+        HG=hypergraph_module.HyperGraph(edges), clustertable=clusters, alleletable=alleles,
+        contigsizes=pd.DataFrame({"length": sizes}),
+        collapsed_contigs=pd.DataFrame({"depth": [20, 20], "CN": [2, 2]}, index=["rep_coll", "full_coll"]),
+        min_contacts=1, min_cis_weight=0, min_weight=.1, disable_conflict_check=False, threads=1,
+    )
+    rescue.filter_hypergraph()
+    rescue.rescue()
+
+    assert "rep_coll" in clusters.data["Chr1g2"]
+    assert "full_coll" not in clusters.data["Chr1g2"]
+    assert "full_coll" not in clusters.data["Chr1g3"]
+
+    tiny_alleles = {f"m{i}": (0.98, 0.03, 0.03) for i in range(25)}
+    has_conflict, cov_sum = CollapsedRescue._check_allelic_conflict(
+        1000, list(tiny_alleles.keys()), tiny_alleles, lambda _: 1000.0, 0.85
+    )
+    assert not has_conflict
+    assert cov_sum == 0.0
+

@@ -202,16 +202,18 @@ class HyperGraph:
 
         self.shape = (len(self.nodes), self.col.max() + 1)
         self.removed_count = 0
+        self.remove_contig_idx = np.empty(0, dtype=np.intp)
         logger.debug("Finished processing hypergraph data.")
 
     def remove_rows(self, contigs):
         """
         remove rows by contig list
         """     
-        contigs = [x for x in contigs if x not in self.edges.idx.values()]
-        contig_idx_list = [self.edges.idx.get(c) for c in contigs]
-        contig_idx_list = [i for i in contig_idx_list if i is not None]
-        contig_idx = np.asarray(contig_idx_list, dtype=int)
+        contig_idx = np.asarray(
+            [self.edges.idx[c] for c in contigs if c in self.edges.idx],
+            dtype=np.intp,
+        )
+        self.remove_contig_idx = np.union1d(self.remove_contig_idx, contig_idx)
 
 
         remove_idx = np.isin(self.row, contig_idx)
@@ -329,6 +331,8 @@ class HyperGraph:
             else:
                 contact_support = matrix.sum(axis=1).T.A1
             non_zero_contig_idx = contact_support >= min_contacts
+            if self.remove_contig_idx.size:
+                non_zero_contig_idx[self.remove_contig_idx] = False
             # 
             # D_e = matrix.sum(axis=0).A1  
             # term1 = matrix.dot(D_e)
@@ -351,8 +355,16 @@ class HyperGraph:
             matrix = matrix[:, non_zero_edges_idx]
             self.shape = matrix.shape 
 
+        elif self.remove_contig_idx.size:
+            keep = np.ones(len(self.nodes), dtype=bool)
+            keep[self.remove_contig_idx] = False
+            self.remove_contigs = self.nodes[~keep]
+            self.nodes = self.nodes[keep]
+            matrix = matrix[keep]
+            non_zero_edges_idx = matrix.sum(axis=0).A1 >= 2
+            matrix = matrix[:, non_zero_edges_idx]
+            self.shape = matrix.shape
         else:
-            self.remove_contig_idx = np.array([])
             self.remove_contigs = np.array([])
        
         logger.debug("Finished constructing hypergraph incidence matrix.")

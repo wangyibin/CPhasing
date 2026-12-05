@@ -198,7 +198,7 @@ PIPE_OPTION_GROUPS = [
         },
         {
             "name": "Options of collapsed rescue",
-            "options": ["--collapsed-rescue", "--collapsed-contigs", 
+            "options": ["--collapsed-rescue", "--defer-collapsed", "--collapsed-contigs", 
                         "--joint-rescue", "--joint-rescue-evidence", "--rescue-reassign",
                         "--disable-gfa-collapsed", "--disable-conflict-check", "--cn-offset"]
         },
@@ -1132,10 +1132,19 @@ def cli(verbose, quiet):
     "--collapsed-rescue",
     "collapsed_rescue",
     help="""
-    Rescue the collapsed contigs by contacts, the collapsed contigs will be identified by the input paf/porec table/pairs file, the porec/pairs should specifid the `-p/--pattern` of the restriction enzyme to normalize the contacts
+    Rescue collapsed contigs after partitioning. Combine with --no-defer-collapsed to keep
+    collapsed contigs in both rounds and still rescue missing copies.
     """,
     is_flag=True,
     default=False,
+)
+@click.option(
+    "--defer-collapsed/--no-defer-collapsed",
+    default=True,
+    show_default=True,
+    help="Include collapsed contigs in first-round chromosome grouping. Exclude them and "
+         "their split segments from second-round haplotype grouping, then rescue copies "
+         "using the full contact data.",
 )
 @click.option(
     "--collapsed-contigs",
@@ -1443,7 +1452,8 @@ def pipeline(fasta,
             outdir,
             threads,
             meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True,
-            refine_inversions=True, collapsed_edge_factor=0.5, contact_only_first_round=False):
+            refine_inversions=True, collapsed_edge_factor=0.5, contact_only_first_round=False,
+            defer_collapsed=True):
     """
     A pipeline of diploid or polyploid phasing and scaffolding (a: pipe).\n
     Also support for haploid scaffolding.
@@ -1691,6 +1701,7 @@ def pipeline(fasta,
             whitelist=whitelist,
             blacklist=blacklist,
             collapsed_rescue=collapsed_rescue,
+            defer_collapsed=defer_collapsed,
             collapsed_contigs=collapsed_contigs,
             collapsed_edge_factor=collapsed_edge_factor,
             joint_rescue=joint_rescue,
@@ -4531,6 +4542,14 @@ def hypergraph(contacts,
     type=click.Path(exists=True)
 )
 @click.option(
+    "--second-round-blacklist",
+    metavar="PATH",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Exclude contigs named in the first column and their split segments only from "
+         "the second partition round.",
+)
+@click.option(
     "-hcr-bed",
     "--hcr-bed",
     "hcr_bed",
@@ -4823,6 +4842,7 @@ def hyperpartition(hypergraph,
                     allelic_split_max_contigs=1000,
                     collapsed_edge_factor=0.5,
                     contact_only_first_round=False,
+                    second_round_blacklist=None,
                     ):
     """
     Separate contigs into groups based on hypergraph (a: hp).
@@ -4847,6 +4867,18 @@ def hyperpartition(hypergraph,
     )
     
     assert not all([porec, pairs]), "confilct parameters, only support one type data"
+    second_round_blacklist_set = None
+    if second_round_blacklist:
+        with open(second_round_blacklist) as _sbl:
+            second_round_blacklist_set = {
+                line.strip().split()[0] for line in _sbl if line.strip()
+            }
+        if collapsed_edge_factor != 1.0:
+            logger.info(
+                "Second-round CN edge downweighting is disabled (factor=1.0) because "
+                "collapsed contigs are excluded from second-round partitioning."
+            )
+            collapsed_edge_factor = 1.0
     # Read metadata only: never rewrite PQS or downweight rescue incidence.
     from .pqs import PQS
     copy_numbers = (PQS(path=hypergraph)._load_cn_info()
@@ -5229,6 +5261,7 @@ def hyperpartition(hypergraph,
                             collapsed_edge_factor=collapsed_edge_factor,
                             copy_numbers=copy_numbers,
                             contact_only_first_round=contact_only_first_round,
+                            second_round_blacklist=second_round_blacklist_set,
                             )
     
   
@@ -5553,6 +5586,13 @@ def from_depth(depth, cn_offset, main_peak):
     show_default=True
 )
 @click.option(
+    "--first-clusters",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Optional first-round cluster table providing chromosome-family priors for "
+         "unplaced collapsed contigs during pre-rescue.",
+)
+@click.option(
     '-t',
     '--threads',
     help='Number of threads.',
@@ -5567,7 +5607,7 @@ def rescue(hypergraph, contigsizes, clustertable,
                     min_contacts, min_weight, min_cis_weight, 
                     only_rescue_unplaced, disable_conflict_check,
                     use_cn, cn_offset, threads, joint_rescue=True, joint_rescue_evidence=None,
-                    joint_rescue_max_groups=0, rescue_reassign=True):
+                    joint_rescue_max_groups=0, rescue_reassign=True, first_clusters=None):
     """
 
     """
@@ -5714,6 +5754,7 @@ def rescue(hypergraph, contigsizes, clustertable,
         joint_evidence=joint_evidence,
         joint_max_groups=joint_rescue_max_groups,
         fixed_assignments=reassignment.fixed_assignments if reassignment else None,
+        first_clusters=first_clusters,
     )
     cr.filter_hypergraph()
     try:

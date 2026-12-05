@@ -1384,7 +1384,8 @@ def run(fasta,
         outdir="cphasing_output",
         threads=4,
         meth_bed=None, joint_rescue=True, joint_rescue_evidence=None, rescue_reassign=True,
-        refine_inversions=True, collapsed_edge_factor=0.5, contact_only_first_round=False):
+        refine_inversions=True, collapsed_edge_factor=0.5, contact_only_first_round=False,
+        defer_collapsed=True):
 
     from ..resume import PipelineResume, pipeline_specs, snapshot_options, signature
     if joint_rescue_evidence and not joint_rescue:
@@ -2700,6 +2701,24 @@ def run(fasta,
 
         if blacklist:
             hyperpartition_args.extend(["--blacklist", f"{blacklist}"])
+        if collapsed_rescue and collapsed_contigs is None:
+            detected_collapsed = Path("../0.3.hcr/contigs.collapsed.contig.list")
+            if detected_collapsed.is_file():
+                collapsed_contigs = str(detected_collapsed.absolute())
+        if defer_collapsed and collapsed_contigs:
+            collapsed_table = Path(collapsed_contigs)
+            if not collapsed_table.is_file():
+                raise ValueError(
+                    f"--defer-collapsed could not find {collapsed_table}. "
+                    "Run collapsed-contig detection or supply --collapsed-contigs TABLE."
+                )
+            with collapsed_table.open() as _stream:
+                if not any(line.strip() for line in _stream):
+                    logger.info("The collapsed-contig table is empty. Continuing with ordinary partitioning.")
+                    collapsed_contigs = None
+        if defer_collapsed and collapsed_contigs:
+            logger.info("Applying the collapsed-contig list %s only to second-round partitioning.", collapsed_contigs)
+            hyperpartition_args.extend(["--second-round-blacklist", collapsed_contigs])
 
         if hcr_bed:
             hyperpartition_args.extend(["--hcr-bed", f"{hcr_bed}"])
@@ -2805,6 +2824,8 @@ def run(fasta,
             collapsed_rescue_args.append("--rescue-reassign" if rescue_reassign else "--no-rescue-reassign")
             if joint_rescue_evidence:
                 collapsed_rescue_args.extend(["--joint-rescue-evidence", joint_rescue_evidence])
+            if Path("first.clusters.txt").is_file():
+                collapsed_rescue_args.extend(["--first-clusters", "first.clusters.txt"])
 
             if cn_offset:
                 collapsed_rescue_args.extend(["--cn-offset", str(cn_offset)])

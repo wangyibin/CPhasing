@@ -83,7 +83,7 @@ STAGE_OPTIONS = {
          "contact_only_first_round collapsed_edge_factor normalize allelic_factor disable_merge_in_first disable_merge_use_allele allelic_positive_factor "
          "exclude_group_to_second exclude_group_from_first allelic_similarity min_allelic_overlap "
          "min_weight min_cis_weight min_quality1 min_quality2 min_contacts min_length cluster_method "
-         "enable_misassembly_remove disable_recluster_by_linkage refine collapsed_rescue "
+         "enable_misassembly_remove disable_recluster_by_linkage refine collapsed_rescue defer_collapsed "
          "collapsed_contigs disable_conflict_check kprune_norm_method output_hg min_scaffold_length "
          "joint_rescue joint_rescue_evidence rescue_reassign "
          "hcr_bed hcr_invert alleles_kmer_size alleles_window_size alleles_minimum_similarity "

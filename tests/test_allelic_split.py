@@ -61,6 +61,18 @@ class TestAllelicSplit(unittest.TestCase):
         self.assertAlmostEqual(score['denominator_coverage'], 2 / 3)
         self.assertIsNone(score_group({'unknown'}, ['unknown'], counts, shared)['score'])
 
+    def test_header_lines_supply_denominators_for_unpaired_contigs(self):
+        self.allele.write_text('#a 10000 100 0\n#b 10000 100 0\n#solo 10000 50 0\n'
+                               '0\t0\ta\tb\t100\t100\t80\t0.99\t+\n')
+        counts, shared, _ = read_evidence(['a', 'b', 'solo'], self.allele, self.prune)
+        score = score_group({'a', 'b', 'solo'}, ['a', 'b', 'solo'], counts, shared)
+        self.assertEqual(score['denominator'], 250)
+        self.assertAlmostEqual(score['denominator_coverage'], 1.0)
+        with self.allele.open('a') as handle:
+            handle.write('0\t0\ta\tsolo\t101\t50\t1\t0.1\t+\n')
+        with self.assertRaisesRegex(ValueError, 'Inconsistent'):
+            read_evidence(['a', 'b', 'solo'], self.allele, self.prune)
+
     def test_inconsistent_denominator_rejected(self):
         with self.allele.open('a') as handle:
             handle.write('0 0 a c 101 100 1 0.1 +\n')

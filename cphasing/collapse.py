@@ -54,7 +54,7 @@ except ImportError:
 try:
     from ._config import HYPERGRAPH_ORDER_DTYPE
     from .algorithms.hypergraph import extract_incidence_matrix2, HyperGraph
-    from .core import Tour
+    from .core import Tour, ClusterTable
     from .pqs_validation import validate_pqs
     from .utilities import (run_cmd, list_flatten, read_fasta,
                             get_contig_size_from_fasta, 
@@ -2296,7 +2296,7 @@ class CollapsedRescue:
                     min_contacts=5, min_cis_weight=20, min_weight=2,
                     only_unplaced_rescue=False, threads=10,
                     disable_conflict_check=True, joint_evidence=None, joint_max_groups=0,
-                    fixed_assignments=None):
+                    fixed_assignments=None, first_clusters=None):
         
         self.HG = HG 
         self.clustertable = clustertable
@@ -2341,6 +2341,8 @@ class CollapsedRescue:
             self.hap_groups[hap].append(contigs)
             self.hap_group_names[hap].append(group_name)
 
+        self.first_family_prior = self._build_first_family_prior(first_clusters)
+
         self.H = HG.incidence_matrix(min_contacts=self.min_contacts)
         
         self.vertices = self.HG.nodes 
@@ -2355,6 +2357,116 @@ class CollapsedRescue:
         idx_to_vertices = dict(zip(range(len(self.vertices)), self.vertices))
         
         return idx_to_vertices
+
+    def _build_first_family_prior(self, first_clusters):
+        """Map base contigs to their Round-1 chromosome family using backbone overlap."""
+        if first_clusters is None:
+            return {}
+        if isinstance(first_clusters, (str, Path)):
+            if not Path(first_clusters).is_file():
+                return {}
+            first_ct = ClusterTable(str(first_clusters))
+        else:
+            first_ct = first_clusters
+
+        family_placed = {
+            hap: set(list_flatten(groups))
+            for hap, groups in self.hap_groups.items()
+        }
+        prior = {}
+        for _, members in first_ct.data.items():
+            base_members = list(dict.fromkeys(m.split('|', 1)[0] for m in members))
+            base_set = set(base_members)
+            best_fam = None
+            best_overlap = 0
+            for hap, placed in family_placed.items():
+                overlap = len(base_set & placed)
+                if overlap > best_overlap:
+                    best_overlap = overlap
+                    best_fam = hap
+            if best_fam is not None:
+                for base_name in base_members:
+                    prior[base_name] = best_fam
+        return prior
+
+    @staticmethod
+    def _merge_allele_entry(db, u, v, sim, cov_u=None, cov_v=None):
+        """Merge bidirectional allelic conflict entry, preferring real minimizer coverages."""
+        def _clean(val):
+            if val is None:
+                return None
+            f = float(val)
+            return None if np.isnan(f) else f
+
+        cu = _clean(cov_u)
+        cv = _clean(cov_v)
+        sim_f = float(sim)
+
+        for a, b, ca, cb in ((u, v, cu, cv), (v, u, cv, cu)):
+            prev = db[a].get(b)
+            if prev is None:
+                db[a][b] = (sim_f, ca, cb)
+            else:
+                old_sim, old_ca, old_cb = prev
+                new_sim = max(old_sim, sim_f)
+                if old_ca is None or old_cb is None:
+                    db[a][b] = (new_sim, ca, cb) if (ca is not None and cb is not None) else (new_sim, old_ca, old_cb)
+                elif ca is not None and cb is not None:
+                    db[a][b] = (new_sim, max(old_ca, ca), max(old_cb, cb))
+                else:
+                    db[a][b] = (new_sim, old_ca, old_cb)
+
+    @staticmethod
+    def _check_allelic_conflict(j_len, candidate_members, j_alleles, get_len, min_sim):
+        """Check whether placing contig j into candidate_members triggers >50% allelic conflict."""
+        conflict_members = set(candidate_members).intersection(j_alleles.keys())
+        if not conflict_members:
+            return False, 0.0
+
+        total_cov_for_j = 0.0
+        has_conflict = False
+        for member in conflict_members:
+            entry = j_alleles[member]
+            if isinstance(entry, tuple):
+                sim, cov_j, cov_m = entry
+                sim = float(sim)
+            else:
+                sim = float(entry)
+                cov_j = None
+                cov_m = None
+            if sim < min_sim:
+                continue
+            if cov_j is None or cov_m is None:
+                m_len = get_len(member)
+                overlap_bp = min(j_len, m_len) * sim
+                cov_j = (overlap_bp / j_len) if j_len > 0 else 0.0
+                cov_m = (overlap_bp / m_len) if m_len > 0 else 0.0
+            if cov_m > 0.50 or cov_j > 0.50:
+                has_conflict = True
+                total_cov_for_j += cov_j
+                break
+            if cov_j >= 0.05:
+                total_cov_for_j += cov_j
+
+        if not has_conflict and total_cov_for_j > 0.50:
+            has_conflict = True
+        return has_conflict, total_cov_for_j
+
+    @staticmethod
+    def _score_local_neighbors(norm_values, raw_values, min_weight, top_k=10):
+        """Score candidate contact using top-k strong local neighbors when raw support passes min_weight."""
+        if norm_values.size == 0:
+            return 0.0
+        if min_weight > 0 and float(raw_values.sum()) < float(min_weight):
+            return 0.0
+        pos_vals = norm_values[norm_values > 0]
+        if pos_vals.size == 0:
+            return 0.0
+        if norm_values.size <= top_k:
+            return float(norm_values.mean())
+        k = min(top_k, pos_vals.size)
+        top_vals = np.partition(pos_vals, pos_vals.size - k)[-k:]
+        return float(max(float(norm_values.mean()), float(top_vals.mean())))
 
     def _conflicts_with_fixed(self, contig, group):
         if not self.fixed_members or self.joint_evidence is None:
@@ -2631,20 +2743,28 @@ class CollapsedRescue:
                 contigs = list(dict.fromkeys(list_flatten(groups)))
                 contigs_idx = [vertices_idx[c] for c in contigs if c in vertices_idx]
                 sub_old2new_idx = dict(zip(contigs_idx, range(len(contigs_idx))))
-                P_allelic_idx = P_allelic_sim = None
+                P_allelic_idx = P_allelic_sim = P_allelic_cov = None
                 if self.alleletable is not None:
                     data = self.alleletable.data
                     sub_alleletable = data[data[1].isin(contigs) & data[2].isin(contigs)].copy()
                     for col in (1, 2):
                         sub_alleletable[col] = sub_alleletable[col].map(vertices_idx.get).map(sub_old2new_idx.get)
-                    sub_alleletable.dropna(axis=0, inplace=True)
+                    sub_alleletable.dropna(subset=[1, 2], inplace=True)
                     P_allelic_idx = [sub_alleletable[col].astype(int) for col in (1, 2)]
                     P_allelic_sim = sub_alleletable['similarity'].astype(float).values
-                yield hap_group, groups, (contigs, contigs_idx, sub_old2new_idx, P_allelic_idx, P_allelic_sim)
+                    if {'mz1', 'mz2', 'mzShared'}.issubset(sub_alleletable.columns):
+                        mz1 = pd.to_numeric(sub_alleletable['mz1'], errors='coerce').to_numpy(dtype=float)
+                        mz2 = pd.to_numeric(sub_alleletable['mz2'], errors='coerce').to_numpy(dtype=float)
+                        mzs = pd.to_numeric(sub_alleletable['mzShared'], errors='coerce').to_numpy(dtype=float)
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            cov1 = np.where((mz1 > 0) & np.isfinite(mzs), np.minimum(1.0, mzs / mz1), np.nan)
+                            cov2 = np.where((mz2 > 0) & np.isfinite(mzs), np.minimum(1.0, mzs / mz2), np.nan)
+                        P_allelic_cov = (cov1, cov2)
+                yield hap_group, groups, (contigs, contigs_idx, sub_old2new_idx, P_allelic_idx, P_allelic_sim, P_allelic_cov)
 
         def build(task):
             hap_group, groups, inputs = task
-            _, contigs_idx, _, P_allelic_idx, _ = inputs
+            _, contigs_idx, _, P_allelic_idx, _, _ = inputs
             sub_H = extract_incidence_matrix2(self.H, contigs_idx)[0]
             sub_A = self.HG.clique_expansion_init(sub_H, P_allelic_idx=P_allelic_idx, allelic_factor=0)
             return hap_group, groups, (*inputs, sub_A)
@@ -2840,49 +2960,87 @@ class CollapsedRescue:
         #         P_mz_shared = allelic_table[4].astype(float).values
         
         # sub_A = HyperGraph.reweight_adjacency_matrix(sub_raw_A, P_allelic_idx=P_allelic_idx, P_weak_idx=P_weak_idx, allelic_factor=0)
+        if isinstance(self.contigsizes, pd.Series):
+            contig_len_db = self.contigsizes.to_dict()
+        elif isinstance(self.contigsizes, pd.DataFrame):
+            contig_len_db = self.contigsizes.iloc[:, 0].to_dict()
+        else:
+            contig_len_db = {}
+
+        def _get_contig_len(name):
+            val = contig_len_db.get(name, median_len)
+            if np.isnan(val) or val == 0:
+                return median_len
+            return float(val)
+
+        pre_allele_db = defaultdict(dict)
+        pre_unique_edges = set()
         if P_allelic_idx is not None:
             keep_mask = np.isin(P_allelic_idx[0], involved_idx) & np.isin(P_allelic_idx[1], involved_idx)
             rows = np.vectorize(sub_old2new.get)(P_allelic_idx[0][keep_mask]).astype(int)
             cols = np.vectorize(sub_old2new.get)(P_allelic_idx[1][keep_mask]).astype(int)
-            
-            unique_edges = set()
-            for r, c in zip(rows, cols):
+            sims = P_allelic_sim[keep_mask] if P_allelic_sim is not None else np.ones(len(rows), dtype=float)
+            for r, c, sim in zip(rows, cols, sims):
                 if r != c:
-                    unique_edges.add((min(r, c), max(r, c)))
-            
-            if unique_edges:
-                sub_P_allelic_idx = [
-                    np.array([e[0] for e in unique_edges], dtype=int),
-                    np.array([e[1] for e in unique_edges], dtype=int)
-                ]
-                sub_P_allelic_sim = np.ones(len(unique_edges), dtype=float)
+                    pre_unique_edges.add((min(r, c), max(r, c)))
+                    u_name = idx_to_vertices[sub_new2old[r]]
+                    v_name = idx_to_vertices[sub_new2old[c]]
+                    self._merge_allele_entry(pre_allele_db, u_name, v_name, float(sim), None, None)
+
+        if self.alleletable is not None and not self.alleletable.data.empty:
+            involved_set = set(all_involved)
+            at_sub = self.alleletable.data[
+                self.alleletable.data[1].isin(involved_set) &
+                self.alleletable.data[2].isin(involved_set)
+            ]
+            has_mz = {'mz1', 'mz2', 'mzShared'}.issubset(at_sub.columns)
+            if has_mz:
+                mz1 = pd.to_numeric(at_sub['mz1'], errors='coerce').to_numpy(dtype=float)
+                mz2 = pd.to_numeric(at_sub['mz2'], errors='coerce').to_numpy(dtype=float)
+                mzs = pd.to_numeric(at_sub['mzShared'], errors='coerce').to_numpy(dtype=float)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    cov1_arr = np.where((mz1 > 0) & np.isfinite(mzs), np.minimum(1.0, mzs / mz1), np.nan)
+                    cov2_arr = np.where((mz2 > 0) & np.isfinite(mzs), np.minimum(1.0, mzs / mz2), np.nan)
+                row_iter = zip(at_sub[1], at_sub[2], at_sub['similarity'], cov1_arr, cov2_arr)
             else:
-                sub_P_allelic_idx = None
-                sub_P_allelic_sim = None
-            
-            if P_weak_idx is not None:
-                keep_mask_weak = np.isin(P_weak_idx[0], involved_idx) & np.isin(P_weak_idx[1], involved_idx)
-                rows_weak = np.vectorize(sub_old2new.get)(P_weak_idx[0][keep_mask_weak]).astype(int)
-                cols_weak = np.vectorize(sub_old2new.get)(P_weak_idx[1][keep_mask_weak]).astype(int)
-                
-                unique_edges_weak = set()
-                for r, c in zip(rows_weak, cols_weak):
-                    if r != c:
-                        unique_edges_weak.add((min(r, c), max(r, c)))
-                
-                if unique_edges_weak:
-                    sub_P_weak_idx = [
-                        np.array([e[0] for e in unique_edges_weak], dtype=int),
-                        np.array([e[1] for e in unique_edges_weak], dtype=int)
-                    ]
-                else:
-                    sub_P_weak_idx = None
+                row_iter = ((u, v, sim, None, None) for u, v, sim in zip(at_sub[1], at_sub[2], at_sub['similarity']))
+
+            for u_name, v_name, sim, c1, c2 in row_iter:
+                if u_name == v_name or float(sim) < self.allelic_similarity:
+                    continue
+                self._merge_allele_entry(pre_allele_db, u_name, v_name, float(sim), c1, c2)
+                r = sub_old2new[vertices_idx[u_name]]
+                c = sub_old2new[vertices_idx[v_name]]
+                if r != c:
+                    pre_unique_edges.add((min(r, c), max(r, c)))
+
+        if pre_unique_edges:
+            sub_P_allelic_idx = [
+                np.array([e[0] for e in pre_unique_edges], dtype=int),
+                np.array([e[1] for e in pre_unique_edges], dtype=int),
+            ]
+        else:
+            sub_P_allelic_idx = None
+
+        if P_allelic_idx is not None and P_weak_idx is not None:
+            keep_mask_weak = np.isin(P_weak_idx[0], involved_idx) & np.isin(P_weak_idx[1], involved_idx)
+            rows_weak = np.vectorize(sub_old2new.get)(P_weak_idx[0][keep_mask_weak]).astype(int)
+            cols_weak = np.vectorize(sub_old2new.get)(P_weak_idx[1][keep_mask_weak]).astype(int)
+
+            unique_edges_weak = set()
+            for r, c in zip(rows_weak, cols_weak):
+                if r != c:
+                    unique_edges_weak.add((min(r, c), max(r, c)))
+
+            if unique_edges_weak:
+                sub_P_weak_idx = [
+                    np.array([e[0] for e in unique_edges_weak], dtype=int),
+                    np.array([e[1] for e in unique_edges_weak], dtype=int),
+                ]
             else:
                 sub_P_weak_idx = None
         else:
-            sub_P_allelic_idx = None
             sub_P_weak_idx = None
-            sub_P_allelic_sim = None
             
         sub_A = HyperGraph.reweight_adjacency_matrix(
             sub_raw_A, 
@@ -2932,47 +3090,68 @@ class CollapsedRescue:
                 # Expand one sparse row per candidate, instead of repeatedly
                 # slicing CSR for each chromosome family and haplotype.
                 row_index = u_idx_new - first_candidate
-                raw_row = np.asarray(sub_raw_A[row_index, :].toarray(), dtype=float).ravel()
-                raw_row /= relative_lengths
+                raw_contact_row = np.asarray(sub_raw_A[row_index, :].toarray(), dtype=float).ravel()
+                raw_row = raw_contact_row / relative_lengths
+                raw_pruned_row = None
                 pruned_row = None
-                
-                hap_group_scores = {}
-                for hap_group, groups in self.hap_groups.items():
-                    hg_idx_new = family_members[hap_group]
-                    if len(hg_idx_new) == 0:
-                        continue
-                    norm_interactions = raw_row[hg_idx_new]
 
-                    score = norm_interactions.mean()
-                    hap_group_scores[hap_group] = score
-                    
-                if not hap_group_scores:
-                    continue
-                    
-                best_hap_group = max(hap_group_scores, key=hap_group_scores.get)
-                best_hg_score = hap_group_scores[best_hap_group]
-      
-                if best_hg_score <= 0.01:
-                    continue
+                best_hap_group = None
+                best_hg_score = 0.0
+                prior_fam = self.first_family_prior.get(u_contig)
+                if prior_fam in family_members and len(family_members[prior_fam]) > 0:
+                    hg_idx_new = family_members[prior_fam]
+                    prior_score = self._score_local_neighbors(
+                        raw_row[hg_idx_new], raw_contact_row[hg_idx_new], self.min_weight
+                    )
+                    if prior_score > 0.01:
+                        best_hap_group = prior_fam
+                        best_hg_score = prior_score
+
+                if best_hap_group is None:
+                    hap_group_scores = {}
+                    for hap_group, groups in self.hap_groups.items():
+                        hg_idx_new = family_members[hap_group]
+                        if len(hg_idx_new) == 0:
+                            continue
+                        hap_group_scores[hap_group] = self._score_local_neighbors(
+                            raw_row[hg_idx_new], raw_contact_row[hg_idx_new], self.min_weight
+                        )
+
+                    if not hap_group_scores:
+                        continue
+
+                    best_hap_group = max(hap_group_scores, key=hap_group_scores.get)
+                    best_hg_score = hap_group_scores[best_hap_group]
+
+                    if best_hg_score <= 0.01:
+                        continue
         
                 best_sub_score = 0
                 best_sub_idx = None
+                u_len = _get_contig_len(u_contig)
+                u_alleles = pre_allele_db.get(u_contig, {})
                 
                 groups = self.hap_groups[best_hap_group]
                 for i in range(len(groups)):
                     g_name = self.hap_group_names[best_hap_group][i]
                     if self._conflicts_with_fixed(u_contig, g_name):
                         continue
+                    if not self.disable_conflict_check and u_alleles:
+                        has_conflict, _ = self._check_allelic_conflict(
+                            u_len, groups[i], u_alleles, _get_contig_len, self.allelic_similarity
+                        )
+                        if has_conflict:
+                            continue
                     g_idx_new = group_to_idx.get(g_name)
                     if not g_idx_new:
                         continue
 
                     if pruned_row is None:
-                        pruned_row = np.asarray(sub_A[row_index, :].toarray(), dtype=float).ravel()
-                        pruned_row /= relative_lengths
-                    norm_interactions = pruned_row[g_idx_new]
-
-                    score = norm_interactions.mean()
+                        raw_pruned_row = np.asarray(sub_A[row_index, :].toarray(), dtype=float).ravel()
+                        pruned_row = raw_pruned_row / relative_lengths
+                    score = self._score_local_neighbors(
+                        pruned_row[g_idx_new], raw_pruned_row[g_idx_new], self.min_weight
+                    )
 
                     if score > best_sub_score:
                         best_sub_score = score
@@ -3037,7 +3216,7 @@ class CollapsedRescue:
                     new_cluster_data[g_name] = g_contigs
                 continue
 
-            contigs, contigs_idx, sub_old2new_idx, P_allelic_idx, P_allelic_sim, sub_A = prepared
+            contigs, contigs_idx, sub_old2new_idx, P_allelic_idx, P_allelic_sim, P_allelic_cov, sub_A = prepared
 
             current_groups_idx = list(
                 map(
@@ -3069,16 +3248,15 @@ class CollapsedRescue:
             )
             allele_db = defaultdict(dict)
             if P_allelic_idx is not None and P_allelic_sim is not None:
-                for u, v, sim in zip(P_allelic_idx[0], P_allelic_idx[1], P_allelic_sim):
-                    allele_db[u][v] = sim
-                    allele_db[v][u] = sim
+                if P_allelic_cov is not None:
+                    for u, v, sim, c1, c2 in zip(
+                        P_allelic_idx[0], P_allelic_idx[1], P_allelic_sim, P_allelic_cov[0], P_allelic_cov[1]
+                    ):
+                        self._merge_allele_entry(allele_db, u, v, float(sim), c1, c2)
+                else:
+                    for u, v, sim in zip(P_allelic_idx[0], P_allelic_idx[1], P_allelic_sim):
+                        self._merge_allele_entry(allele_db, u, v, float(sim), None, None)
             original_groups_new_idx = [list(g) for g in groups_new_idx]
-            if isinstance(self.contigsizes, pd.Series):
-                contig_len_db = self.contigsizes.to_dict()
-            elif isinstance(self.contigsizes, pd.DataFrame):
-                contig_len_db = self.contigsizes.iloc[:, 0].to_dict()
-            else:
-                contig_len_db = {}
             if not self.only_unplaced_rescue:
                 family_names = np.asarray([idx_to_vertices[idx] for idx in contigs_idx], dtype=object)
 
@@ -3175,34 +3353,17 @@ class CollapsedRescue:
                         has_conflict = False
                         if not self.disable_conflict_check:
                             candidate_members = groups_new_idx[candidate_idx]
-                            conflict_members = set(candidate_members).intersection(j_alleles.keys())
-                            
-                            if conflict_members:
-                                total_overlap_for_j = 0.0
-                                for member in conflict_members:
-                                    sim = float(j_alleles[member])
-                                    m_name = idx_to_vertices[contigs_idx[member]]
-                                    m_len = contig_len_db.get(m_name, median_len)
-                                    if np.isnan(m_len) or m_len == 0:
-                                        m_len = median_len
+                            has_conflict, _ = self._check_allelic_conflict(
+                                j_len,
+                                candidate_members,
+                                j_alleles,
+                                lambda idx: _get_contig_len(idx_to_vertices[contigs_idx[idx]]),
+                                self.allelic_similarity,
+                            )
 
-                                    overlap_bp = min(j_len, m_len) * sim
-                                    # conflict_m = m_len > 0 and (overlap_bp / m_len) > 0.50
-                                    # conflict_j = j_len > 0 and (overlap_bp / j_len) > 0.50
-                                    
-                                    # if conflict_m or conflict_j:
-                                    #     has_conflict = True
-                                    #     break
-                                    if m_len > 0 and (overlap_bp / m_len) > 0.50:
-                                        has_conflict = True
-                                        break
-                            
-                                if not has_conflict and j_len > 0 and (total_overlap_for_j / j_len) > 0.50:
-                                    has_conflict = True
-                                
                         if has_conflict:
                             conflicted_candidates.append((candidate_idx, score))
-                            continue 
+                            continue
 
                         if j not in groups_new_idx[candidate_idx]:
                             groups_new_idx[candidate_idx].append(j)
@@ -3211,31 +3372,12 @@ class CollapsedRescue:
                             )
                             rescued_count += 1
                             copy_inventory[j_name] += 1
-                    
-                    if rescued_count < remaining_copies and conflicted_candidates:
-                        def get_overlap(c_idx):
-                            overlap = 0.0
-                            conflict_members = set(groups_new_idx[c_idx]).intersection(j_alleles.keys())
-                            for m in conflict_members:
-                                m_name = idx_to_vertices[contigs_idx[m]]
-                                m_len = contig_len_db.get(m_name, median_len)
-                                if np.isnan(m_len) or m_len == 0:
-                                    m_len = median_len
-                                overlap += min(j_len, m_len) * float(j_alleles[m])
-                            return overlap
-                        conflicted_candidates.sort(key=lambda x: (get_overlap(x[0]), -x[1]))
 
-                        for candidate_idx, score in conflicted_candidates:
-                            if rescued_count >= remaining_copies:
-                                break
-                            
-                            if j not in groups_new_idx[candidate_idx]:
-                                groups_new_idx[candidate_idx].append(j)
-                                logger.debug(
-                                    f"[Fallback] Rescued {j_name} to group {candidate_idx} bypassing conflicts (Score: {score:.2f})"
-                                )
-                                rescued_count += 1
-                                copy_inventory[j_name] += 1
+                    if rescued_count < remaining_copies and conflicted_candidates:
+                        logger.debug(
+                            f"Skipped {remaining_copies - rescued_count} copy placement(s) for {j_name} "
+                            f"due to strong allelic conflict in {len(conflicted_candidates)} candidate group(s)."
+                        )
 
                     # while rescued_count < (cn - 1):
                     #         groups_new_idx.append([j])

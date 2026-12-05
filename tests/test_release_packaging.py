@@ -28,7 +28,7 @@ class ReleasePackaging(unittest.TestCase):
         self.git('config', 'user.email', 'release-test@example.invalid')
         for name in ('LICENSE', 'pixi.toml', 'pixi.lock', 'requirements.txt',
                      'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py',
-                     'setup.py', 'pyproject.toml', *release.INVERSION_SOURCES,
+                     'setup.py', 'pyproject.toml', *release.INVERSION_SOURCES, *release.EXAMPLE_FILES,
                      'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'):
             self.write(name, '# fixture\n')
         self.write('cphasing/__init__.py', '__version__ = \"0.3.3.r313\"\n')
@@ -154,6 +154,8 @@ cargo() {
     def test_runtime_copy_excludes_old_binaries_and_vendor(self):
         self.write('bin/_chromap', 'old native binary')
         self.write('vendor/secret.txt', 'must not ship')
+        self.write('examples/data/contigs.fasta.gz', 'downloaded data')
+        self.write('examples/cphasing_output_hic/groups.agp', 'local output')
         self.write('cphasing/new.py', 'new = True\n')
         self.write('scripts/install_native.py', '# installer fixture\n')
         self.write('scripts/native-build/pixi.toml', '# tools fixture\n')
@@ -173,6 +175,8 @@ cargo() {
         self.assertFalse((stage / 'cphasing/algorithms/inversion/_native.cpython-312-old.so').exists())
         self.assertFalse((stage / 'bin/_chromap').exists())
         self.assertFalse((stage / 'vendor').exists())
+        self.assertFalse((stage / 'examples/data').exists())
+        self.assertFalse((stage / 'examples/cphasing_output_hic').exists())
         self.assertFalse((stage / '.git').exists())
 
     def test_runtime_copy_rejects_symlinks(self):
@@ -223,6 +227,10 @@ cargo() {
                           artifact.with_suffix('.gz.sha256').read_text())
             with tarfile.open(artifact) as tar:
                 prefix = 'CPhasing.vtest.r313.linux-64/'
+                examples = {item.name[len(prefix):] for item in tar.getmembers()
+                            if item.isfile() and item.name.startswith(prefix + 'examples/')}
+                self.assertEqual(examples, {'examples/README.md', 'examples/download.sh',
+                                            'examples/run_example.sh'})
                 info = json.load(tar.extractfile(prefix + 'build-info.json'))
                 self.assertEqual(info['architecture'], 'x86_64')
                 self.assertFalse(info['dirty'])

@@ -5325,9 +5325,33 @@ def hyperpartition(hypergraph,
     type=click.Path(exists=True),
     required=True
 )
-def gfa2depth(gfa):
+@click.option(
+    "--main-peak",
+    "main_peak",
+    help="Main peak value of coverage/contacts depth. If specified, skip peak fitting.",
+    type=float,
+    default=None,
+    show_default=True,
+)
+@click.option(
+    "-n",
+    "--ploidy",
+    help="Optional ploidy cap for flow-promoted / bubble-exempted bridges.",
+    type=click.IntRange(min=1),
+    default=None,
+    show_default=True,
+)
+@click.option(
+    "--calibrate-cn/--no-calibrate-cn",
+    default=True,
+    show_default=True,
+    help="Apply GFA bubble/flow copy-number calibration.",
+)
+def gfa2depth(gfa, main_peak, ploidy, calibrate_cn):
     from .collapse import CollapseFromGfa
-    cfg = CollapseFromGfa(gfa)
+    cfg = CollapseFromGfa(
+        gfa, peak_value=main_peak, ploidy=ploidy, calibrate_cn=calibrate_cn
+    )
     cfg.run()
 
 
@@ -5357,8 +5381,22 @@ def collapse(ctx):
     default=None,
     show_default=True,
 )
+@click.option(
+    "-n",
+    "--ploidy",
+    help="Optional ploidy cap for flow-promoted / bubble-exempted bridges.",
+    type=click.IntRange(min=1),
+    default=None,
+    show_default=True,
+)
+@click.option(
+    "--calibrate-cn/--no-calibrate-cn",
+    default=True,
+    show_default=True,
+    help="Apply GFA bubble/flow copy-number calibration.",
+)
 @single_threaded_numeric_libraries()
-def from_gfa(gfa, chimeric_bed, main_peak):
+def from_gfa(gfa, chimeric_bed, main_peak, ploidy, calibrate_cn):
     from .collapse import CollapseFromGfa
     from .gfa import Gfa 
     if chimeric_bed:
@@ -5367,7 +5405,9 @@ def from_gfa(gfa, chimeric_bed, main_peak):
         with open("tmp.break.gfa", "w") as f:
             g.write(f)
         gfa = "tmp.break.gfa"
-    cfg = CollapseFromGfa(gfa, peak_value=main_peak)
+    cfg = CollapseFromGfa(
+        gfa, peak_value=main_peak, ploidy=ploidy, calibrate_cn=calibrate_cn
+    )
     cfg.run()
 
     if chimeric_bed:

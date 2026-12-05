@@ -29,6 +29,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 from pyranges import PyRanges
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from xopen import xopen as open_compressed
@@ -131,6 +132,37 @@ class GfaRescueResult:
     blocks: tuple
     rescued_segments: tuple
     evidence: object
+
+
+@dataclass(frozen=True)
+class OrientedStep:
+    """Directed adjacency edge from an oriented segment to a successor."""
+
+    target: str
+    target_orient: str
+    source_ov: int
+    target_ov: int
+    link: PhysicalLink
+    via_nodes: Tuple[Tuple[str, str], ...] = ()
+    via_links: Tuple[PhysicalLink, ...] = ()
+
+
+@dataclass(frozen=True)
+class GfaCnCalibrationResult:
+    """Result bundle from pure-GFA copy-number calibration."""
+
+    haploid_depth: float
+    core_intervals: Dict[str, Tuple[int, int]]
+    redundant_segments: Set[str]
+    contracted_links: Tuple[PhysicalLink, ...]
+    calibrated_read_depths: Dict[str, float]
+    effective_read_depths: Dict[str, float]
+    effective_cn_ratios: Dict[str, float]
+    copy_numbers: Dict[str, int]
+    bubble_demoted: Dict[str, Tuple[str, ...]]
+    linear_demoted: Set[str]
+    flow_promoted: Set[str]
+    bubble_exempted: Set[str]
 
 
 class Gfa:
@@ -2806,6 +2838,30 @@ class Gfa:
 
         return all_paths
 
+    def extract_read_depths(self) -> Dict[str, float]:
+        """Extract segment read depths from ``rd:i:``, ``rd:f:``, or ``dp:f:`` tags."""
+        depths: Dict[str, float] = {}
+        for name in self.segments:
+            tags = self.segment_tags.get(name, ())
+            for tag in tags:
+                if tag.startswith("rd:i:") or tag.startswith("rd:f:") or tag.startswith("dp:f:"):
+                    depths[name] = float(tag.split(":")[-1])
+        return depths
+
+    def calibrate_copy_numbers(
+        self,
+        haploid_depth: Optional[float] = None,
+        ploidy: Optional[int] = None,
+    ) -> GfaCnCalibrationResult:
+        """Run pure-GFA copy-number calibration on this graph."""
+        return calibrate_gfa_copy_numbers(
+            segments=self.segments,
+            read_depths=self.extract_read_depths(),
+            links=list(self.iter_physical_links()),
+            haploid_depth=haploid_depth,
+            ploidy=ploidy,
+        )
+
 
 class _GfaReassembly:
     """Opt-in, contact-supported AGP refinement using the canonical GFA graph.
@@ -3504,3 +3560,719 @@ class _GfaReassembly:
             from .cli import statagp
             statagp.main(args=[str(output_path), "-o", str(output_path) + ".stat"], prog_name="statagp", standalone_mode=False)
         return out_agp
+
+
+def flip_orient(orient: str) -> str:
+    """Flip a GFA orientation ('+' <-> '-')."""
+    return "-" if orient == "+" else "+"
+
+
+def compute_core_intervals(
+    segments: Dict[str, int],
+    links: Sequence[PhysicalLink],
+) -> Tuple[Dict[str, Tuple[int, int]], Set[str]]:
+    """Compute non-overlapped core intervals and fully overlapped redundant segments."""
+    left_cov: Dict[str, int] = defaultdict(int)
+    right_cov: Dict[str, int] = dict(segments)
+    for link in links:
+        for end, ov in ((link.end1, link.overlap1), (link.end2, link.overlap2)):
+            if end.segment not in segments:
+                continue
+            length = segments[end.segment]
+            ov = min(max(ov, 0), length)
+            if end.side == "L":
+                left_cov[end.segment] = max(left_cov[end.segment], ov)
+            else:
+                right_cov[end.segment] = min(right_cov[end.segment], length - ov)
+
+    cores: Dict[str, Tuple[int, int]] = {}
+    redundant: Set[str] = set()
+    for seg, length in segments.items():
+        cs = left_cov[seg]
+        ce = right_cov[seg]
+        if length <= 0 or cs >= ce:
+            cores[seg] = (0, 0)
+            if length > 0:
+                redundant.add(seg)
+        else:
+            cores[seg] = (cs, ce)
+    return cores, redundant
+
+
+def estimate_haploid_depth(
+    segments: Dict[str, int],
+    read_depths: Dict[str, float],
+    redundant: Set[str],
+    min_len: int = 10_000,
+) -> float:
+    """Length-weighted histogram fallback estimator for haploid read depth."""
+    weighted = []
+    for seg, depth in read_depths.items():
+        if seg in redundant or depth <= 0:
+            continue
+        length = segments.get(seg, 0)
+        if length >= min_len:
+            weighted.append((depth, length))
+    if not weighted:
+        weighted = [
+            (d, segments.get(s, 1))
+            for s, d in read_depths.items()
+            if s not in redundant and d > 0
+        ]
+    if not weighted:
+        return 1.0
+
+    depths = np.array([d for d, _ in weighted], dtype=float)
+    weights = np.array([w for _, w in weighted], dtype=float)
+    hi = np.quantile(depths, 0.98)
+    lo = max(1e-6, np.quantile(depths, 0.02))
+    mask = (depths >= lo) & (depths <= hi)
+    if not np.any(mask):
+        return float(np.median(depths))
+    depths = depths[mask]
+    weights = weights[mask]
+
+    nbins = min(200, max(20, int(np.sqrt(len(depths)) * 2)))
+    hist, edges = np.histogram(depths, bins=nbins, weights=weights)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    if len(hist) >= 3:
+        smooth = np.convolve(hist, [0.25, 0.5, 0.25], mode="same")
+    else:
+        smooth = hist.astype(float)
+    peak_idx = int(np.argmax(smooth))
+    peak = float(centers[peak_idx])
+    half_mask = (centers >= 0.35 * peak) & (centers <= 0.65 * peak)
+    if np.any(half_mask) and smooth[half_mask].max() >= 0.45 * smooth[peak_idx]:
+        sub_idx = np.where(half_mask)[0][int(np.argmax(smooth[half_mask]))]
+        peak = float(centers[sub_idx])
+    return max(peak, 1e-6)
+
+
+def contract_redundant_links(
+    segments: Dict[str, int],
+    links: Sequence[PhysicalLink],
+    redundant: Set[str],
+    max_red_hops: int = 6,
+    max_bridge_gap_bp: int = 50_000,
+) -> Tuple[
+    Tuple[PhysicalLink, ...],
+    Dict[
+        Tuple[Tuple[str, str], Tuple[str, str]],
+        Tuple[Tuple[Tuple[str, str], ...], Tuple[PhysicalLink, ...]],
+    ],
+]:
+    """Contract paths traversing redundant segments into direct non-redundant links."""
+    nr_links: Dict[Tuple[SegmentEnd, SegmentEnd], PhysicalLink] = {}
+    raw_adj: Dict[Tuple[str, str], List[Tuple[str, str, int, int, PhysicalLink]]] = defaultdict(list)
+    for lk in links:
+        if lk.end1.segment not in segments or lk.end2.segment not in segments:
+            continue
+        if lk.end1.segment not in redundant and lk.end2.segment not in redundant:
+            nr_links[(lk.end1, lk.end2)] = lk
+        for s_end, t_end, s_ov, t_ov in (
+            (lk.end1, lk.end2, lk.overlap1, lk.overlap2),
+            (lk.end2, lk.end1, lk.overlap2, lk.overlap1),
+        ):
+            s_ori = "+" if s_end.side == "R" else "-"
+            t_ori = "+" if t_end.side == "L" else "-"
+            raw_adj[(s_end.segment, s_ori)].append((t_end.segment, t_ori, s_ov, t_ov, lk))
+
+    if not redundant:
+        return tuple(nr_links.values()), {}
+
+    pos_links: Dict[Tuple[SegmentEnd, SegmentEnd], Tuple[int, int]] = {}
+    bridge_cands: Dict[
+        Tuple[SegmentEnd, SegmentEnd],
+        Tuple[
+            int,
+            int,
+            Tuple[str, str],
+            Tuple[str, str],
+            Tuple[Tuple[str, str], ...],
+            Tuple[PhysicalLink, ...],
+        ],
+    ] = {}
+
+    for u in sorted(segments):
+        if u in redundant:
+            continue
+        for ou in ("+", "-"):
+            uh = (u, ou)
+            q: deque = deque()
+            for nxt, nori, ov_u, ov_r, lk0 in raw_adj.get(uh, ()):
+                if nxt in redundant:
+                    disp = segments[nxt] - ov_r
+                    q.append((nxt, nori, 1, disp, ((nxt, nori),), (lk0,), {u, nxt}))
+            pops = 0
+            while q and pops < 400:
+                cur, cori, hops, disp, vnodes, vlinks, vis = q.popleft()
+                pops += 1
+                for nxt, nori, ov_c, ov_n, lk_step in raw_adj.get((cur, cori), ()):
+                    if nxt in vis:
+                        continue
+                    if nxt not in redundant:
+                        if nxt == u:
+                            continue
+                        net_ov = ov_c - disp
+                        e1 = SegmentEnd(u, "R" if ou == "+" else "L")
+                        e2 = SegmentEnd(nxt, "L" if nori == "+" else "R")
+                        key = (e1, e2) if e1 <= e2 else (e2, e1)
+                        if key in nr_links:
+                            continue
+                        if 0 < net_ov < min(segments[u], segments[nxt]):
+                            prev = pos_links.get(key)
+                            if prev is None or hops < prev[0] or (hops == prev[0] and net_ov > prev[1]):
+                                pos_links[key] = (hops, net_ov)
+                        elif -max_bridge_gap_bp <= net_ov <= 0 and hops <= 4:
+                            prev_b = bridge_cands.get(key)
+                            if prev_b is None or hops < prev_b[0] or (hops == prev_b[0] and net_ov > prev_b[1]):
+                                bridge_cands[key] = (
+                                    hops,
+                                    net_ov,
+                                    uh,
+                                    (nxt, nori),
+                                    vnodes,
+                                    vlinks + (lk_step,),
+                                )
+                    elif hops < max_red_hops:
+                        new_disp = disp + (segments[nxt] - ov_n)
+                        if new_disp <= max_bridge_gap_bp:
+                            q.append(
+                                (
+                                    nxt,
+                                    nori,
+                                    hops + 1,
+                                    new_disp,
+                                    vnodes + ((nxt, nori),),
+                                    vlinks + (lk_step,),
+                                    vis | {nxt},
+                                )
+                            )
+
+    merged_links: Dict[Tuple[SegmentEnd, SegmentEnd], PhysicalLink] = dict(nr_links)
+    for (e1, e2), (_, net_ov) in pos_links.items():
+        merged_links[(e1, e2)] = PhysicalLink(
+            end1=e1,
+            end2=e2,
+            overlap1=net_ov,
+            overlap2=net_ov,
+            overlap1_range=(net_ov, net_ov),
+            overlap2_range=(net_ov, net_ov),
+            record_indices=(),
+        )
+
+    deg_a: Counter = Counter()
+    for e1, e2 in merged_links:
+        deg_a[e1] += 1
+        deg_a[e2] += 1
+
+    bridge_paths_dir: Dict[
+        Tuple[Tuple[str, str], Tuple[str, str]],
+        Tuple[Tuple[Tuple[str, str], ...], Tuple[PhysicalLink, ...]],
+    ] = {}
+    for key, (_, _, uh, vh, vnodes, vlinks) in bridge_cands.items():
+        if key in merged_links:
+            continue
+        if deg_a[key[0]] == 0 and deg_a[key[1]] == 0:
+            bridge_paths_dir[(uh, vh)] = (vnodes, vlinks)
+            rc_uh = (vh[0], flip_orient(vh[1]))
+            rc_vh = (uh[0], flip_orient(uh[1]))
+            rc_vnodes = tuple((s, flip_orient(o)) for s, o in reversed(vnodes))
+            rc_vlinks = tuple(reversed(vlinks))
+            bridge_paths_dir[(rc_uh, rc_vh)] = (rc_vnodes, rc_vlinks)
+
+    contracted = tuple(merged_links[k] for k in sorted(merged_links))
+    return contracted, bridge_paths_dir
+
+
+def build_oriented_adj(
+    links: Sequence[PhysicalLink],
+    redundant: Set[str],
+    bridge_paths_dir: Optional[
+        Dict[
+            Tuple[Tuple[str, str], Tuple[str, str]],
+            Tuple[Tuple[Tuple[str, str], ...], Tuple[PhysicalLink, ...]],
+        ]
+    ] = None,
+) -> Dict[Tuple[str, str], Tuple[OrientedStep, ...]]:
+    """Build directed adjacency keyed by (segment, orientation)."""
+    raw: Dict[Tuple[str, str], List[OrientedStep]] = defaultdict(list)
+    for link in links:
+        if link.end1.segment in redundant or link.end2.segment in redundant:
+            continue
+        for s_end, t_end, s_ov, t_ov in (
+            (link.end1, link.end2, link.overlap1, link.overlap2),
+            (link.end2, link.end1, link.overlap2, link.overlap1),
+        ):
+            s_ori = "+" if s_end.side == "R" else "-"
+            t_ori = "+" if t_end.side == "L" else "-"
+            raw[(s_end.segment, s_ori)].append(
+                OrientedStep(t_end.segment, t_ori, s_ov, t_ov, link)
+            )
+    if bridge_paths_dir:
+        for (uh, vh), (vnodes, vlinks) in bridge_paths_dir.items():
+            e1 = SegmentEnd(uh[0], "R" if uh[1] == "+" else "L")
+            e2 = SegmentEnd(vh[0], "L" if vh[1] == "+" else "R")
+            stub = PhysicalLink(
+                end1=e1,
+                end2=e2,
+                overlap1=0,
+                overlap2=0,
+                overlap1_range=(0, 0),
+                overlap2_range=(0, 0),
+                record_indices=(),
+            )
+            raw[uh].append(
+                OrientedStep(vh[0], vh[1], 0, 0, stub, via_nodes=vnodes, via_links=vlinks)
+            )
+    return {
+        k: tuple(sorted(v, key=lambda x: (x.target, x.target_orient)))
+        for k, v in raw.items()
+    }
+
+
+def calibrate_bubble_depths(
+    segments: Dict[str, int],
+    read_depths: Dict[str, float],
+    adj: Dict[Tuple[str, str], Sequence[object]],
+    redundant: Set[str],
+    haploid_depth: float,
+    min_seg_len: int = 10_000,
+    high_ratio_min: float = 1.45,
+    sister_min_ratio: float = 0.22,
+    sister_max_ratio: float = 0.80,
+    closed_min_len_ratio: float = 0.60,
+    yfork_min_len_ratio: float = 0.60,
+    max_chain_hops: int = 4,
+    closed_sister_min_ratio: float = 0.05,
+    yfork_anc_min_ratio: float = 0.85,
+) -> Tuple[Dict[str, float], Dict[str, Tuple[str, ...]]]:
+    """Pure-GFA bubble flow-conservation depth calibration (zero external data).
+
+    Corrects hifiasm read-assignment skew on near-homozygous haplotype bubbles where
+    total coverage across sister branches is conserved (``r_u + r_v ~ C_tot``).
+    Applies three topological rules in priority order:
+      1) Closed 1-vs-k chain bubble (1 <= k <= max_chain_hops)
+      2) Closed k-branch superbubble (k >= 3)
+      3) Strict Y-fork open half-bubble (exact bifurcation degree 2 on shared anchor)
+    """
+    calibrated: Dict[str, float] = dict(read_depths)
+    demoted: Dict[str, Tuple[str, ...]] = {}
+    if haploid_depth <= 0 or not read_depths:
+        return calibrated, demoted
+
+    end_adj: Dict[Tuple[str, str], Set[Tuple[str, str]]] = defaultdict(set)
+    for (u, ou), steps in adj.items():
+        if u in redundant:
+            continue
+        us = "R" if ou == "+" else "L"
+        for st in steps:
+            if isinstance(st, OrientedStep):
+                v, ov = st.target, st.target_orient
+            else:
+                v, ov = st[0], st[1]  # type: ignore[index]
+            if v in redundant or v == u:
+                continue
+            vs = "L" if ov == "+" else "R"
+            end_adj[(u, us)].add((v, vs))
+            end_adj[(v, vs)].add((u, us))
+
+    ratios: Dict[str, float] = {
+        s: d / haploid_depth
+        for s, d in read_depths.items()
+        if s not in redundant and d > 0
+    }
+
+    candidates = [
+        s
+        for s, r in ratios.items()
+        if r >= high_ratio_min and segments.get(s, 0) >= min_seg_len
+    ]
+    candidates.sort(key=lambda s: (-segments.get(s, 0), s))
+
+    claimed: Set[str] = set()
+
+    def _other_side(side: str) -> str:
+        return "L" if side == "R" else "R"
+
+    for u in candidates:
+        if u in claimed:
+            continue
+        lu = segments.get(u, 0)
+        ru = ratios[u]
+        l_nbs = end_adj.get((u, "L"), set())
+        r_nbs = end_adj.get((u, "R"), set())
+
+        # Rule 1: Closed 1-vs-k chain bubble (s -> u -> t vs s -> v1 -> ... -> vk -> t)
+        best_r1: Optional[Tuple[float, Tuple[str, ...], float, float]] = None
+        if l_nbs and r_nbs:
+            for s_anc in sorted(l_nbs):
+                if s_anc[0] == u:
+                    continue
+                r_s = ratios.get(s_anc[0], 2.0)
+                for v1, v1_in in sorted(end_adj.get(s_anc, set())):
+                    if v1 == u or v1 in claimed or v1 not in ratios:
+                        continue
+                    stack: List[Tuple[List[str], str, str]] = [
+                        ([v1], v1, _other_side(v1_in))
+                    ]
+                    while stack:
+                        path, cur, cur_exit = stack.pop()
+                        nbs_exit = end_adj.get((cur, cur_exit), set())
+                        hit_r = nbs_exit & r_nbs
+                        if hit_r:
+                            alt_len = sum(segments.get(x, 0) for x in path)
+                            if alt_len > 0 and all(x in ratios and x not in claimed for x in path):
+                                lr = min(lu, alt_len) / max(lu, alt_len)
+                                r_alt = (
+                                    sum(ratios[x] * segments[x] for x in path) / alt_len
+                                )
+                                r_sum = ru + r_alt
+                                c_tot = int(round(r_sum))
+                                if lr >= closed_min_len_ratio and r_alt < sister_max_ratio:
+                                    target_pair: Optional[Tuple[float, float, float]] = None
+                                    if (
+                                        c_tot == 2
+                                        and r_alt >= closed_sister_min_ratio
+                                        and 1.60 <= r_sum <= 2.38
+                                    ):
+                                        avg_r = 0.5 * r_sum
+                                        target_pair = (avg_r, avg_r, 2.55)
+                                    elif (
+                                        c_tot >= 3
+                                        and r_alt >= sister_min_ratio
+                                        and int(round(ru)) >= c_tot
+                                        and (c_tot - 0.35) <= r_sum <= (c_tot + 0.35)
+                                    ):
+                                        target_pair = (r_sum - 1.0, 1.0, c_tot + 0.55)
+                                    if target_pair is not None:
+                                        new_ru, new_rv, max_flank = target_pair
+                                        for t_anc in hit_r:
+                                            if t_anc[0] == u or t_anc == s_anc:
+                                                continue
+                                            r_t = ratios.get(t_anc[0], float(c_tot))
+                                            if min(r_s, r_t) < max_flank:
+                                                score = abs(r_sum - c_tot) + (1.0 - lr) + 0.05 * (len(path) - 1)
+                                                if best_r1 is None or score < best_r1[0]:
+                                                    best_r1 = (score, tuple(path), new_ru, new_rv)
+                        if len(path) < max_chain_hops and len(nbs_exit) <= 2:
+                            for nxt, nxt_in in sorted(nbs_exit):
+                                if (
+                                    nxt == u
+                                    or nxt in path
+                                    or nxt == s_anc[0]
+                                    or nxt in claimed
+                                    or nxt not in ratios
+                                ):
+                                    continue
+                                stack.append((path + [nxt], nxt, _other_side(nxt_in)))
+
+        if best_r1 is not None:
+            _, sis_path, new_ru, new_rv = best_r1
+            calibrated[u] = new_ru * haploid_depth
+            sis_rd = new_rv * haploid_depth
+            for v in sis_path:
+                calibrated[v] = sis_rd
+                claimed.add(v)
+            claimed.add(u)
+            demoted[u] = sis_path
+            continue
+
+        # Rule 2: Closed k-branch superbubble (k >= 3 parallel comparable branches)
+        best_r2: Optional[Tuple[float, Tuple[str, ...], float]] = None
+        if l_nbs and r_nbs:
+            for s_anc in sorted(l_nbs):
+                if s_anc[0] == u:
+                    continue
+                s_sides: Dict[str, Set[str]] = defaultdict(set)
+                for v, vs in end_adj.get(s_anc, set()):
+                    s_sides[v].add(vs)
+                r_s = ratios.get(s_anc[0], 2.0)
+                for t_anc in sorted(r_nbs):
+                    if t_anc[0] == u or t_anc == s_anc:
+                        continue
+                    t_sides: Dict[str, Set[str]] = defaultdict(set)
+                    for v, vs in end_adj.get(t_anc, set()):
+                        t_sides[v].add(vs)
+                    sisters_all = {
+                        v
+                        for v in (s_sides.keys() & t_sides.keys())
+                        if any(_other_side(s0) in t_sides[v] for s0 in s_sides[v])
+                    }
+                    if u not in sisters_all or len(sisters_all) < 3:
+                        continue
+                    valid = sorted(
+                        x
+                        for x in sisters_all
+                        if x in ratios
+                        and x not in claimed
+                        and ratios[x] >= sister_min_ratio
+                        and 0.50 <= (segments.get(x, 0) / max(lu, 1)) <= 2.0
+                    )
+                    if u not in valid or len(valid) < 3:
+                        continue
+                    k = len(valid)
+                    r_sum = sum(ratios[x] for x in valid)
+                    r_min_other = min(ratios[x] for x in valid if x != u)
+                    r_t = ratios.get(t_anc[0], 2.0)
+                    if (
+                        r_min_other < sister_max_ratio
+                        and (k - 0.40) <= r_sum <= (k + 0.35)
+                        and min(r_s, r_t) < (k + 0.65)
+                    ):
+                        score = abs(r_sum - k)
+                        others = tuple(x for x in valid if x != u)
+                        if best_r2 is None or score < best_r2[0]:
+                            best_r2 = (score, others, r_sum / k)
+
+        if best_r2 is not None:
+            _, others, avg_r = best_r2
+            smooth_rd = avg_r * haploid_depth
+            calibrated[u] = smooth_rd
+            for v in others:
+                calibrated[v] = smooth_rd
+                claimed.add(v)
+            claimed.add(u)
+            demoted[u] = others
+            continue
+
+        # Rule 3: Strict Y-fork open half-bubble (exact bifurcation deg==2 on shared anchor)
+        best_r3: Optional[Tuple[float, str, float, float]] = None
+        for u_side in ("L", "R"):
+            for anc in sorted(end_adj.get((u, u_side), set())):
+                if anc[0] == u:
+                    continue
+                anc_peers = end_adj.get(anc, set())
+                if len(anc_peers) != 2:
+                    continue
+                r_anc = ratios.get(anc[0], 0.0)
+                if r_anc < yfork_anc_min_ratio:
+                    continue
+                for v, _ in anc_peers:
+                    if v == u or v in claimed or v not in ratios:
+                        continue
+                    lv = segments.get(v, 0)
+                    if lv <= 0:
+                        continue
+                    lr = min(lu, lv) / max(lu, lv)
+                    rv = ratios[v]
+                    if lr < yfork_min_len_ratio or not (sister_min_ratio <= rv < sister_max_ratio):
+                        continue
+                    r_sum = ru + rv
+                    c_tot = int(round(r_sum))
+                    if c_tot == 2 and 1.65 <= r_sum <= 2.35 and r_anc <= 2.55:
+                        avg_r = 0.5 * r_sum
+                        score = abs(r_sum - 2.0) + (1.0 - lr)
+                        if best_r3 is None or score < best_r3[0]:
+                            best_r3 = (score, v, avg_r, avg_r)
+                    elif (
+                        c_tot >= 3
+                        and int(round(ru)) >= c_tot
+                        and (c_tot - 0.35) <= r_sum <= (c_tot + 0.35)
+                        and r_anc <= (c_tot + 0.55)
+                    ):
+                        score = abs(r_sum - c_tot) + (1.0 - lr)
+                        if best_r3 is None or score < best_r3[0]:
+                            best_r3 = (score, v, r_sum - 1.0, 1.0)
+
+        if best_r3 is not None:
+            _, v, new_ru, new_rv = best_r3
+            calibrated[u] = new_ru * haploid_depth
+            calibrated[v] = new_rv * haploid_depth
+            claimed.add(u)
+            claimed.add(v)
+            demoted[u] = (v,)
+
+    return calibrated, demoted
+
+
+def estimate_copy_numbers(
+    segments: Dict[str, int],
+    read_depths: Dict[str, float],
+    adj: Dict[Tuple[str, str], Tuple[OrientedStep, ...]],
+    redundant: Set[str],
+    ploidy: Optional[int] = None,
+    haploid_depth: Optional[float] = None,
+    protected_cn1: Optional[Set[str]] = None,
+    raw_read_depths: Optional[Dict[str, float]] = None,
+) -> Tuple[Dict[str, int], float, Set[str], Set[str], Set[str]]:
+    """Estimate integer segment copy numbers with flow-coupled posterior refinement."""
+    hap_cov = (
+        float(haploid_depth)
+        if haploid_depth is not None and haploid_depth > 0
+        else estimate_haploid_depth(segments, read_depths, redundant)
+    )
+    cn: Dict[str, int] = {}
+    ratios: Dict[str, float] = {}
+    for seg in segments:
+        if seg in redundant:
+            cn[seg] = 0
+            ratios[seg] = 0.0
+            continue
+        depth = read_depths.get(seg, 0.0)
+        if depth > 0 and hap_cov > 0:
+            ratio = depth / hap_cov
+            ratios[seg] = ratio
+            if ratio < 1.45:
+                est = 1
+            else:
+                est = max(2, int(round(ratio)))
+        else:
+            ratios[seg] = 1.0
+            est = 1
+        cn[seg] = est
+
+    # Pass 1: Demote 1-in/1-out linear chain segments (1.45 <= ratio < 1.62)
+    # flanked strictly by CN=1 unique neighbors (ratio < 1.35).
+    linear_demoted: Set[str] = set()
+    for seg in segments:
+        if seg in redundant:
+            continue
+        steps_p = adj.get((seg, "+"), ())
+        steps_m = adj.get((seg, "-"), ())
+        out_p = len(steps_p)
+        out_m = len(steps_m)
+        ratio = ratios.get(seg, 1.0)
+        slen = segments.get(seg, 0)
+
+        if (
+            cn[seg] == 2
+            and 1.45 <= ratio < 1.62
+            and slen >= 20_000
+            and out_p == 1
+            and out_m == 1
+        ):
+            nb_p = steps_p[0].target
+            nb_m = steps_m[0].target
+            if (
+                nb_p != nb_m
+                and ratios.get(nb_p, 1.0) < 1.35
+                and ratios.get(nb_m, 1.0) < 1.35
+            ):
+                cn[seg] = 1
+                linear_demoted.add(seg)
+
+    # Pass 2: CN-weighted multi-branch flow promotion & bubble-demotion exemption
+    protected = protected_cn1 or set()
+    raw_src = raw_read_depths if raw_read_depths is not None else read_depths
+    flow_promoted: Set[str] = set()
+    bubble_exempted: Set[str] = set()
+    for seg in segments:
+        if seg in redundant or cn.get(seg, 0) != 1:
+            continue
+        steps_p = adj.get((seg, "+"), ())
+        steps_m = adj.get((seg, "-"), ())
+        out_p = len(steps_p)
+        out_m = len(steps_m)
+        flow_p = sum(max(1, cn.get(st.target, 1)) for st in steps_p)
+        flow_m = sum(max(1, cn.get(st.target, 1)) for st in steps_m)
+        if flow_p < 2 or flow_m < 2 or max(out_p, out_m) < 2:
+            continue
+
+        slen = segments.get(seg, 0)
+        if seg in protected:
+            raw_rd = raw_src.get(seg, 0.0)
+            raw_ratio = (raw_rd / hap_cov) if (raw_rd > 0 and hap_cov > 0) else 0.0
+            if slen <= 100_000 and raw_ratio >= 1.45:
+                est = max(2, int(round(raw_ratio)))
+                cn[seg] = min(ploidy, est) if ploidy is not None else est
+                bubble_exempted.add(seg)
+            continue
+
+        has_rd = read_depths.get(seg, 0.0) > 0 and hap_cov > 0
+        if not has_rd:
+            est = max(2, min(flow_p, flow_m))
+            cn[seg] = min(ploidy, est) if ploidy is not None else est
+            flow_promoted.add(seg)
+        elif slen <= 100_000:
+            min_promo_ratio = 1.20 if slen < 40_000 else 1.25
+            if ratios.get(seg, 1.0) >= min_promo_ratio:
+                cn[seg] = 2
+                flow_promoted.add(seg)
+
+    return cn, hap_cov, linear_demoted, flow_promoted, bubble_exempted
+
+
+def calibrate_gfa_copy_numbers(
+    segments: Dict[str, int],
+    read_depths: Dict[str, float],
+    links: Sequence[PhysicalLink],
+    haploid_depth: Optional[float] = None,
+    ploidy: Optional[int] = None,
+) -> GfaCnCalibrationResult:
+    """Run tcore_v7 pure-GFA CN calibration and build CN-consistent effective depths."""
+    core_intervals, redundant = compute_core_intervals(segments, links)
+    contracted_links, bridge_paths_dir = contract_redundant_links(
+        segments, links, redundant
+    )
+    adj = build_oriented_adj(contracted_links, redundant, bridge_paths_dir)
+    hap_est = (
+        float(haploid_depth)
+        if haploid_depth is not None and haploid_depth > 0
+        else estimate_haploid_depth(segments, read_depths, redundant)
+    )
+    cal_depths, bubble_demoted = calibrate_bubble_depths(
+        segments, read_depths, adj, redundant, haploid_depth=hap_est
+    )
+    protected_cn1 = {
+        s
+        for s in bubble_demoted
+        if cal_depths.get(s, 0.0) / max(hap_est, 1e-6) < 1.45
+    }
+    cn, hap_cov, linear_demoted, flow_promoted, bubble_exempted = estimate_copy_numbers(
+        segments=segments,
+        read_depths=cal_depths,
+        adj=adj,
+        redundant=redundant,
+        ploidy=ploidy,
+        haploid_depth=hap_est,
+        protected_cn1=protected_cn1,
+        raw_read_depths=read_depths,
+    )
+    for s in protected_cn1:
+        if cn.get(s, 0) >= 2 and s in read_depths:
+            bubble_demoted.pop(s, None)
+            cal_depths[s] = read_depths[s]
+
+    effective_read_depths: Dict[str, float] = {}
+    effective_cn_ratios: Dict[str, float] = {}
+    for seg in segments:
+        c = cn.get(seg, 1)
+        has_obs = seg in cal_depths or seg in read_depths
+        cal_rd = float(cal_depths.get(seg, read_depths.get(seg, 0.0)))
+        raw_ratio = (cal_rd / hap_cov) if (cal_rd > 0 and hap_cov > 0) else 0.0
+        if seg in redundant:
+            if has_obs:
+                effective_read_depths[seg] = cal_rd
+                effective_cn_ratios[seg] = raw_ratio
+        elif c >= 2:
+            if raw_ratio < 1.5 or int(round(raw_ratio)) != c:
+                cn_ratio = float(c)
+                eff_rd = hap_cov * cn_ratio
+            else:
+                cn_ratio = raw_ratio
+                eff_rd = cal_rd
+            effective_read_depths[seg] = eff_rd
+            effective_cn_ratios[seg] = cn_ratio
+        else:
+            if seg in linear_demoted:
+                effective_read_depths[seg] = hap_cov
+                effective_cn_ratios[seg] = 1.0
+            elif has_obs:
+                effective_read_depths[seg] = cal_rd
+                effective_cn_ratios[seg] = raw_ratio
+
+    return GfaCnCalibrationResult(
+        haploid_depth=hap_cov,
+        core_intervals=core_intervals,
+        redundant_segments=redundant,
+        contracted_links=contracted_links,
+        calibrated_read_depths=cal_depths,
+        effective_read_depths=effective_read_depths,
+        effective_cn_ratios=effective_cn_ratios,
+        copy_numbers=cn,
+        bubble_demoted=bubble_demoted,
+        linear_demoted=linear_demoted,
+        flow_promoted=flow_promoted,
+        bubble_exempted=bubble_exempted,
+    )

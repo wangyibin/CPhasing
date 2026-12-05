@@ -29,20 +29,18 @@ tags:
 ## 安装指南 (Installation Instructions)
 
 === "推荐方式 (Pixi)" 
-    下载预编译的 CPhasing 组件并使用 `activate_cphasing` 脚本激活环境。请选择与您系统架构对应的命令：
+    在一个空目录中，使用与系统架构对应的命令下载并解压 CPhasing：
 
     === "x86-64 (标准 Linux)"
         ```shell
-        LATEST_URL=$(curl -s https://api.github.com/repos/wangyibin/CPhasing/releases/latest | grep "browser_download_url.*linux-64.tar.gz" | cut -d '"' -f 4)
-        wget $LATEST_URL
-        tar xzvf CPhasing*.tar.gz
+        LATEST_URL=$(curl -fsSL https://api.github.com/repos/wangyibin/CPhasing/releases/latest | grep '"browser_download_url".*\.linux-64\.tar\.gz"' | cut -d '"' -f 4)
+        wget -O "${LATEST_URL##*/}" "$LATEST_URL" && tar -xmzf "${LATEST_URL##*/}"
         ```
 
     === "aarch64 (ARM64)"
         ```shell
-        LATEST_URL=$(curl -s https://api.github.com/repos/wangyibin/CPhasing/releases/latest | grep "browser_download_url.*linux-aarch64.tar.gz" | cut -d '"' -f 4)
-        wget $LATEST_URL
-        tar xzvf CPhasing*.tar.gz
+        LATEST_URL=$(curl -fsSL https://api.github.com/repos/wangyibin/CPhasing/releases/latest | grep '"browser_download_url".*\.linux-aarch64\.tar\.gz"' | cut -d '"' -f 4)
+        wget -O "${LATEST_URL##*/}" "$LATEST_URL" && tar -xmzf "${LATEST_URL##*/}"
         ```
     
     ### 激活环境
@@ -168,37 +166,6 @@ tags:
     2. Pore-C流程依赖：   
         - [minimap2](https://github.com/lh3/minimap2)(>= v2.28, < v3)
     
-
-## 倒位修正的 C 扩展加速
-
-可选的 inversion C 扩展支持 `linux-64`、`linux-aarch64` 和项目指定的
-CPython 3.12。Release 包包含预编译扩展、C 源码及 ABI/校验记录；匹配的
-Release 包不要求用户安装编译器。
-
-源码安装时，`source bin/activate_cphasing` 使用所选环境的 Python 检查扩展，
-必要时编译到实际加载的源码包目录。检查包含源码/构建规则哈希、Python ABI、
-架构、二进制校验和与实际加载路径。重复激活、移动源码目录后可复用有效扩展，
-并发激活通过文件锁避免重复构建。源码编译需要 C 编译器、Python 头文件和
-setuptools；编译工具不会加入默认运行环境。
-
-编译或加载失败时，激活会打印原因和日志位置，并让当前源码目录及其工作进程
-使用现有 NumPy/Numba 回退路径。失败记录也会缓存，避免每次激活重复编译。
-修复编译器或头文件后，使用同一运行环境显式重试，再重新激活：
-
-```bash
-pixi run --as-is python scripts/inversion_native.py --retry
-source bin/activate_cphasing
-```
-
-非默认环境需在 `pixi run` 后添加 `-e ENV`，并向激活脚本传入 `ENV`。
-成功激活会清除先前的回退状态。refine 日志及审计中的 `inversion_kernel`
-记录实际内核。编译日志位于 `.release-work/inversion-build.log`，安装记录为
-`.native-install-inversion-*.json`。不要跨 Python ABI 或 CPU 架构复制 `.so`。
-模块导入和染色体搜索过程不会触发编译。
-
-源码 `pip install .` / `pip install -e .` 同样通过 setuptools 构建可选扩展。
-安装到 `site-packages` 后，避免再将未构建的源码目录加入 `PYTHONPATH`，
-否则源码包会遮蔽已安装的包。
 
 ## 维护者：自动构建与发布
 

@@ -33,21 +33,17 @@ tags:
 ## Installation Instructions
 
 === "recommended" 
-    Download the CPhasing and activate environments by the `activate_cphasing`.  Choose the command corresponding to your system architecture:
+    In an empty directory, download and extract the archive for your system architecture.
     === "x86-64 (Standard Linux)"
         ```shell
-        LATEST_URL=$(curl -s https://api.github.com/repos/wangyibin/CPhasing/releases/latest | grep "browser_download_url.*linux-64.tar.gz" | cut -d '"' -f 4)
-        wget $LATEST_URL
-        
-        tar xzvf CPhasing*.tar.gz
+        LATEST_URL=$(curl -fsSL https://api.github.com/repos/wangyibin/CPhasing/releases/latest | grep '"browser_download_url".*\.linux-64\.tar\.gz"' | cut -d '"' -f 4)
+        wget -O "${LATEST_URL##*/}" "$LATEST_URL" && tar -xmzf "${LATEST_URL##*/}"
         ```
 
     === "aarch64 (ARM64)"
         ```shell
-        LATEST_URL=$(curl -s https://api.github.com/repos/wangyibin/CPhasing/releases/latest | grep "browser_download_url.*linux-aarch64.tar.gz" | cut -d '"' -f 4)
-        wget $LATEST_URL
-        
-        tar xzvf CPhasing*.tar.gz
+        LATEST_URL=$(curl -fsSL https://api.github.com/repos/wangyibin/CPhasing/releases/latest | grep '"browser_download_url".*\.linux-aarch64\.tar\.gz"' | cut -d '"' -f 4)
+        wget -O "${LATEST_URL##*/}" "$LATEST_URL" && tar -xmzf "${LATEST_URL##*/}"
         ```
       
     ### Activate Environment
@@ -162,44 +158,6 @@ tags:
     2. For Pore-C pipeline   
         - [minimap2](https://github.com/lh3/minimap2)(>= v2.28, < v3)
     
-
-## Inversion refinement acceleration
-
-The optional inversion C extension supports `linux-64` and `linux-aarch64` with
-the project's CPython 3.12 runtime. Release archives include a precompiled
-extension and its source, ABI and checksum record. A matching Release does not
-require a compiler on the user's machine.
-
-For a source checkout, `source bin/activate_cphasing` checks the extension with
-the selected environment's Python and builds it into the source package when
-needed. It checks source/build-policy hashes, Python ABI, architecture, binary
-checksum and actual package loading. Unchanged successful builds are reused,
-including after moving a checkout; concurrent activations share a build lock.
-Source compilation requires a C compiler, Python headers and setuptools.
-Compiler dependencies are not added to the default runtime environment.
-
-If compilation or loading fails, activation prints the reason and build-log
-path, then selects the existing NumPy/Numba fallback for this checkout and its
-worker processes. An unchanged failed attempt is cached to avoid recompiling
-on every activation. After fixing the compiler/headers, explicitly retry with
-the same runtime environment, then reactivate:
-
-```bash
-pixi run --as-is python scripts/inversion_native.py --retry
-source bin/activate_cphasing
-```
-
-For a non-default environment, add `-e ENV` to `pixi run` and pass `ENV` to the
-activation script. Successful activation clears the previous fallback state.
-The refinement log and audit `inversion_kernel` field report the actual backend.
-Build logs are in `.release-work/inversion-build.log`; installation records are
-`.native-install-inversion-*.json`. Do not copy a `.so` between Python ABIs or
-architectures. No compilation occurs during module import or chromosome search.
-
-Source `pip install .` / `pip install -e .` also builds the optional extension
-through setuptools. After installing into `site-packages`, avoid adding an
-unbuilt source checkout to `PYTHONPATH`, which would shadow the installed package.
-
 ## Maintainers: automated releases
 
 The **Build CPhasing Release** GitHub Actions workflow builds and publishes on

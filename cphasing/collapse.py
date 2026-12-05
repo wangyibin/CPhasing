@@ -417,77 +417,195 @@ class CollapseFromGfa:
     """
     get collapsed contigs from gfa 
     """
-    def __init__(self, gfa, peak_value=None):
+    def __init__(self, gfa, peak_value=None, ploidy=None, calibrate_cn=True):
         self.gfa = gfa
         self.depth_file = Path(Path(self.gfa).name).with_suffix(".depth")
         self.peak_value = peak_value
+        self.ploidy = ploidy
+        self.calibrate_cn = calibrate_cn
+        self.length_db = {}
+        self.rd_db = {}
+        self.overlap_db = []
+        self.phys_links = ()
+        self.core_intervals = {}
+        self.redundant_segments = set()
+        self.calibration = None
+        self.calibrated_rd_db = {}
+        self.effective_rd_db = {}
+        self.effective_cn_ratio_db = {}
+        self.cn_db = {}
+        self.bubble_demoted = {}
+        self.linear_demoted = set()
+        self.flow_promoted = set()
+        self.bubble_exempted = set()
 
     def parse_gfa(self):
+        from .gfa import (
+            Gfa,
+            PhysicalLink,
+            SegmentEnd,
+            compute_core_intervals,
+        )
+
         length_db = {}
         rd_db = {}
         overlap_db = []
+        raw_links = defaultdict(list)
         with xopen(self.gfa) as f:
             for line in f:
-                if line.startswith("L"):
-                    parts = line.strip().split("\t")
-                    contig1, starnd1, contig2, strand2, overlap = parts[1], parts[2], parts[3], parts[4], parts[5]
-                    overlap = overlap.strip("M")
-                    overlap = int(overlap)
-
-                    overlap_db.append((contig1, starnd1, contig2, strand2, overlap))
-                elif line.startswith("S"):
-                    parts = line.strip().split("\t")
-                    contig, _, length, rd = parts[1], parts[2], parts[3], parts[4]
-                    length = int(length.split(":")[-1])
-
-                    rd = int(rd.split(":")[-1])
+                if not line.strip() or line.startswith("#"):
+                    continue
+                parts = line.rstrip("\r\n").split("\t")
+                rec = parts[0]
+                if rec == "L" and len(parts) >= 6:
+                    contig1, strand1, contig2, strand2, cigar = parts[1:6]
+                    ov1, ov2 = Gfa._parse_overlap_lengths(cigar)
+                    overlap_db.append((contig1, strand1, contig2, strand2, min(ov1, ov2)))
+                    end1 = SegmentEnd(contig1, "R" if strand1 == "+" else "L")
+                    end2 = SegmentEnd(contig2, "L" if strand2 == "+" else "R")
+                    if end1 <= end2:
+                        raw_links[(end1, end2)].append((ov1, ov2))
+                    else:
+                        raw_links[(end2, end1)].append((ov2, ov1))
+                elif rec == "S" and len(parts) >= 3:
+                    contig, seq = parts[1], parts[2]
+                    length = None
+                    rd = None
+                    for tag in parts[3:]:
+                        if tag.startswith("LN:i:"):
+                            length = int(tag.split(":")[-1])
+                        elif tag.startswith("rd:i:"):
+                            rd = int(tag.split(":")[-1])
+                        elif tag.startswith("rd:f:") or tag.startswith("dp:f:"):
+                            rd = float(tag.split(":")[-1])
+                    if length is None:
+                        length = 0 if seq == "*" else len(seq)
                     length_db[contig] = length
-                    rd_db[contig] = rd
-    
-        self.length_db = length_db 
-        self.rd_db = rd_db 
+                    if rd is not None:
+                        rd_db[contig] = rd
+
+        self.length_db = length_db
+        self.rd_db = rd_db
         self.overlap_db = overlap_db
+        phys_links = []
+        for (e1, e2), ovs in sorted(raw_links.items()):
+            if e1.segment not in length_db or e2.segment not in length_db:
+                continue
+            ov1_vals = sorted(x[0] for x in ovs)
+            ov2_vals = sorted(x[1] for x in ovs)
+            phys_links.append(
+                PhysicalLink(
+                    end1=e1,
+                    end2=e2,
+                    overlap1=ov1_vals[0],
+                    overlap2=ov2_vals[0],
+                    overlap1_range=(ov1_vals[0], ov1_vals[-1]),
+                    overlap2_range=(ov2_vals[0], ov2_vals[-1]),
+                    record_indices=(),
+                    overlap_disagreement=len(set(ovs)) > 1,
+                )
+            )
+        self.phys_links = tuple(phys_links)
+        self.core_intervals, self.redundant_segments = compute_core_intervals(
+            self.length_db, self.phys_links
+        )
 
     def split_depth_by_bin(self, binsize=10000):
         lengths = pd.Series(self.length_db, name="length")
         self.bins = _vectorized_bins(lengths, binsize, sort_contigs=False)
         if self.bins is None:
             self.bins = cooler.util.binnify(lengths, binsize)
-    
+
+    def _build_depth_df(self, rd_source=None):
+        if rd_source is None:
+            src = self.effective_rd_db if self.effective_rd_db else self.rd_db
+        else:
+            src = rd_source
+        df = self.bins.copy()
+        df['count'] = pd.to_numeric(df['chrom'].map(src.get), errors='coerce').fillna(0)
+        return df
+
     def get_depth_from_rd(self):
+        self.depth_df = self._build_depth_df()
+        gfa_str = str(self.gfa)
+        out_depth = gfa_str.replace(".gfa", ".depth") if ".gfa" in gfa_str else f"{gfa_str}.depth"
+        self.depth_df.to_csv(out_depth, sep='\t', header=False, index=False)
 
-        self.depth_df = self.bins.copy()
-        self.depth_df['count'] = self.depth_df['chrom'].map(self.rd_db.get)
-        self.gfa.replace(".gfa", ".depth")
-        self.depth_df.to_csv(self.gfa.replace(".gfa", ".depth"), sep='\t', header=False, index=False)
-       
-    def plot_distribution(self, output="plot", lower_value=0.1, upper_value=1.5 ):
-        data = self.depth_df['count']
+    def calibrate_copy_numbers(self, peak_depth):
+        from .gfa import calibrate_gfa_copy_numbers
 
+        cal = calibrate_gfa_copy_numbers(
+            segments=self.length_db,
+            read_depths=self.rd_db,
+            links=self.phys_links,
+            haploid_depth=peak_depth,
+            ploidy=self.ploidy,
+        )
+        self.calibration = cal
+        self.core_intervals = cal.core_intervals
+        self.redundant_segments = cal.redundant_segments
+        self.calibrated_rd_db = cal.calibrated_read_depths
+        self.effective_rd_db = cal.effective_read_depths
+        self.effective_cn_ratio_db = cal.effective_cn_ratios
+        self.cn_db = cal.copy_numbers
+        self.bubble_demoted = cal.bubble_demoted
+        self.linear_demoted = cal.linear_demoted
+        self.flow_promoted = cal.flow_promoted
+        self.bubble_exempted = cal.bubble_exempted
+        return cal
+
+    def plot_distribution(self, output="plot", lower_value=0.1, upper_value=None):
+        if upper_value is None:
+            upper_value = 1.45 if self.calibrate_cn else 1.5
+
+        df = self.depth_df
         if self.peak_value is not None:
             peak_cov = float(self.peak_value)
             lower_thr = peak_cov * lower_value
             upper_thr = peak_cov * upper_value
         else:
+            non_red = (
+                ~df['chrom'].astype(str).isin(self.redundant_segments)
+                if self.redundant_segments
+                else pd.Series(True, index=df.index)
+            )
+            seg_len = df['chrom'].astype(str).map(self.length_db).fillna(0)
+            pos = df['count'] > 0
+            peak_data = df.loc[non_red & (seg_len >= 10_000) & pos, 'count']
+            if peak_data.empty:
+                peak_data = df.loc[non_red & pos, 'count']
+            if peak_data.empty:
+                peak_data = df.loc[pos, 'count']
+            if peak_data.empty:
+                logger.warning("No positive read depth entries in GFA; defaulting haploid peak to 1.0.")
+                return 1.0, float(lower_value), float(upper_value)
             peak_cov, lower_thr, upper_thr = find_haploid_peak(
-                data,
-                max_multiplier=upper_value
+                peak_data,
+                max_multiplier=upper_value,
             )
 
         fig, ax = plt.subplots(figsize=(5.7, 5))
         plt.rcParams['font.family'] = 'Arial'
 
-        data = data[data <= np.percentile(data, 98) * 1.5]
+        plot_data = df.loc[df['count'] > 0, 'count']
+        if plot_data.empty:
+            plot_data = df['count']
+        if not plot_data.empty:
+            q98 = np.percentile(plot_data, 98)
+            filtered = plot_data[plot_data <= q98 * 1.5]
+            if not filtered.empty:
+                plot_data = filtered
         ax.xaxis.set_major_locator(MaxNLocator(nbins=5))
         ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
 
-
-        kdelines = sns.kdeplot(data, ax=ax, color='#209093', linewidth=2)
-        plt.ticklabel_format(style='sci', axis='y', scilimits=(0,0))
+        if len(plot_data) >= 2 and plot_data.nunique() >= 2:
+            sns.kdeplot(plot_data, ax=ax, color='#209093', linewidth=2)
+        elif len(plot_data) >= 1:
+            ax.hist(plot_data, bins=10, color='#209093', alpha=0.6)
+        plt.ticklabel_format(style='sci', axis='y', scilimits=(0, 0))
         formatter = plt.gca().get_yaxis().get_major_formatter()
         plt.gca().yaxis.set_major_formatter(formatter)
         plt.gca().yaxis.get_offset_text().set_fontsize(14)
-        # plt.ticklabel_format(style='sci', axis='x', scilimits=(0,0))
         formatter = plt.gca().get_xaxis().get_major_formatter()
         plt.gca().xaxis.set_major_formatter(formatter)
         plt.gca().xaxis.get_offset_text().set_fontsize(14)
@@ -496,17 +614,13 @@ class CollapseFromGfa:
         plt.xlabel("Coverage", fontsize=20)
         plt.ylabel("Density", fontsize=20)
 
-        x = kdelines.lines[0].get_xdata()
-        y = kdelines.lines[0].get_ydata()
-
         ax.axvline(peak_cov, ls='--', color='#b02418')
-        ax.text(peak_cov, ax.get_ylim()[1]*0.95, f"{peak_cov:.1f}",
+        ax.text(peak_cov, ax.get_ylim()[1] * 0.95, f"{peak_cov:.1f}",
                 color='#b02418', ha='center')
-        # ax.axvspan(lower_thr, upper_thr, color='#ccc', alpha=0.25)
         ax.axvline(upper_thr, ls='--', color='#253761')
-        ax.text(upper_thr, ax.get_ylim()[1]*0.95, f"{upper_thr:.1f}",
+        ax.text(upper_thr, ax.get_ylim()[1] * 0.95, f"{upper_thr:.1f}",
                 color='#253761', ha='center')
-        
+
         sns.despine()
         plt.legend([], frameon=False)
         ax.spines['bottom'].set_linewidth(1.5)
@@ -515,41 +629,109 @@ class CollapseFromGfa:
 
         plt.savefig(f'{output}.kde.plot.png', dpi=600, bbox_inches='tight')
         plt.savefig(f'{output}.kde.plot.pdf', dpi=600, bbox_inches='tight')
+        plt.close(fig)
 
-        
-        # return int(x[max_idx]), x[max_idx] * lower_value, x[max_idx] * upper_value
-       
         return peak_cov, lower_thr, upper_thr
-        
 
     def run(self):
         self.parse_gfa()
         self.split_depth_by_bin()
-        self.get_depth_from_rd()
-        min_length = 50000
+        self.depth_df = self._build_depth_df(rd_source=self.rd_db)
         peak_depth, lower_depth, upper_depth = self.plot_distribution()
+
+        if self.calibrate_cn:
+            cal = self.calibrate_copy_numbers(peak_depth)
+            logger.info(
+                "GFA CN calibration (hap=%.2f): bubble_demoted=%d, linear_demoted=%d, "
+                "flow_promoted=%d, bubble_exempted=%d, redundant=%d",
+                peak_depth,
+                len(cal.bubble_demoted),
+                len(cal.linear_demoted),
+                len(cal.flow_promoted),
+                len(cal.bubble_exempted),
+                len(cal.redundant_segments),
+            )
+            self.get_depth_from_rd()
+
+            collapsed_rows = []
+            for contig in self.length_db:
+                cn = self.cn_db.get(contig, 0)
+                if cn >= 2:
+                    collapsed_rows.append(
+                        (
+                            contig,
+                            self.effective_rd_db[contig],
+                            self.effective_cn_ratio_db[contig],
+                            self.length_db[contig],
+                            cn,
+                        )
+                    )
+            collapsed_df = pd.DataFrame(
+                collapsed_rows,
+                columns=['contig', 'count', 'CN', 'length', 'int_cn'],
+            )
+            logger.info(
+                f"Identified {collapsed_df['length'].sum():,} bp contigs with calibrated CN >= 2 "
+                f"(hap={peak_depth:.2f}, thr={upper_depth:.2f})"
+            )
+            collapsed_df[['contig', 'count', 'CN']].to_csv(
+                "contigs.collapsed.contig.list", sep='\t', header=False, index=False
+            )
+            with open("contigs.collapsed.dup.contig.list", 'w') as out:
+                for _, row in collapsed_df.iterrows():
+                    contig, cn = row['contig'], int(row['int_cn'])
+                    for i in range(2, cn + 1):
+                        print(contig, f"{contig}_d{i}", sep='\t', file=out)
+
+            low_rows = []
+            for contig, raw_rd in self.rd_db.items():
+                eff_rd = self.effective_rd_db.get(contig, raw_rd)
+                if eff_rd < lower_depth:
+                    cn_ratio = self.effective_cn_ratio_db.get(
+                        contig, eff_rd / peak_depth if peak_depth > 0 else 0.0
+                    )
+                    low_rows.append(
+                        (contig, eff_rd, cn_ratio, self.length_db.get(contig, 0))
+                    )
+            low_df = pd.DataFrame(
+                low_rows, columns=['contig', 'count', 'CN', 'length']
+            )
+            logger.info(
+                f"Identified {low_df['length'].sum():,} bp contigs with read depth < {lower_depth:.2f}"
+            )
+            low_df[['contig', 'count', 'CN']].to_csv(
+                "contigs.low.contig.list", sep='\t', header=False, index=False
+            )
+            return
+
+        self.get_depth_from_rd()
         rd_df = pd.DataFrame(self.rd_db.items(), columns=['contig', 'count'])
+        if rd_df.empty:
+            empty_df = pd.DataFrame(columns=['contig', 'count', 'CN'])
+            empty_df.to_csv("contigs.collapsed.contig.list", sep='\t', header=False, index=False)
+            Path("contigs.collapsed.dup.contig.list").write_text("")
+            empty_df.to_csv("contigs.low.contig.list", sep='\t', header=False, index=False)
+            return
 
         rd_df['length'] = rd_df['contig'].map(self.length_db.get)
-        # rd_df = rd_df[rd_df['length'] >= min_length]
-
         rd_df['CN'] = rd_df['count'] / peak_depth
 
-        collapsed_df = rd_df[rd_df['count'] >= upper_depth]
+        collapsed_df = rd_df[rd_df['count'] >= upper_depth].copy()
         logger.info(f"Identified {collapsed_df['length'].sum():,} bp contigs with read depth >= {upper_depth:.2f}")
-        collapsed_df.drop(columns=["length"], inplace=True)
-        collapsed_df.to_csv("contigs.collapsed.contig.list", sep='\t', header=False, index=False)
-        ## generate duplication contig list for collapsed contigs
+        collapsed_df.drop(columns=["length"]).to_csv(
+            "contigs.collapsed.contig.list", sep='\t', header=False, index=False
+        )
         collapsed_df['CN'] = round(collapsed_df['CN'])
         with open("contigs.collapsed.dup.contig.list", 'w') as out:
-            for idx, row in collapsed_df.iterrows():
+            for _, row in collapsed_df.iterrows():
                 contig, cn = row['contig'], row['CN']
                 for i in range(2, int(cn) + 1):
                     print(contig, f"{contig}_d{i}", sep='\t', file=out)
-        low_df = rd_df[rd_df['count'] < lower_depth]
+        low_df = rd_df[rd_df['count'] < lower_depth].copy()
         logger.info(f"Identified {low_df['length'].sum():,} bp contigs with read depth < {lower_depth:.2f}")
-        low_df.drop(columns=["length"], inplace=True)
-        low_df.to_csv("contigs.low.contig.list", sep='\t', header=False, index=False)
+        low_df.drop(columns=["length"]).to_csv(
+            "contigs.low.contig.list", sep='\t', header=False, index=False
+        )
 
 
 class CollapseContigs:

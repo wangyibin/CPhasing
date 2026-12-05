@@ -19,6 +19,7 @@ ROOT_FILES = {'LICENSE', 'README.md', 'requirements.txt', 'pyproject.toml',
               'setup.py', 'pixi.toml', 'pixi.lock'}
 LAUNCHERS = {'activate_cphasing', 'deactivate_cphasing', 'cphasing',
              'cphasing-cli', 'hitig', 'methalign', 'migrate_cphasing_env'}
+EXAMPLE_FILES = {'examples/README.md', 'examples/download.sh', 'examples/run_example.sh'}
 INSTALLER_FILES = {'scripts/release.py', 'scripts/install_native.py',
                    'scripts/release-components.json', 'scripts/native-build/pixi.toml',
                    'scripts/native_provider.py', 'scripts/native_release.py'}
@@ -127,7 +128,7 @@ def runtime_path(name):
     path = Path(name)
     if path.is_absolute() or '..' in path.parts:
         return False
-    if name in INSTALLER_FILES:
+    if name in INSTALLER_FILES or name in EXAMPLE_FILES:
         return True
     if name in INVERSION_SOURCES:
         return True
@@ -146,7 +147,8 @@ def runtime_path(name):
 def copy_runtime(root, stage):
     # Ask Git for source paths, never walk environments, vendor trees or datasets.
     result = subprocess.run(['git', 'ls-files', '-z', '--cached', '--others',
-                             '--exclude-standard', '--', *sorted(ROOT_FILES | INSTALLER_FILES), 'cphasing', 'bin'], cwd=root, check=True,
+                             '--exclude-standard', '--', *sorted(ROOT_FILES | INSTALLER_FILES | EXAMPLE_FILES),
+                             'cphasing', 'bin'], cwd=root, check=True,
                             stdout=subprocess.PIPE)
     names = {os.fsdecode(n) for n in result.stdout.split(b'\0') if n}
     for name in sorted(names):
@@ -164,7 +166,7 @@ def copy_runtime(root, stage):
         shutil.copy2(source, dest)
     for required in ('LICENSE', 'pixi.toml', 'pixi.lock', 'requirements.txt',
                      'bin/activate_cphasing', 'bin/cphasing', 'cphasing/__init__.py',
-                     'setup.py', 'pyproject.toml', *INVERSION_SOURCES,
+                     'setup.py', 'pyproject.toml', *INVERSION_SOURCES, *sorted(EXAMPLE_FILES),
                      'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'):
         if not (stage / required).is_file():
             raise ValueError('Missing runtime source file: ' + required)

@@ -2,7 +2,7 @@
   "chromap": {
     "url": "https://github.com/wangyibin/chromap.git",
     "branch": "cphasing",
-    "commit": "19877dbec4a3fe94979bbeda2bac3cbbe488d5d2"
+    "commit": "cce7a3e448df7d3d0e6f38a16ca963e6f1e99581"
   },
   "cphasing-rs": {
     "url": "https://github.com/wangyibin/cphasing-rs.git",

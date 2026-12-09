@@ -6,8 +6,10 @@ the algorithms of travelling salesman problem
 """
 
 import argparse
+import gzip
 import logging
 import glob
+import math
 import os
 import os.path as op
 import sys
@@ -32,7 +34,7 @@ import re
 import scipy
 import shutil
 
-from collections import defaultdict, OrderedDict, Counter
+from collections import defaultdict, deque, OrderedDict, Counter
 from joblib import Parallel, delayed, cpu_count
 from itertools import combinations, permutations, product
 from pathlib import Path
@@ -47,6 +49,8 @@ from ..algorithms.hypergraph import IRMM
 from .._config import *
 from .._threads import configure_polars_threads
 from ..core import AlleleTable, CountRE, ClusterTable, Tour
+
+_CORE_ALLELE_TABLE = AlleleTable
 from ..paf import read_paf_identities
 from ..utilities import (
     decompress_cmd,
@@ -70,362 +74,961 @@ def _corrected_agp_path(path):
 
 # from line_profiler import profile
 
+_EMPTY_ALIGN_ALLELE_SCHEMA = {
+    "u": pl.String,
+    "v": pl.String,
+    "ov1": pl.Float64,
+    "ov2": pl.Float64,
+    "sh": pl.Float64,
+    "sim": pl.Float64,
+    "st": pl.Int8,
+}
+
+_HOMOLOG_STEM_RES = (
+    # Standard CPhasing / ALLHiC style: Chr01g1, ChrXg2, group1g1, LG01g2
+    re.compile(r"^(.+)g\d+$"),
+    # Explicit hap/hp/h/pat/mat suffix: Chr01_hap1, LG01-hapA, chr1_h2, chr1_paternal
+    re.compile(
+        r"^(.+?)[_.-](?:(?:hap|Hap|HAP|hp|HP)[A-Za-z0-9]+|[hH]\d+|(?:pat|mat|paternal|maternal))$"
+    ),
+)
+
+
+def _extract_homolog_group(tour_path):
+    """Extract homologous chromosome group from a tour filename stem, or `None` if ungrouped."""
+    stem = Path(str(tour_path)).stem
+    for rx in _HOMOLOG_STEM_RES:
+        m = rx.match(stem)
+        if m is not None:
+            return m.group(1)
+    return None
+
+
+def _open_maybe_gz(path: Path):
+    if str(path).endswith(".gz"):
+        return gzip.open(path, "rt")
+    return open(path, "r")
+
+
+def _parse_align_strand(tok: str) -> int:
+    s = tok.strip()
+    if s in ("-1", "-"):
+        return -1
+    if s in ("1", "+1", "+"):
+        return 1
+    try:
+        v = int(float(s))
+        if v < 0:
+            return -1
+        if v > 0:
+            return 1
+    except ValueError:
+        pass
+    return 0
+
+
+def _read_allele_table_fast_for_align(path: Path, min_sim: float = 0.85):
+    """Fast multi-threaded Polars loader for `allele2` files (plain text or `.gz`).
+
+    Returns `(header_lengths, df)` where `df` has columns `(u, v, ov1, ov2, sh, sim, st)`.
+    Falls back to streaming pure Python for space-delimited or ragged inputs.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return {}, pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA)
+
+    header_lengths = {}
+    is_tab = False
+    ncols = 0
+    has_data = False
+    with _open_maybe_gz(p) as fh:
+        for line in fh:
+            if not line or line == "\n" or line == "\r\n":
+                continue
+            if line[0] == "#":
+                hp = line[1:].strip().split()
+                if len(hp) >= 2:
+                    try:
+                        ln = float(hp[1])
+                        if ln > 0.0:
+                            header_lengths[hp[0]] = ln
+                    except ValueError:
+                        pass
+                continue
+            has_data = True
+            if "\t" in line:
+                is_tab = True
+                ncols = len(line.rstrip("\r\n").split("\t"))
+            else:
+                ncols = len(line.split())
+            break
+
+    if not has_data:
+        return header_lengths, pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA)
+
+    if is_tab and ncols >= 8:
+        use_st = ncols >= 9
+        cols_idx = [2, 3, 4, 5, 6, 7, 8] if use_st else [2, 3, 4, 5, 6, 7]
+        schema_overrides = {
+            "column_3": pl.String,
+            "column_4": pl.String,
+            "column_5": pl.Float64,
+            "column_6": pl.Float64,
+            "column_7": pl.Float64,
+            "column_8": pl.Float64,
+        }
+        if use_st:
+            schema_overrides["column_9"] = pl.String
+        new_names = (
+            ["u", "v", "ov1", "ov2", "sh", "sim", "st_raw"]
+            if use_st
+            else ["u", "v", "ov1", "ov2", "sh", "sim"]
+        )
+        try:
+            df = pl.read_csv(
+                str(p),
+                separator="\t",
+                has_header=False,
+                comment_prefix="#",
+                columns=cols_idx,
+                new_columns=new_names,
+                schema_overrides=schema_overrides,
+                ignore_errors=False,
+            )
+            mask = (pl.col("u") != pl.col("v")) & pl.col("sim").is_not_null()
+            if min_sim > 0.0:
+                mask = mask & (pl.col("sim") >= float(min_sim))
+            df = df.filter(mask)
+            if use_st:
+                st_clean = pl.col("st_raw").str.strip_chars()
+                st_num = st_clean.cast(pl.Float64, strict=False)
+                st_expr = (
+                    pl.when(st_clean.is_in(["-1", "-"]) | (st_num < 0.0))
+                    .then(pl.lit(-1, dtype=pl.Int8))
+                    .when(st_clean.is_in(["1", "+1", "+"]) | (st_num > 0.0))
+                    .then(pl.lit(1, dtype=pl.Int8))
+                    .otherwise(pl.lit(0, dtype=pl.Int8))
+                    .alias("st")
+                )
+                df = df.with_columns(st_expr).drop("st_raw")
+            else:
+                df = df.with_columns(pl.lit(0, dtype=pl.Int8).alias("st"))
+            return header_lengths, df.select(["u", "v", "ov1", "ov2", "sh", "sim", "st"])
+        except Exception:
+            pass
+
+    # Pure-Python fallback for whitespace-delimited or ragged files
+    us, vs, ov1s, ov2s, shs, sims, sts = [], [], [], [], [], [], []
+    with _open_maybe_gz(p) as fh:
+        for line in fh:
+            if not line or line[0] == "#" or line == "\n" or line == "\r\n":
+                continue
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 8:
+                parts = line.split()
+                if len(parts) < 8:
+                    continue
+            u, v = parts[2], parts[3]
+            if u == v:
+                continue
+            try:
+                ov1 = float(parts[4])
+                ov2 = float(parts[5])
+                sh = float(parts[6])
+                sim = float(parts[7])
+            except ValueError:
+                continue
+            if sim < min_sim:
+                continue
+            st = _parse_align_strand(parts[8]) if len(parts) >= 9 else 0
+            us.append(u)
+            vs.append(v)
+            ov1s.append(ov1)
+            ov2s.append(ov2)
+            shs.append(sh)
+            sims.append(sim)
+            sts.append(st)
+    if not us:
+        return header_lengths, pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA)
+    return header_lengths, pl.DataFrame(
+        {
+            "u": pl.Series(us, dtype=pl.String),
+            "v": pl.Series(vs, dtype=pl.String),
+            "ov1": pl.Series(ov1s, dtype=pl.Float64),
+            "ov2": pl.Series(ov2s, dtype=pl.Float64),
+            "sh": pl.Series(shs, dtype=pl.Float64),
+            "sim": pl.Series(sims, dtype=pl.Float64),
+            "st": pl.Series(sts, dtype=pl.Int8),
+        }
+    )
+
+
+def _allele_table_to_polars_for_align(at, min_sim: float = 0.85):
+    """Normalize a file path or `AlleleTable` object to `(header_lengths, df, valid)`."""
+    if at is None:
+        return {}, pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA), False
+
+    if isinstance(at, (str, Path)):
+        hdrs, df = _read_allele_table_fast_for_align(Path(at), min_sim=min_sim)
+        return hdrs, df, True
+
+    header_lengths = {}
+    info = getattr(at, "info", None)
+    if isinstance(info, dict):
+        for k, vals in info.items():
+            if isinstance(vals, (list, tuple)) and len(vals) >= 2:
+                try:
+                    ln = float(vals[1])
+                    if ln > 0.0:
+                        header_lengths[str(k)] = ln
+                except (ValueError, TypeError):
+                    pass
+
+    data = getattr(at, "data", None)
+    if data is None or not isinstance(data, pd.DataFrame) or data.empty:
+        return header_lengths, pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA), False
+
+    cols = set(data.columns)
+    if 1 in cols and 2 in cols:
+        c_u, c_v = 1, 2
+    elif "contig1" in cols and "contig2" in cols:
+        c_u, c_v = "contig1", "contig2"
+    else:
+        return header_lengths, pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA), False
+
+    if "mzShared" not in cols or "similarity" not in cols:
+        return header_lengths, pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA), False
+
+    u_arr = data[c_u].astype(str).to_numpy()
+    v_arr = data[c_v].astype(str).to_numpy()
+    sh_arr = pd.to_numeric(data["mzShared"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    sim_arr = pd.to_numeric(data["similarity"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    ov1_arr = (
+        pd.to_numeric(data["mz1"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        if "mz1" in cols
+        else sh_arr
+    )
+    ov2_arr = (
+        pd.to_numeric(data["mz2"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        if "mz2" in cols
+        else sh_arr
+    )
+    if "strand" in cols:
+        raw_st = data["strand"]
+        if pd.api.types.is_numeric_dtype(raw_st):
+            num_st = raw_st.fillna(0).to_numpy(dtype=np.float64)
+            st_arr = np.where(num_st < 0, -1, np.where(num_st > 0, 1, 0)).astype(np.int8)
+        else:
+            st_arr = np.fromiter(
+                (_parse_align_strand(str(x)) for x in raw_st.tolist()),
+                dtype=np.int8,
+                count=len(raw_st),
+            )
+    else:
+        st_arr = np.zeros(len(data), dtype=np.int8)
+
+    mask = (u_arr != v_arr) & (sim_arr >= float(min_sim))
+    if not np.any(mask):
+        return header_lengths, pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA), True
+
+    df = pl.DataFrame(
+        {
+            "u": pl.Series(u_arr[mask], dtype=pl.String),
+            "v": pl.Series(v_arr[mask], dtype=pl.String),
+            "ov1": pl.Series(ov1_arr[mask], dtype=pl.Float64),
+            "ov2": pl.Series(ov2_arr[mask], dtype=pl.Float64),
+            "sh": pl.Series(sh_arr[mask], dtype=pl.Float64),
+            "sim": pl.Series(sim_arr[mask], dtype=pl.Float64),
+            "st": pl.Series(st_arr[mask], dtype=pl.Int8),
+        }
+    )
+    return header_lengths, df, True
+
+
+def _align_weighted_midranks(vals: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Compute exact weighted mid-ranks in `[0, sum(weights)]` in vectorized NumPy."""
+    n = len(vals)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    ord_i = np.argsort(vals, kind="mergesort")
+    sv = vals[ord_i]
+    sw = weights[ord_i]
+    change = np.flatnonzero(sv[1:] != sv[:-1]) + 1
+    starts = np.concatenate(([0], change))
+    ends = np.concatenate((change, [n]))
+    csum = np.cumsum(sw)
+    end_cum = csum[ends - 1]
+    start_cum = np.empty_like(end_cum)
+    start_cum[0] = 0.0
+    if len(starts) > 1:
+        start_cum[1:] = end_cum[:-1]
+    run_mid = 0.5 * (start_cum + end_cum)
+    ranks = np.empty(n, dtype=np.float64)
+    ranks[ord_i] = np.repeat(run_mid, ends - starts)
+    return ranks
+
+
+def _align_weighted_spearman(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    ws: np.ndarray,
+    len_a: float,
+    len_b: float,
+    min_unique: int = 3,
+    min_std_frac: float = 0.04,
+):
+    """Return `(rho, cov_a, cov_b, total_weight)` guarded by uniqueness and spread."""
+    if len(ws) < min_unique:
+        return 0.0, 0.0, 0.0, 0.0
+    if not np.all(ws > 0.0):
+        pos_mask = ws > 0.0
+        xs, ys, ws = xs[pos_mask], ys[pos_mask], ws[pos_mask]
+    if len(ws) < min_unique:
+        return 0.0, 0.0, 0.0, 0.0
+    w_tot = float(ws.sum())
+    if w_tot <= 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+    if len(np.unique(xs)) < min_unique or len(np.unique(ys)) < min_unique:
+        return 0.0, 0.0, 0.0, w_tot
+
+    la = max(1.0, float(len_a))
+    lb = max(1.0, float(len_b))
+    mx = float(np.dot(ws, xs) / w_tot)
+    my = float(np.dot(ws, ys) / w_tot)
+    sx = math.sqrt(max(0.0, float(np.dot(ws, (xs - mx) ** 2) / w_tot)))
+    sy = math.sqrt(max(0.0, float(np.dot(ws, (ys - my) ** 2) / w_tot)))
+    if sx < min_std_frac * la or sy < min_std_frac * lb:
+        return 0.0, 0.0, 0.0, w_tot
+
+    rx = _align_weighted_midranks(xs, ws)
+    ry = _align_weighted_midranks(ys, ws)
+    dx = rx - 0.5 * w_tot
+    dy = ry - 0.5 * w_tot
+    vx = float(np.dot(ws, dx * dx))
+    vy = float(np.dot(ws, dy * dy))
+    if vx <= 1e-12 or vy <= 1e-12:
+        return 0.0, 0.0, 0.0, w_tot
+    rho = max(-1.0, min(1.0, float(np.dot(ws, dx * dy) / math.sqrt(vx * vy))))
+    cov_a = min(1.0, 3.5 * sx / la)
+    cov_b = min(1.0, 3.5 * sy / lb)
+    return rho, cov_a, cov_b, w_tot
+
+
+def _align_refine_signs_local(M: np.ndarray, sigma: np.ndarray) -> np.ndarray:
+    """Deterministic exact 1-flip (and 2-flip for m <= 64) coordinate ascent on `s^T M s`."""
+    m = len(sigma)
+    s = sigma.astype(np.float64, copy=True)
+    for _ in range(10 * m):
+        fields = s * (M @ s)
+        worst = int(np.argmin(fields))
+        if fields[worst] < -1e-9:
+            s[worst] = -s[worst]
+        else:
+            break
+    if m <= 64:
+        for _ in range(4 * m):
+            fields = s * (M @ s)
+            best_gain = 1e-9
+            best_pair = None
+            for i in range(m):
+                fi = fields[i]
+                si = s[i]
+                for j in range(i + 1, m):
+                    gain = -2.0 * (fi + fields[j]) + 4.0 * si * s[j] * M[i, j]
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_pair = (i, j)
+            if best_pair is None:
+                break
+            i_b, j_b = best_pair
+            s[i_b] = -s[i_b]
+            s[j_b] = -s[j_b]
+            for _ in range(2 * m):
+                fields = s * (M @ s)
+                worst = int(np.argmin(fields))
+                if fields[worst] < -1e-9:
+                    s[worst] = -s[worst]
+                else:
+                    break
+    return s
+
+
+def _align_mst_sign_seed(M: np.ndarray) -> np.ndarray:
+    """Global Kruskal Maximum Spanning Tree over `|M_ij|` with full Union-Find merging."""
+    m = M.shape[0]
+    edges = []
+    for i in range(m):
+        for j in range(i + 1, m):
+            w = float(M[i, j])
+            aw = abs(w)
+            if aw > 1e-9:
+                edges.append((aw, i, j, 1.0 if w >= 0.0 else -1.0))
+    edges.sort(key=lambda e: (-e[0], e[1], e[2]))
+
+    parent = list(range(m))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    adj = [[] for _ in range(m)]
+    taken = 0
+    for _aw, u, v, sgn in edges:
+        ru, rv = _find(u), _find(v)
+        if ru != rv:
+            parent[ru] = rv
+            adj[u].append((v, sgn))
+            adj[v].append((u, sgn))
+            taken += 1
+            if taken == m - 1:
+                break
+
+    sigma = np.zeros(m, dtype=np.float64)
+    for start in range(m):
+        if sigma[start] != 0.0:
+            continue
+        sigma[start] = 1.0
+        q = deque([start])
+        while q:
+            u = q.popleft()
+            for v, sgn in adj[u]:
+                if sigma[v] == 0.0:
+                    sigma[v] = sigma[u] * sgn
+                    q.append(v)
+    return sigma
+
+
+def _solve_consensus_signs(S: np.ndarray, lengths, plus_minus_bp, names, exact_max_m: int = 14):
+    """Reference-free global parallel orientation sign solver (`+1` keep / `-1` reverse).
+
+    Solves `max_{s in {+-1}^m} s^T S s` per connected component (exact vectorized
+    enumeration for `m <= 14`; spectral synchronization + Kruskal MST + coordinate
+    ascent for `m > 14`), then selects global polarity (`+s` vs `-s`) by consensus
+    majority rather than anchoring to `tours[0]` or the longest homolog.
+    """
+    k = len(names)
+    if k < 2:
+        return [1] * k
+    S_sym = 0.5 * (np.asarray(S, dtype=np.float64) + np.asarray(S, dtype=np.float64).T)
+    np.fill_diagonal(S_sym, 0.0)
+
+    visited = [False] * k
+    comps = []
+    for start in range(k):
+        if visited[start]:
+            continue
+        comp = []
+        q = deque([start])
+        visited[start] = True
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            for v in range(k):
+                if not visited[v] and abs(float(S_sym[u, v])) > 1e-9:
+                    visited[v] = True
+                    q.append(v)
+        comp.sort()
+        comps.append(comp)
+
+    signs = [1] * k
+    for comp in comps:
+        m = len(comp)
+        if m < 2:
+            continue
+        M = S_sym[np.ix_(comp, comp)].copy()
+        np.fill_diagonal(M, 0.0)
+
+        if m <= exact_max_m:
+            n_states = 1 << (m - 1)
+            idx = np.arange(n_states, dtype=np.uint32)
+            bits = np.ones((n_states, m), dtype=np.float64)
+            for b in range(1, m):
+                bits[:, b] = np.where((idx >> (b - 1)) & 1, 1.0, -1.0)
+            scores = ((bits @ M) * bits).sum(axis=1)
+            max_sc = float(scores.max())
+            tie_idx = np.where(scores >= max_sc - 1e-9 * max(1.0, abs(max_sc)))[0]
+            if len(tie_idx) == 1:
+                best = bits[int(tie_idx[0])].copy()
+            else:
+                maj = np.abs(bits[tie_idx].sum(axis=1))
+                best = bits[int(tie_idx[int(np.argmax(maj))])].copy()
+        else:
+            deg = np.maximum(np.abs(M).sum(axis=1), 1e-12)
+            inv_sq = 1.0 / np.sqrt(deg)
+            M_norm = M * inv_sq[:, None] * inv_sq[None, :]
+            _, evecs = np.linalg.eigh(M_norm)
+            seed_spec = np.where(evecs[:, -1] >= 0.0, 1.0, -1.0)
+            seed_mst = _align_mst_sign_seed(M)
+            seed_id = np.ones(m, dtype=np.float64)
+
+            best = None
+            best_obj = -1e300
+            for seed in (seed_spec, seed_mst, seed_id):
+                cand = _align_refine_signs_local(M, seed)
+                obj = float(cand @ M @ cand)
+                if best is None or obj > best_obj + 1e-9:
+                    best = cand
+                    best_obj = obj
+                elif abs(obj - best_obj) <= 1e-9 and abs(float(cand.sum())) > abs(float(best.sum())):
+                    best = cand
+
+        fields = best * (M @ best)
+        decisive = [idx for idx in range(m) if fields[idx] > 1e-9]
+        if not decisive:
+            continue
+
+        c_str = np.maximum(0.0, fields)
+        v_cnt = sum(float(best[idx]) for idx in decisive)
+        v_con = sum(float(c_str[idx] * best[idx]) for idx in decisive)
+        c_tot = sum(float(c_str[idx]) for idx in decisive)
+        v_pm = sum(float(plus_minus_bp[comp[idx]] * best[idx]) for idx in decisive)
+        v_len = sum(float(lengths[comp[idx]] * best[idx]) for idx in decisive)
+
+        flip_global = False
+        if v_cnt < -1e-9:
+            flip_global = True
+        elif abs(v_cnt) <= 1e-9:
+            if abs(v_con) > 1e-6 * max(1.0, c_tot):
+                flip_global = v_con < 0.0
+            elif abs(v_pm) > 1e-6:
+                flip_global = v_pm < 0.0
+            elif abs(v_len) > 1e-6:
+                flip_global = v_len < 0.0
+            else:
+                first_idx = min(decisive, key=lambda idx: names[comp[idx]])
+                flip_global = best[first_idx] < 0.0
+
+        if flip_global:
+            best = -best
+
+        for idx in range(m):
+            if fields[idx] <= 1e-9:
+                best[idx] = 1.0
+            signs[comp[idx]] = 1 if best[idx] >= 0.0 else -1
+
+    return signs
+
+
+def _extract_homolog_anchors_polars(
+    df: pl.DataFrame,
+    loc_elems,
+    loc_fams,
+    loc_objs,
+    loc_mids,
+    loc_oris,
+    n_objs: int,
+    min_sim: float = 0.85,
+):
+    """Extract sorted zero-copy NumPy `(pid, xa, xb, w)` anchors and strand votes in Rust."""
+    empty_i = np.empty(0, dtype=np.int64)
+    empty_f = np.empty(0, dtype=np.float64)
+    if df.is_empty() or not loc_elems:
+        return empty_i, empty_f, empty_f, empty_f, {}
+
+    loc_df = pl.DataFrame(
+        {
+            "e": pl.Series(loc_elems, dtype=pl.String),
+            "f": pl.Series(loc_fams, dtype=pl.Int32),
+            "o": pl.Series(loc_objs, dtype=pl.Int32),
+            "m": pl.Series(loc_mids, dtype=pl.Float64),
+            "ori": pl.Series(loc_oris, dtype=pl.Int8),
+        }
+    )
+    ef_df = (
+        loc_df.group_by("e")
+        .agg([pl.col("f").first().alias("f1"), pl.col("f").n_unique().alias("nf")])
+        .with_columns(pl.when(pl.col("nf") == 1).then(pl.col("f1")).otherwise(None).alias("f"))
+        .select(["e", "f"])
+    )
+
+    sub = (
+        df.filter((pl.col("sim") >= float(min_sim)) & (pl.col("u") != pl.col("v")))
+        .join(ef_df.rename({"e": "u", "f": "fu"}), on="u", how="inner")
+        .join(ef_df.rename({"e": "v", "f": "fv"}), on="v", how="inner")
+        .filter((pl.col("fu") == pl.col("fv")) | pl.col("fu").is_null() | pl.col("fv").is_null())
+        .with_columns(
+            [
+                pl.when(pl.col("sh") > 0.0)
+                .then(pl.col("sh"))
+                .otherwise(pl.min_horizontal(pl.col("ov1"), pl.col("ov2")))
+                .alias("w"),
+                pl.when(pl.col("u") < pl.col("v")).then(pl.col("u")).otherwise(pl.col("v")).alias("u_min"),
+                pl.when(pl.col("u") < pl.col("v")).then(pl.col("v")).otherwise(pl.col("u")).alias("v_max"),
+            ]
+        )
+        .filter(pl.col("w") > 0.0)
+        .sort("w", descending=True)
+        .unique(subset=["u_min", "v_max"], keep="first")
+        .select(["u_min", "v_max", "w", "st"])
+    )
+    if sub.is_empty():
+        return empty_i, empty_f, empty_f, empty_f, {}
+
+    n_i64 = int(n_objs)
+    exp = (
+        sub.join(
+            loc_df.rename({"e": "u_min", "f": "fa", "o": "oa", "m": "ma", "ori": "oria"}),
+            on="u_min",
+            how="inner",
+        )
+        .join(
+            loc_df.rename({"e": "v_max", "f": "fb", "o": "ob", "m": "mb", "ori": "orib"}),
+            on="v_max",
+            how="inner",
+        )
+        .filter((pl.col("fa") == pl.col("fb")) & (pl.col("oa") != pl.col("ob")))
+        .with_columns(
+            [
+                pl.when(pl.col("oa") < pl.col("ob"))
+                .then(pl.col("oa").cast(pl.Int64) * n_i64 + pl.col("ob").cast(pl.Int64))
+                .otherwise(pl.col("ob").cast(pl.Int64) * n_i64 + pl.col("oa").cast(pl.Int64))
+                .alias("pid"),
+                pl.when(pl.col("oa") < pl.col("ob")).then(pl.col("ma")).otherwise(pl.col("mb")).alias("xa"),
+                pl.when(pl.col("oa") < pl.col("ob")).then(pl.col("mb")).otherwise(pl.col("ma")).alias("xb"),
+                (
+                    pl.col("w")
+                    * (
+                        pl.col("oria").cast(pl.Float64)
+                        * pl.col("orib").cast(pl.Float64)
+                        * pl.col("st").cast(pl.Float64)
+                    )
+                ).alias("stv"),
+            ]
+        )
+        .sort("pid")
+    )
+    if exp.is_empty():
+        return empty_i, empty_f, empty_f, empty_f, {}
+
+    st_dict = {}
+    st_sub = exp.filter(pl.col("st") != 0)
+    if not st_sub.is_empty():
+        st_agg = st_sub.group_by("pid").agg([pl.col("stv").sum().alias("vs"), pl.col("w").sum().alias("ws")])
+        for pid_v, vs_v, ws_v in zip(
+            st_agg["pid"].to_list(), st_agg["vs"].to_list(), st_agg["ws"].to_list()
+        ):
+            st_dict[int(pid_v)] = (float(vs_v), float(ws_v))
+
+    return (
+        exp["pid"].to_numpy(),
+        exp["xa"].to_numpy(),
+        exp["xb"].to_numpy(),
+        exp["w"].to_numpy(),
+        st_dict,
+    )
+
+
 class HaplotypeAlign:
     """
+    Align homologous tours within each chromosome group into a mutually parallel direction
+    via reference-free all-pairs global consensus (never anchored to `tours[0]` or longest).
 
-    Align haplotype into parallel line
+    Combines macro-positional weighted Spearman correlation and direct sequence strand
+    concordance over shared collapsed contigs and `allele2` pairs using Polars + NumPy.
 
     Params:
     --------
-    at: AlleleTable
-        AlleleTable with `allele2` format
-    hap_tour_db: dict
-        haplotype tour dict
-        {"Chr01": [Tour, Tour, Tour ...],
-            "Chr02": [Tour, Tour, Tour ...]}
+    at: AlleleTable | str | Path
+        AlleleTable (`allele2` format) or direct path to `allele.table` (supports `.gz`).
+    tour_list: list
+        List of tour file paths.
+    workdir: str
+        Output directory for saving reversed tour files.
+    threads: int
+        Polars thread budget.
+    contig_lengths: dict | None
+        Optional `{contig: length_bp}` mapping; falls back to `#` header lengths in
+        `allele.table` and then ordinal contig positions (`1.0`).
+    min_sim: float
+        Minimum allelic similarity threshold (default `0.85`).
     """
 
-    def __init__(self, at: AlleleTable, tour_list: list, workdir=".", threads: int = 4):
-        self.tour_list = tour_list
-        try:
-            raw = at.data[[1, 2, "mzShared", "strand", "similarity"]].copy()
-            
-            for col, dtype in [("mzShared", np.int64), ("strand", np.int8), ("similarity", float)]:
-                if not np.issubdtype(raw[col].dtype, np.number):
-                    raw[col] = pd.to_numeric(raw[col], errors="coerce").fillna(0)
-                else:
-                    raw[col] = raw[col].fillna(0)
-                raw[col] = raw[col].astype(dtype)
-
-            raw["strand_weight"] = raw["strand"].astype(float) * raw["mzShared"].astype(float)
-
-            self.allele_data = raw.groupby([1, 2], sort=False).agg(
-                mzShared=("mzShared", "sum"),
-                similarity=("similarity", "max"),
-                strand_weight=("strand_weight", "sum")
-            )
-            
-            self.allele_data["strand"] = np.where(
-                self.allele_data["strand_weight"] < 0, np.int8(-1), np.int8(1)
-            )
-            self.allele_data.drop(columns=["strand_weight"], inplace=True)
-
-            if not self.allele_data.index.is_unique:
-                self.allele_data = self.allele_data[
-                    ~self.allele_data.index.duplicated(keep="first")
-                ]
-
-        except KeyError:
-            logger.warning("Allele table is empty, skipped HaplotypeAlign.")
-            return
-        self.hap_tour_db = self.get_hap_tour_db(self.tour_list)
+    def __init__(
+        self,
+        at,
+        tour_list: list,
+        workdir=".",
+        threads: int = 4,
+        contig_lengths=None,
+        min_sim: float = 0.85,
+    ):
+        self.tour_list = list(tour_list)
         self.workdir = workdir
         self.threads = threads
+        self.min_sim = float(min_sim)
+        self.hap_tour_db = self.get_hap_tour_db(self.tour_list)
+        self._has_multi_hap = any(len(tours) >= 2 for tours in self.hap_tour_db.values())
+        self.allele_df = pl.DataFrame(schema=_EMPTY_ALIGN_ALLELE_SCHEMA)
+        self.contig_lengths = (
+            {str(k): float(v) for k, v in contig_lengths.items() if float(v) > 0.0}
+            if contig_lengths
+            else {}
+        )
+        self._valid = True
+
+        if not self._has_multi_hap:
+            return
+
+        hdr_lengths, df, valid = _allele_table_to_polars_for_align(at, min_sim=self.min_sim)
+        if not valid:
+            logger.warning("Allele table is empty, skipped HaplotypeAlign.")
+            self._valid = False
+            return
+
+        self.allele_df = df
+        if not self.contig_lengths and hdr_lengths:
+            self.contig_lengths = hdr_lengths
 
     def get_hap_tour_db(self, tour_list):
         db = defaultdict(list)
         for tour in tour_list:
-            try:
-                hap, idx = tour.rsplit("g", 1)
-            except:
-                if "single" not in db:
-                    db["single"] = []
-                db["single"].append(Tour(tour))
-                continue
-
-            db[hap].append(Tour(tour))
-
+            hap = _extract_homolog_group(tour)
+            key = hap if hap is not None else Path(str(tour)).stem
+            db[key].append(Tour(tour))
         return db
 
-    @staticmethod
-    def align(tour1: Tour, tour2: Tour, data: pd.DataFrame, workdir: str):
-        """
-        align two haplotype contigs by allele table data
-
-        Params:
-        ----------
-        tour1: Tour
-
-        tour2: Tour
-
-        data: pd.DataFrame
-            1       2  mzShared  strand
-            ctg1    ctg3  200   1
-            ctg2    ctg4  20    -1
-
-        workdir: str
-
-
-        """
-        hap1, hap2 = tour1.to_dict(1), tour2.to_dict(1)
-
-        contig_pairs = {
-            (contig1, contig2): hap1[contig1] * hap2[contig2]
-            for contig1, contig2 in product(hap1.keys(), hap2.keys())
-        }
-
-        # contig_pairs_df = pd.DataFrame(list(contig_pairs.items()))
-        # contig_pairs_df.columns = [0, "value"]
-        # contig_pairs_df[[1, 2]] = pd.DataFrame(contig_pairs_df[0].tolist())
-        # contig_pairs_df = contig_pairs_df.drop(0, axis=1).set_index([1, 2])
-        contig_pairs_df = pd.DataFrame.from_dict(
-            contig_pairs, orient="index", columns=["value"]
-        )
-        contig_pairs_df.index = pd.MultiIndex.from_tuples(contig_pairs_df.index)
-        tmp_df = data.reindex(list(contig_pairs.keys())).dropna()
-
-        tmp_df = tmp_df[tmp_df["similarity"] > 0.85]
-        tmp_df["strand"] = tmp_df["strand"].astype(int)
-        tmp_df["mzShared"] = tmp_df["mzShared"].astype(int)
-
-        tmp_df["strand2"] = contig_pairs_df.loc[tmp_df.index]
-        # tmp_df = tmp_df[tmp_df['mzShared'] > 2000]
-        # tmp_df = tmp_df.assign(value=lambda x: x['mzShared'] * x['strand'] * x['strand2'])
-        tmp_df["value"] = tmp_df["mzShared"] * tmp_df["strand"] * tmp_df["strand2"]
-        # tmp_df = tmp_df.drop(['mzShared', 'strand', 'strand2'], axis=1)
-
-        if tmp_df["value"].sum() < 0:
-            tour2.reverse()
-            tour2.save(f"{workdir}/{tour2.filename}")
-
-    @staticmethod
-    def align2(tour1: Tour, tour2: Tour, data: pd.DataFrame, workdir: str):
-        """
-        align two haplotype contigs by allele table data
-        """
-        hap1 = tour1.to_dict(1)
-        hap2 = tour2.to_dict(1)
-        s1 = pd.Series(hap1, name="s1")
-        s2 = pd.Series(hap2, name="s2")
-
-        if data.empty:
-            logger.warning(
-                "No allele data, skip: %s vs %s", tour1.filename, tour2.filename
-            )
-            return
-
-        # try:
-        df = data.reindex(
-            index=pd.MultiIndex.from_product([s1.index, s2.index])
-        ).dropna()
-        # except ValueError:
-        #     logger.warning("No valid pairs, skip: %s vs %s", tour1.filename, tour2.filename)
-        #     return
-
-        sim_thr = 0.85
-        df = df[df["similarity"] >= sim_thr]
-
-        if df.empty:
-            logger.info(
-                "No pairs after similarity filter, skip: %s vs %s",
-                tour1.filename,
-                tour2.filename,
-            )
-            return
-        df["strand"] = df["strand"].astype(int)
-        df["mzShared"] = df["mzShared"].astype(int)
-
-        topk = 5
-        df = (
-            df.sort_values(
-                [
-                    "mzShared",
-                    "similarity",
-                ],
-                ascending=[False, False],
-            )
-            .groupby(level=0, group_keys=False)
-            .head(topk)
-        )
-        # cap = 5000
-        # w = df["mzShared"].clip(upper=cap) * df["similarity"]
-        w = df["mzShared"]
-        id1 = df.index.get_level_values(0)
-        id2 = df.index.get_level_values(1)
-        s1v = s1.reindex(id1).to_numpy(dtype=float, copy=False)
-        s2v = s2.reindex(id2).to_numpy(dtype=float, copy=False)
-        sv = df["strand"].to_numpy(dtype=float, copy=False)
-
-        val = w.to_numpy(dtype=float, copy=False) * sv * s1v * s2v
-        score = float(val.sum())
-        pos_w = float(w[val > 0].sum())
-        neg_w = float(w[val < 0].sum())
-        total_w = pos_w + neg_w + 1e-9
-        neg_ratio = neg_w / total_w
-        pos_ratio = pos_w / total_w
-
-        margin = 0.05
-        if (neg_w > pos_w * (1.0 + margin)) or (score < 0 and neg_ratio > 0.50):
-            logger.debug(f"    Reversing {tour2.filename} (neg_ratio={neg_ratio:.3f})")
-            tour2.reverse()
-            tour2.save(f"{workdir}/{tour2.filename}")
-        else:
-            logger.debug(
-                f"    Keeping {tour2.filename} (neg_ratio={neg_ratio:.3f}) pos_ratio={pos_ratio:.3f}"
-            )
-
-    @staticmethod
-    def calculate_pairwise_evidence(tour1: Tour, tour2: Tour, data: pd.DataFrame):
-        hap1 = tour1.to_dict(1)
-        hap2 = tour2.to_dict(1)
-        s1 = pd.Series(hap1, name="s1")
-        s2 = pd.Series(hap2, name="s2")
-
-        if data.empty:
-            return 0.0, False
-
-        idx1 = set(hap1.keys())
-        idx2 = set(hap2.keys())
-
-        l0 = data.index.get_level_values(0)
-        l1 = data.index.get_level_values(1)
-
-        mask_forward = (l0.isin(idx1)) & (l1.isin(idx2))
-        mask_reverse = (l0.isin(idx2)) & (l1.isin(idx1))
-
-        mask = mask_forward | mask_reverse
-        if not mask.any():
-            return 0.0, False
-
-        df = data[mask].copy()
-
-        sim_thr = 0.5
-        df = df[df["similarity"] >= sim_thr]
-
-        if df.empty:
-            return 0.0, False
-
-        df["strand"] = df["strand"].astype(int)
-        df["mzShared"] = df["mzShared"].astype(int)
-
-        topk = 5
-        df = (
-            df.sort_values(["mzShared", "similarity"], ascending=[False, False])
-            .groupby(level=0, group_keys=False)
-            .head(topk)
-        )
-
-        w = df["mzShared"].to_numpy(dtype=float, copy=False)
-        id_level0 = df.index.get_level_values(0).to_numpy()
-        id_level1 = df.index.get_level_values(1).to_numpy()
-
-        s1v = np.array(
-            [
-                hap1[x] if x in hap1 else hap1.get(y, 1.0)
-                for x, y in zip(id_level0, id_level1)
-            ],
-            dtype=float,
-        )
-        s2v = np.array(
-            [
-                hap2[y] if y in hap2 else hap2.get(x, 1.0)
-                for x, y in zip(id_level0, id_level1)
-            ],
-            dtype=float,
-        )
-        sv = df["strand"].to_numpy(dtype=float, copy=False)
-
-        val = w * sv * s1v * s2v
-        score = float(val.sum())
-        pos_w = float(w[val > 0].sum())
-        neg_w = float(w[val < 0].sum())
-        total_w = pos_w + neg_w + 1e-9
-        neg_ratio = neg_w / total_w
-
-        margin = 0.05
-        reverse_flag = (neg_w > pos_w * (1.0 + margin)) or (
-            score < 0 and neg_ratio > 0.50
-        )
-
-        return total_w, reverse_flag
+    def _tour_save_path(self, tour: Tour) -> Path:
+        p = Path(str(tour.filename))
+        if p.is_absolute():
+            return p
+        wd = Path(str(self.workdir))
+        cand = wd / p
+        if cand.parent.exists():
+            return cand
+        return wd / p.name
 
     def run(self):
-        args = [
-            (tours[0], tours[i], self.allele_data, self.workdir)
-            for hap, tours in self.hap_tour_db.items()
-            for i in range(1, len(tours))
-        ]
-        if not args:
+        active_fams = {}
+        tour_by_name = {}
+        scaffolds_layout = {}
+        scaffold_lengths = {}
+
+        for hap, tours in sorted(self.hap_tour_db.items()):
+            if len(tours) < 2:
+                continue
+            fam_names = []
+            for idx_t, t in enumerate(tours):
+                tuples = t.to_tuples(strand_value=1)
+                if not tuples:
+                    continue
+                t_name = t.group if t.group not in tour_by_name else f"{t.group}__{idx_t}"
+                tour_by_name[t_name] = t
+                fam_names.append(t_name)
+                pos = 0.0
+                items = []
+                for ctg, ori in tuples:
+                    span = float(self.contig_lengths.get(ctg, 1.0))
+                    if span <= 0.0:
+                        span = 1.0
+                    items.append((ctg, pos + 0.5 * span, span, 1 if ori >= 0 else -1))
+                    pos += span
+                scaffolds_layout[t_name] = items
+                scaffold_lengths[t_name] = max(1.0, pos)
+            if len(fam_names) >= 2:
+                active_fams[hap] = fam_names
+
+        if not active_fams:
             logger.info("Skipping haplotype alignment because no chromosome has multiple tours.")
-            return
+            return 0
+
+        if not self._valid:
+            return 0
 
         logger.info("Adjust the tours to parallel among different haplotypes.")
-        total_machine_cpu = cpu_count()
 
-        # try:
-        Parallel(
-            n_jobs=min(len(args), min(total_machine_cpu, self.threads)),
-            backend="multiprocessing",
-        )(delayed(self.align2)(*a) for a in args)
-        # except ValueError:
-        #     logger.warning("Failed to run HaplotypeAlign. skipped")
+        # Index placed elements belonging to multi-homolog families
+        elem_locs = defaultdict(list)
+        plus_minus_bp = {}
+        for fam, gs in active_fams.items():
+            for obj in gs:
+                pm = 0.0
+                for elem_id, mid_bp, span_bp, ori in scaffolds_layout[obj]:
+                    elem_locs[elem_id].append((fam, obj, mid_bp, span_bp, ori))
+                    pm += float(ori) * span_bp
+                plus_minus_bp[obj] = pm
+
+        pair_coll_anc = defaultdict(list)
+        pair_st_coll = defaultdict(lambda: [0.0, 0.0])
+        pair_st_al = defaultdict(lambda: [0.0, 0.0])
+
+        # 1) Shared collapsed contigs across distinct homologs of the same family
+        for _elem_id, locs in elem_locs.items():
+            if len(locs) < 2:
+                continue
+            n_loc = len(locs)
+            for i in range(n_loc):
+                fa, oa, ma, spa, oria = locs[i]
+                for j in range(i + 1, n_loc):
+                    fb, ob, mb, spb, orib = locs[j]
+                    if fa != fb or oa == ob:
+                        continue
+                    w = max(1.0, min(spa, spb) / 50.0)
+                    if oa < ob:
+                        key = (oa, ob)
+                        xa, xb = ma, mb
+                    else:
+                        key = (ob, oa)
+                        xa, xb = mb, ma
+                    pair_coll_anc[key].append((xa, xb, w))
+                    slot = pair_st_coll[key]
+                    slot[0] += w * float(oria * orib)
+                    slot[1] += w
+
+        # 2) Zero-copy Polars + NumPy intra-family allelic anchors and strand votes
+        pair_al_arrays = {}
+        if not self.allele_df.is_empty():
+            obj_list = sorted(plus_minus_bp.keys())
+            obj2id = {g: i for i, g in enumerate(obj_list)}
+            fam2id = {fam: i for i, fam in enumerate(sorted(active_fams.keys()))}
+            n_objs = len(obj_list)
+            loc_elems, loc_fams, loc_objs, loc_mids, loc_oris = [], [], [], [], []
+            for fam, gs in active_fams.items():
+                fid = fam2id[fam]
+                for obj in gs:
+                    oid = obj2id[obj]
+                    for elem_id, mid_bp, _span_bp, ori in scaffolds_layout[obj]:
+                        loc_elems.append(elem_id)
+                        loc_fams.append(fid)
+                        loc_objs.append(oid)
+                        loc_mids.append(mid_bp)
+                        loc_oris.append(ori)
+
+            pids, xas, xbs, ws_arr, st_by_pid = _extract_homolog_anchors_polars(
+                self.allele_df,
+                loc_elems,
+                loc_fams,
+                loc_objs,
+                loc_mids,
+                loc_oris,
+                n_objs=n_objs,
+                min_sim=self.min_sim,
+            )
+            if len(pids) > 0:
+                splits = np.flatnonzero(np.diff(pids)) + 1
+                starts = np.concatenate(([0], splits))
+                ends = np.concatenate((splits, [len(pids)]))
+                for s_idx, e_idx in zip(starts.tolist(), ends.tolist()):
+                    pid_val = int(pids[s_idx])
+                    oa = obj_list[pid_val // n_objs]
+                    ob = obj_list[pid_val % n_objs]
+                    key = (oa, ob)
+                    pair_al_arrays[key] = (xas[s_idx:e_idx], xbs[s_idx:e_idx], ws_arr[s_idx:e_idx])
+                    st_rec = st_by_pid.get(pid_val)
+                    if st_rec is not None:
+                        slot = pair_st_al[key]
+                        slot[0] += st_rec[0]
+                        slot[1] += st_rec[1]
+
+        # 3) Compute per-pair positional Spearman and cross-check allele-strand trustworthiness
+        pair_pos_stats = {}
+        n_st_agree = 0
+        n_st_disagree = 0
+        for key in set(pair_coll_anc.keys()) | set(pair_al_arrays.keys()):
+            oa, ob = key
+            la = scaffold_lengths.get(oa, 1.0)
+            lb = scaffold_lengths.get(ob, 1.0)
+            al_arr = pair_al_arrays.get(key)
+            coll_anc = pair_coll_anc.get(key)
+            if al_arr is not None and not coll_anc:
+                rho, cov_a, cov_b, w_pos = _align_weighted_spearman(al_arr[0], al_arr[1], al_arr[2], la, lb)
+            elif al_arr is not None and coll_anc:
+                cx = np.fromiter((a[0] for a in coll_anc), dtype=np.float64, count=len(coll_anc))
+                cy = np.fromiter((a[1] for a in coll_anc), dtype=np.float64, count=len(coll_anc))
+                cw = np.fromiter((a[2] for a in coll_anc), dtype=np.float64, count=len(coll_anc))
+                rho, cov_a, cov_b, w_pos = _align_weighted_spearman(
+                    np.concatenate((al_arr[0], cx)),
+                    np.concatenate((al_arr[1], cy)),
+                    np.concatenate((al_arr[2], cw)),
+                    la,
+                    lb,
+                )
+            else:
+                cx = np.fromiter((a[0] for a in coll_anc), dtype=np.float64, count=len(coll_anc))
+                cy = np.fromiter((a[1] for a in coll_anc), dtype=np.float64, count=len(coll_anc))
+                cw = np.fromiter((a[2] for a in coll_anc), dtype=np.float64, count=len(coll_anc))
+                rho, cov_a, cov_b, w_pos = _align_weighted_spearman(cx, cy, cw, la, lb)
+            pair_pos_stats[key] = (rho, cov_a, cov_b, w_pos)
+            st_slot = pair_st_al.get(key)
+            if st_slot is not None and st_slot[1] > 0.0 and abs(rho) >= 0.35:
+                r_al = st_slot[0] / st_slot[1]
+                if abs(r_al) >= 0.25:
+                    if rho * r_al > 0.0:
+                        n_st_agree += 1
+                    else:
+                        n_st_disagree += 1
+
+        trust_allele_strand = True
+        if (n_st_agree + n_st_disagree) >= 5:
+            conc = n_st_agree / float(n_st_agree + n_st_disagree)
+            if conc < 0.80:
+                trust_allele_strand = False
+                logger.warning(
+                    "Allele-table strand column disagrees with positional synteny (%d/%d = %.1f%%); "
+                    "falling back to positional synteny + shared collapsed contigs.",
+                    n_st_agree,
+                    n_st_agree + n_st_disagree,
+                    100.0 * conc,
+                )
+
+        # 4) Assemble symmetric signed affinity matrix per family, solve globally, and reverse flagged tours
+        total_flips = 0
+        for fam, gs in active_fams.items():
+            k = len(gs)
+            S = np.zeros((k, k), dtype=np.float64)
+            for i in range(k):
+                oi = gs[i]
+                for j in range(i + 1, k):
+                    oj = gs[j]
+                    key = (oi, oj) if oi < oj else (oj, oi)
+
+                    s_pos = 0.0
+                    ps = pair_pos_stats.get(key)
+                    if ps is not None:
+                        rho, cov_a, cov_b, w_pos = ps
+                        if abs(rho) >= 0.15 and w_pos > 0.0:
+                            s_pos = 1.5 * rho * abs(rho) * math.sqrt(cov_a * cov_b) * math.log1p(w_pos)
+
+                    v_st = 0.0
+                    w_st = 0.0
+                    c_slot = pair_st_coll.get(key)
+                    if c_slot is not None:
+                        v_st += c_slot[0]
+                        w_st += c_slot[1]
+                    if trust_allele_strand:
+                        a_slot = pair_st_al.get(key)
+                        if a_slot is not None:
+                            v_st += a_slot[0]
+                            w_st += a_slot[1]
+                    s_st = 0.0
+                    if w_st > 0.0:
+                        r_st = v_st / w_st
+                        if abs(r_st) >= 0.15:
+                            s_st = 1.0 * r_st * abs(r_st) * math.log1p(w_st)
+
+                    S[i, j] = S[j, i] = s_pos + s_st
+
+            fam_signs = _solve_consensus_signs(
+                S,
+                lengths=[scaffold_lengths.get(g, 0.0) for g in gs],
+                plus_minus_bp=[plus_minus_bp.get(g, 0.0) for g in gs],
+                names=gs,
+            )
+            for g, sgn in zip(gs, fam_signs):
+                t = tour_by_name[g]
+                if sgn < 0:
+                    logger.debug(f"    Reversing {t.filename} (global consensus)")
+                    t.reverse()
+                    t.save(str(self._tour_save_path(t)))
+                    total_flips += 1
+                else:
+                    logger.debug(f"    Keeping {t.filename} (global consensus)")
+
+        return total_flips
 
     def run_mst(self):
-        logger.info("Adjust the tours to parallel among different haplotypes.")
-
-        total_machine_cpu = cpu_count()
-        n_jobs_val = min(total_machine_cpu, self.threads)
-
-        for hap, tours in self.hap_tour_db.items():
-            n = len(tours)
-            if n <= 1:
-                continue
-
-            args_list = [
-                (tours[i], tours[j], self.allele_data)
-                for i in range(n)
-                for j in range(i + 1, n)
-            ]
-
-            try:
-                results = Parallel(
-                    n_jobs=min(len(args_list), n_jobs_val), backend="multiprocessing"
-                )(delayed(self.calculate_pairwise_evidence)(*a) for a in args_list)
-            except ValueError:
-                logger.warning(f"Failed to run scoring for {hap}. skipped")
-                continue
-
-            edges = []
-            idx = 0
-            for i in range(n):
-                for j in range(i + 1, n):
-                    total_w, rev_flag = results[idx]
-                    idx += 1
-                    if total_w > 0:
-                        edges.append((total_w, i, j, rev_flag))
-
-            edges.sort(key=lambda x: x[0], reverse=True)
-
-            tour_states = {}
-            min_weight_threshold = 1000.0
-            for w, i, j, rev_flag in edges:
-                if w < min_weight_threshold:
-                    continue
-
-                if i not in tour_states and j not in tour_states:
-                    tour_states[i] = 1
-                    tour_states[j] = -1 if rev_flag else 1
-                elif i in tour_states and j not in tour_states:
-                    tour_states[j] = -tour_states[i] if rev_flag else tour_states[i]
-                elif j in tour_states and i not in tour_states:
-                    tour_states[i] = -tour_states[j] if rev_flag else tour_states[j]
-                else:
-                    pass
-
-            for i, t in enumerate(tours):
-                state = tour_states.get(i, 1)
-
-                if state == -1:
-                    logger.info(f"    Reversing {t.filename} (Global matched)")
-                    t.reverse()
-                    try:
-                        t.save(f"{self.workdir}/{Path(t.filename).name}")
-                    except:
-                        t.save(f"{self.workdir}/{t.filename}")
-                else:
-                    logger.debug(
-                        f"    Keeping {t.filename} (Global matched or isolated)"
-                    )
+        return self.run()
 
 
 class HaplotypeCluster:
@@ -2030,19 +2633,28 @@ class AllhicOptimize:
             )
 
         if self.allele_table and len(tour_res) > 1:
-            at = AlleleTable(
-                self.allele_table, sort=False, fmt="allele2", load_self=True
-            )
-            if at.data.shape[0] == 0:
-                logger.warning(
-                    "Allele table is empty, skipped Haplotype parallel process."
+            contig_lengths = self.count_re.data["Length"].to_dict()
+            if not self.enable_haplotype_cluster and AlleleTable is _CORE_ALLELE_TABLE:
+                hap_align = HaplotypeAlign(
+                    self.allele_table, tour_res, workdir, self.threads, contig_lengths
                 )
-            else:
-                hap_align = HaplotypeAlign(at, tour_res, workdir, self.threads)
                 hap_align.run()
-                if self.enable_haplotype_cluster:
-                    hap_cluster = HaplotypeCluster(at, tour_res, workdir, self.threads)
-                    hap_cluster.run()
+            else:
+                at = AlleleTable(
+                    self.allele_table, sort=False, fmt="allele2", load_self=True
+                )
+                if at.data.shape[0] == 0:
+                    logger.warning(
+                        "Allele table is empty, skipped Haplotype parallel process."
+                    )
+                else:
+                    hap_align = HaplotypeAlign(
+                        at, tour_res, workdir, self.threads, contig_lengths
+                    )
+                    hap_align.run()
+                    if self.enable_haplotype_cluster:
+                        hap_cluster = HaplotypeCluster(at, tour_res, workdir, self.threads)
+                        hap_cluster.run()
 
         if not self.fasta:
             for file in glob.glob("*.tour"):
@@ -2451,20 +3063,29 @@ class HapHiCSort:
             )
 
         if self.allele_table and len(tour_res) >= 2:
-            at = AlleleTable(
-                self.allele_table, sort=False, fmt="allele2", load_self=True
-            )
-            if at.data.shape[0] == 0:
-                logger.warning(
-                    "Allele table is empty, skipped Haplotype parallel process."
+            contig_lengths = self.count_re.data["Length"].to_dict()
+            if not self.enable_haplotype_cluster and AlleleTable is _CORE_ALLELE_TABLE:
+                hap_align = HaplotypeAlign(
+                    self.allele_table, tour_res, workdir, self.threads, contig_lengths
                 )
-            else:
-                hap_align = HaplotypeAlign(at, tour_res, workdir, self.threads)
                 hap_align.run()
+            else:
+                at = AlleleTable(
+                    self.allele_table, sort=False, fmt="allele2", load_self=True
+                )
+                if at.data.shape[0] == 0:
+                    logger.warning(
+                        "Allele table is empty, skipped Haplotype parallel process."
+                    )
+                else:
+                    hap_align = HaplotypeAlign(
+                        at, tour_res, workdir, self.threads, contig_lengths
+                    )
+                    hap_align.run()
 
-                if self.enable_haplotype_cluster:
-                    hap_cluster = HaplotypeCluster(at, tour_res, workdir, self.threads)
-                    hap_cluster.run()
+                    if self.enable_haplotype_cluster:
+                        hap_cluster = HaplotypeCluster(at, tour_res, workdir, self.threads)
+                        hap_cluster.run()
 
         output_fasta = f"{self.output.replace('.agp', '')}.asm.fasta"
         if not self.fasta:
@@ -3060,19 +3681,28 @@ class CPhasingOptimize:
             )
 
         if self.allele_table and len(tour_res) > 1:
-            at = AlleleTable(
-                self.allele_table, sort=False, fmt="allele2", load_self=True
-            )
-            if at.data.shape[0] == 0:
-                logger.warning(
-                    "Allele table is empty, skipped Haplotype parallel process."
+            contig_lengths = self.count_re.data["Length"].to_dict()
+            if not self.enable_haplotype_cluster and AlleleTable is _CORE_ALLELE_TABLE:
+                hap_align = HaplotypeAlign(
+                    self.allele_table, tour_res, workdir, self.threads, contig_lengths
                 )
-            else:
-                hap_align = HaplotypeAlign(at, tour_res, workdir, self.threads)
                 hap_align.run()
-                if self.enable_haplotype_cluster:
-                    hap_cluster = HaplotypeCluster(at, tour_res, workdir, self.threads)
-                    hap_cluster.run()
+            else:
+                at = AlleleTable(
+                    self.allele_table, sort=False, fmt="allele2", load_self=True
+                )
+                if at.data.shape[0] == 0:
+                    logger.warning(
+                        "Allele table is empty, skipped Haplotype parallel process."
+                    )
+                else:
+                    hap_align = HaplotypeAlign(
+                        at, tour_res, workdir, self.threads, contig_lengths
+                    )
+                    hap_align.run()
+                    if self.enable_haplotype_cluster:
+                        hap_cluster = HaplotypeCluster(at, tour_res, workdir, self.threads)
+                        hap_cluster.run()
 
         if not self.fasta:
             for file in glob.glob("*.tour"):

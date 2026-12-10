@@ -4,6 +4,20 @@ Run from a native Linux x86_64 or aarch64 machine. The same command builds for
 the machine it runs on; it does not cross-compile. Install Git, Make, Pixi,
 patchelf and Python 3.8 or newer on the build machine.
 
+Set the main CPhasing version once per release. The following example sets
+`cphasing.__version__` to `0.3.15.r325`, sets the package version in
+`pixi.toml` to `0.3.15` and prints the Git tag `v0.3.15.r325`. A
+revision-only update edits just `cphasing/__init__.py`. Setuptools represents
+the `.r325` suffix as `.post325` in distribution metadata. Commit the version
+changes with the release.
+
+```sh
+python3 scripts/release.py --set-version 0.3.15.r325
+```
+
+`python3 scripts/release.py --print-tag` checks the two versions and prints the
+tag for the current checkout. To inspect or build the archive, run
+
 ```sh
 python3 scripts/release.py --plan
 python3 scripts/release.py
@@ -16,8 +30,8 @@ same name without `.tar.gz`. Version and revision default to `__version__` in
 `cphasing/__init__.py`; the revision is not a Git commit count. Override with
 `--version 0.3.4.r314` or `--version 0.3.4 --revision 314`. A version without an
 `.rNNN` suffix keeps the source revision unless `--revision` is supplied. These
-options label the archive; update the project's own version separately before
-publishing. A normal release requires a clean CPhasing
+options label the archive. Use `--set-version` to update the project's version
+before publishing. A normal release requires a clean CPhasing
 checkout. For an intentionally local development snapshot:
 
 ```sh
@@ -160,27 +174,20 @@ Run the activation contracts without network/builds:
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_native_activation.py
 ```
 
-## Manual GitHub Actions workflow
+## GitHub Actions release workflow
 
-`.github/workflows/release.yml` has **only `workflow_dispatch`**. Pushing code or
-creating a tag does not start this workflow. No workflow is dispatched by the
-local release script.
-
-After the workflow and the release/activation scripts, manifests and tests are
-committed and available on the default branch, open **Actions → Build CPhasing
-Release (manual) → Run workflow**, select the branch/tag to build, and choose:
+Pushing a matching `v*` tag starts the **Build CPhasing Release** workflow.
+To run it manually, select the branch or tag in **Actions → Build CPhasing
+Release → Run workflow** and choose a mode.
 
 - `artifacts` (default): build both native architectures and retain downloadable
   Actions artifacts for 14 days; create no GitHub Release or tag.
 - `draft`: create a draft GitHub Release with both archives and their checksums.
 - `publish`: publish the GitHub Release after both builds and checks succeed.
 
-For `draft` or `publish`, supply `release_tag`, for example `v0.3.3`. If the tag
-already exists, it must identify the exact selected workflow commit; the
-workflow never moves tags or overwrites an existing Release. A new tag targets
-the selected commit. The archive version/revision always comes from
-`cphasing/__init__.py`, independently of the Release tag label. Update that
-source version before starting the workflow.
+For `draft` or `publish`, set `release_tag` to the output of
+`python3 scripts/release.py --print-tag` from the selected commit. An existing
+tag must point to that commit. A new tag targets the selected commit.
 
 Both jobs use the same source commit and `release-components.json`, with native
 `ubuntu-24.04` and `ubuntu-24.04-arm` runners. Build jobs have read-only repository

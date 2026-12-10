@@ -6,7 +6,7 @@ platforms = ["linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 [package]
 name = "CPhasing"
-version = "0.3.0"
+version = "0.3.14"
 
 [package.build]
 backend = {name = "python-build", version = "*"}

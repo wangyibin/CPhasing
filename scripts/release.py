@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Build a native Linux CPhasing archive; never publish or modify source files."""
+"""Manage the CPhasing project version and build native Linux archives."""
 import argparse
+import difflib
 import gzip
 import hashlib
 import json
@@ -72,12 +73,61 @@ def validate_release_tag(mode, tag, version):
         raise ValueError('Release tag must match the source version: v' + version)
 
 
+def version_fields(root):
+    for filename, key in (('cphasing/__init__.py', '__version__'), ('pixi.toml', 'version')):
+        text = (root / filename).read_bytes().decode('utf-8')
+        start, end = 0, len(text)
+        if filename == 'pixi.toml':
+            table = re.search(r'^[ \t]*\[package\][ \t]*(?:#[^\n]*)?\r?\n(.*?)(?=^[ \t]*\[|\Z)',
+                              text, re.MULTILINE | re.DOTALL)
+            if not table:
+                raise ValueError('Cannot find the [package] table in pixi.toml.')
+            start, end = table.span(1)
+        pattern = re.compile(rf"""^[ \t]*{key}[ \t]*=[ \t]*(?P<quote>['"])(?P<value>[^'"\r\n]+)"""
+                             r'(?P=quote)[ \t]*(?:#[^\r\n]*)?\r?$', re.MULTILINE)
+        matches = list(pattern.finditer(text, start, end))
+        if len(matches) != 1:
+            raise ValueError(f'Expected one quoted {key} field in {filename}.')
+        yield filename, text, matches[0]
+
+
+def pixi_package_version(version):
+    return re.sub(r'\.r[0-9]+\Z', '', version)
+
+
 def project_version(root):
-    text = (root / 'cphasing/__init__.py').read_text()
-    match = re.search(r"^__version__\s*=\s*['\"]([^'\"]+)['\"]", text, re.MULTILINE)
-    if not match:
-        raise ValueError('Cannot read __version__ from cphasing/__init__.py.')
-    return match.group(1)
+    python_version, pixi_version = (match['value'] for _, _, match in version_fields(root))
+    expected_pixi = pixi_package_version(python_version)
+    if pixi_version != expected_pixi:
+        raise ValueError(f'CPhasing version mismatch: expected Pixi {expected_pixi} for Python {python_version}, '
+                         f'found {pixi_version}. Run python3 scripts/release.py --set-version {python_version}')
+    return python_version
+
+
+def full_project_version(version):
+    if version.startswith('v'):
+        version = version[1:]
+    release_number = r'[0-9]+(?:\.[0-9]+)*'
+    prerelease = r'(?:[._-]?(?:alpha|beta|preview|pre|rc|a|b|c)[._-]?[0-9]*)?'
+    if not re.fullmatch(release_number + prerelease + r'\.r[0-9]+', version):
+        raise ValueError('Provide the full project version with its revision, e.g. 0.3.15.r325.')
+    return version
+
+
+def set_project_version(root, version):
+    version = full_project_version(version)
+    patch = []
+    for filename, text, match in version_fields(root):
+        start, end = match.span('value')
+        value = pixi_package_version(version) if filename == 'pixi.toml' else version
+        changed = text[:start] + value + text[end:]
+        for line in difflib.unified_diff(text.splitlines(keepends=True), changed.splitlines(keepends=True),
+                                         fromfile='a/' + filename, tofile='b/' + filename):
+            patch.append(line if line.endswith('\n') else line + '\n\\ No newline at end of file\n')
+    if patch:
+        # Git checks every hunk before applying the edits to the working tree.
+        subprocess.run(['git', 'apply', '--whitespace=nowarn', '-'], cwd=root,
+                       input=''.join(patch), encoding='utf-8', check=True)
 
 
 def components(path):
@@ -335,8 +385,18 @@ def main(argv=None):
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'release-artifacts')
     parser.add_argument('--jobs', type=int, default=4, help='Rust build concurrency')
     parser.add_argument('--allow-dirty', action='store_true')
-    parser.add_argument('--plan', action='store_true', help='Print inputs without downloading/building')
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--plan', action='store_true', help='Print inputs without downloading/building')
+    action.add_argument('--set-version', metavar='VERSION', help='Set the full Python version and the Pixi base version')
+    action.add_argument('--print-tag', action='store_true', help='Check the project versions and print the Git tag')
     args = parser.parse_args(argv)
+    if args.set_version is not None or args.print_tag:
+        if args.version is not None or args.revision is not None:
+            parser.error('--version and --revision label archives. Use --set-version VERSION to update the project.')
+        if args.set_version is not None:
+            set_project_version(ROOT, args.set_version)
+        print('v' + full_project_version(project_version(ROOT)))
+        return 0
     if args.jobs < 1:
         parser.error('Use a safe version label and a positive --jobs value.')
     arch = architecture()
@@ -386,5 +446,5 @@ def main(argv=None):
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
-    except (ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit('Release failed: ' + str(error))

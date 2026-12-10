@@ -32,6 +32,7 @@ class ReleasePackaging(unittest.TestCase):
                      'scripts/inversion_native.py', 'scripts/inversion-build/pixi.toml'):
             self.write(name, '# fixture\n')
         self.write('cphasing/__init__.py', '__version__ = \"0.3.3.r313\"\n')
+        self.write('pixi.toml', '[package]\nversion = "0.3.3"\n')
         self.write('.gitignore', '/.release-work/\n/release-artifacts/\n')
         self.git('add', '.')
         self.git('commit', '--quiet', '-m', 'Fixture')
@@ -103,6 +104,60 @@ cargo() {
             with patch.object(release, 'command') as command:
                 release.verify_runtime(self.root, stage, 'x86_64', component=component)
             self.assertEqual(command.call_args.args[0][-1], component)
+
+    def test_set_version_updates_only_the_project_fields_and_prints_tag(self):
+        python = '__version__ = "0.3.3.r313"  # release\nother = "0.3.3.r313"\n'
+        pixi = ("[workspace]\nversion = '1.0'\n[package] # metadata\n"
+                "name = 'CPhasing'\nversion = '0.3.0'  # release\n"
+                "[package.build]\nbackend = {name = 'python-build', version = '*'}")
+        self.write('cphasing/__init__.py', python)
+        self.write('pixi.toml', pixi)
+        with patch.object(release, 'ROOT', self.root), patch('builtins.print') as output:
+            with self.assertRaisesRegex(ValueError, 'version mismatch'):
+                release.main(['--print-tag'])
+            with self.assertRaisesRegex(ValueError, 'version mismatch'):
+                release.main(['--plan'])
+            for args in (['--set-version', '0.3.4.r314'], ['--set-version', 'v0.3.4.r314'], ['--print-tag']):
+                self.assertEqual(release.main(args), 0)
+                output.assert_called_with('v0.3.4.r314')
+        self.assertEqual((self.root / 'cphasing/__init__.py').read_text(),
+                         python.replace('0.3.3.r313', '0.3.4.r314', 1))
+        self.assertEqual((self.root / 'pixi.toml').read_text(), pixi.replace('0.3.0', '0.3.4'))
+        self.git('diff', '--cached', '--exit-code')
+
+    def test_revision_only_update_keeps_pixi_at_the_base_version(self):
+        release.set_project_version(self.root, '0.3.3.r314')
+        self.assertEqual(release.project_version(self.root), '0.3.3.r314')
+        self.git('diff', '--exit-code', '--', 'pixi.toml')
+
+    def test_set_version_repairs_a_pixi_version_with_the_revision(self):
+        self.write('pixi.toml', '[package]\nversion = "0.3.3.r313"\n')
+        with self.assertRaisesRegex(ValueError, r'expected Pixi 0\.3\.3 for Python'):
+            release.project_version(self.root)
+        release.set_project_version(self.root, '0.3.3.r313')
+        self.assertEqual(release.project_version(self.root), '0.3.3.r313')
+        self.git('diff', '--exit-code')
+
+    def test_version_update_validates_before_editing(self):
+        for invalid in ('0.3.4', '0.3.4.r', '0.bad.r314', '0.3.4.r314\n'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'full project version'):
+                release.set_project_version(self.root, invalid)
+        self.assertEqual(release.project_version(self.root), '0.3.3.r313')
+        self.write('pixi.toml', '[package]\nname = "CPhasing"\n[other]\nversion = "1"\n')
+        with self.assertRaisesRegex(ValueError, 'pixi.toml'):
+            release.set_project_version(self.root, '0.3.4.r314')
+        self.git('diff', '--exit-code', '--', 'cphasing/__init__.py')
+
+    def test_print_tag_requires_a_revision_and_accepts_historical_beta_versions(self):
+        self.write('cphasing/__init__.py', '__version__ = "0.2.7.beta"\n')
+        self.write('pixi.toml', '[package]\nversion = "0.2.7.beta"\n')
+        with patch.object(release, 'ROOT', self.root), patch('builtins.print') as output:
+            with self.assertRaisesRegex(ValueError, 'revision'):
+                release.main(['--print-tag'])
+            release.main(['--set-version', '0.2.7.beta.r304'])
+            release.main(['--print-tag'])
+            output.assert_called_with('v0.2.7.beta.r304')
+        self.assertEqual((self.root / 'pixi.toml').read_text(), '[package]\nversion = "0.2.7.beta"\n')
 
     def test_release_tag_must_match_archive_version(self):
         for mode in ('draft', 'publish'):

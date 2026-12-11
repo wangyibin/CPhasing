@@ -170,6 +170,35 @@ cargo() {
         with self.assertRaisesRegex(ValueError, 'release mode'):
             release.validate_release_tag('', '', '0.3.4.r314')
 
+    def test_chromap_build_children_inherit_cpu_budget_and_restore_on_exit(self):
+        available = os.sched_getaffinity(0)
+        for jobs, fail in ((1, False), (len(available) + 1, False), (1, True)):
+            with self.subTest(jobs=jobs, fail=fail):
+                observed = []
+
+                def command(args, **kwargs):
+                    if args[0] == 'make':
+                        mask = subprocess.check_output(
+                            [sys.executable, '-c',
+                             'import json, os; print(json.dumps(sorted(os.sched_getaffinity(0))))'],
+                            text=True)
+                        observed.append(json.loads(mask))
+                        if fail:
+                            raise subprocess.CalledProcessError(2, args)
+                    return 'fixture'
+
+                with patch.object(release, 'checkout'), patch.object(release, 'command', command):
+                    def build():
+                        return release.build_components({'chromap': {}}, self.root, self.root / 'stage',
+                                                        jobs, build_rust=False)
+                    if fail:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            build()
+                    else:
+                        build()
+                self.assertEqual(observed, [sorted(available)[:jobs]])
+                self.assertEqual(os.sched_getaffinity(0), available)
+
     def test_release_uses_download_and_builds_only_chromap(self):
         specs = release.components(ROOT / 'scripts/release-components.json')
         tag = specs['cphasing-rs']['release']['tag']

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Manage the CPhasing project version and build native Linux archives."""
 import argparse
+from contextlib import contextmanager
 import difflib
 import gzip
 import hashlib
@@ -260,6 +261,20 @@ install -m 755 "$1/target/release/cphasing-rs" "$2/bin/cphasing-rs"
 '''
 
 
+@contextmanager
+def build_cpu_affinity(jobs):
+    """Let nested LLVM tools size their thread pools from the build's CPU budget."""
+    available = os.sched_getaffinity(0)
+    if len(available) <= jobs:
+        yield
+        return
+    os.sched_setaffinity(0, sorted(available)[:jobs])
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, available)
+
+
 def build_components(specs, work, stage, jobs, build_rust=True, build_chromap=True):
     info = {}
     for name, spec in specs.items():
@@ -267,8 +282,10 @@ def build_components(specs, work, stage, jobs, build_rust=True, build_chromap=Tr
             checkout(spec, work / name)
     chromap = work / 'chromap'
     if build_chromap:
-        command(['make', 'install', 'PREFIX=' + str(stage), 'PQSIO_PROFILE=release'],
-                cwd=chromap)
+        # Cargo's -j controls simultaneous jobs. Each rust-lld also has a thread pool.
+        with build_cpu_affinity(jobs):
+            command(['make', 'install', 'PREFIX=' + str(stage), 'PQSIO_PROFILE=release'],
+                    cwd=chromap)
     if build_rust:
         (stage / 'bin').mkdir(parents=True, exist_ok=True)
         rust = work / 'cphasing-rs'
@@ -383,7 +400,8 @@ def main(argv=None):
     parser.add_argument('--revision', help='Override the source revision number, e.g. 314')
     parser.add_argument('--components', type=Path, default=CONFIG)
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'release-artifacts')
-    parser.add_argument('--jobs', type=int, default=4, help='Rust build concurrency')
+    parser.add_argument('--jobs', type=int, default=4,
+                        help='Rust build concurrency and maximum CPUs for the Chromap build')
     parser.add_argument('--allow-dirty', action='store_true')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--plan', action='store_true', help='Print inputs without downloading/building')

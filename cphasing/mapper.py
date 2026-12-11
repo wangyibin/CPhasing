@@ -300,8 +300,8 @@ class ChromapMapper:
         number of threads.
     additional_arguments: tuple, default None
         additional arguments of chromap.
-    path: str, default "chromap"
-        Path of chromap.
+    path: str, default "_chromap"
+        The default checks the current Python prefix's libexec/cphasing before PATH.
     log_dir: str, default "logs"
         directory of logs.
     
@@ -350,7 +350,11 @@ class ChromapMapper:
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
         self.force = force
-        self._path = path
+        self._path = os.fspath(path)
+        if self._path == '_chromap':
+            private_chromap = Path(sys.prefix) / 'libexec' / 'cphasing' / '_chromap'
+            if private_chromap.is_file() and os.access(private_chromap, os.X_OK):
+                self._path = str(private_chromap)
         if which(self._path) is None:
             if self._path == '_chromap' and which('chromap'):
                 self._path = 'chromap'
@@ -428,7 +432,7 @@ class ChromapMapper:
         with open("hicmapper.index.cmd.sh", "w") as f:
             f.write("#!/bin/bash\n")
             f.write(command_script_preamble())
-            f.write(" ".join(cmd) + "\n")
+            f.write(shlex.join(cmd) + "\n")
         os.chmod("hicmapper.index.cmd.sh", 0o755)
         flag = run_cmd(cmd, log=f'{str(self.log_dir)}/{self.index_path}.log')
         assert flag == 0, "Failed to execute command, please check log."
@@ -449,7 +453,7 @@ class ChromapMapper:
         else:
             decomp_cmd = "cat"
             
-        cmd = f"{self._path} -t {self.threads} " \
+        cmd = f"{shlex.quote(self._path)} -t {self.threads} " \
                 f"--preset hic "\
                 f"-q {self.min_quality} " \
                 f"-x {str(self.index_path)} " \

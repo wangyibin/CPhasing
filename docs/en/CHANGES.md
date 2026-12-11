@@ -1,11 +1,12 @@
 
-## [v0.4.0] - 2026-09-20
+## [v0.3.14] - 2026-09-20
 #### Enhancement
 - `prepartition`: Improved the total length of successfully clustered contigs.
 - `pipeline`: 
     - Added `--mono-ref` to guide prepartition, scaffolding, and final chromosome naming, with a reference dotplot for evaluation.
     - Speed up 
 - `curation`: Added [C-Studio](https://github.com/wangyibin/C-Studio) integration with automatic generation of import-ready project directories.
+- `plot`: speed up
 
 #### cphasing-rs command naming
 - use `concat` as the canonical term for concatemer-table operations. The canonical `porec2*` and `porec-*` command names are now `concat2*` and `concat-*`; `paf2porec` is now `paf2concat`.

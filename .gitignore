@@ -163,6 +163,7 @@ tests/
 !/tests/test_first_round_review.py
 !/tests/test_trimmed_contig_sizes.py
 !/tests/test_release_packaging.py
+!/tests/test_chromap_path.py
 !/tests/test_gfa_reassemble_evidence.py
 !/tests/test_matrix_aggregation.py
 !/tests/test_bin_mapping.py

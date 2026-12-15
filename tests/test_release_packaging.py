@@ -119,7 +119,7 @@ cargo() {
                 release.main(['--plan'])
             for args in (['--set-version', '0.3.4.r314'], ['--set-version', 'v0.3.4.r314'], ['--print-tag']):
                 self.assertEqual(release.main(args), 0)
-                output.assert_called_with('v0.3.4.r314')
+                output.assert_called_with('v0.3.4')
         self.assertEqual((self.root / 'cphasing/__init__.py').read_text(),
                          python.replace('0.3.3.r313', '0.3.4.r314', 1))
         self.assertEqual((self.root / 'pixi.toml').read_text(), pixi.replace('0.3.0', '0.3.4'))
@@ -127,6 +127,7 @@ cargo() {
 
     def test_revision_only_update_keeps_pixi_at_the_base_version(self):
         release.set_project_version(self.root, '0.3.3.r314')
+        self.assertEqual(release.release_tag(release.project_version(self.root)), 'v0.3.3')
         self.assertEqual(release.project_version(self.root), '0.3.3.r314')
         self.git('diff', '--exit-code', '--', 'pixi.toml')
 
@@ -156,13 +157,14 @@ cargo() {
                 release.main(['--print-tag'])
             release.main(['--set-version', '0.2.7.beta.r304'])
             release.main(['--print-tag'])
-            output.assert_called_with('v0.2.7.beta.r304')
+            output.assert_called_with('v0.2.7.beta')
         self.assertEqual((self.root / 'pixi.toml').read_text(), '[package]\nversion = "0.2.7.beta"\n')
 
-    def test_release_tag_must_match_archive_version(self):
+    def test_release_tag_accepts_base_version_or_exact_legacy_revision(self):
         for mode in ('draft', 'publish'):
+            release.validate_release_tag(mode, 'v0.3.4', '0.3.4.r314')
             release.validate_release_tag(mode, 'v0.3.4.r314', '0.3.4.r314')
-            for tag in ('', 'v0.3.4', 'v0.3.3.r313', '0.3.4.r314', 'v0.3.4.r314\n'):
+            for tag in ('', 'v0.3.3', 'v0.3.4.r313', 'v0.3.4\n', 'v0.3.3.r313', '0.3.4.r314', 'v0.3.4.r314\n'):
                 with self.subTest(mode=mode, tag=tag):
                     with self.assertRaisesRegex(ValueError, 'source version'):
                         release.validate_release_tag(mode, tag, '0.3.4.r314')

@@ -67,11 +67,19 @@ def release_identity(version, revision, arch, source_version):
     return normalized, 'CPhasing.v%s.%s' % (normalized, platform_name)
 
 
+def release_tag(version):
+    return 'v' + pixi_package_version(full_project_version(version))
+
+
 def validate_release_tag(mode, tag, version):
     if mode not in ('artifacts', 'draft', 'publish'):
         raise ValueError('Choose artifacts, draft or publish as the release mode.')
-    if mode != 'artifacts' and tag != 'v' + version:
-        raise ValueError('Release tag must match the source version: v' + version)
+    if mode == 'artifacts':
+        return
+    expected = release_tag(version)
+    # Older releases included the exact source revision in the tag.
+    if tag not in (expected, 'v' + version):
+        raise ValueError('Release tag must match the source version: ' + expected)
 
 
 def version_fields(root):
@@ -413,7 +421,7 @@ def main(argv=None):
             parser.error('--version and --revision label archives. Use --set-version VERSION to update the project.')
         if args.set_version is not None:
             set_project_version(ROOT, args.set_version)
-        print('v' + full_project_version(project_version(ROOT)))
+        print(release_tag(project_version(ROOT)))
         return 0
     if args.jobs < 1:
         parser.error('Use a safe version label and a positive --jobs value.')

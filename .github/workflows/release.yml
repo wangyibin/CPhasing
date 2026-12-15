@@ -15,7 +15,7 @@ on:
           - draft
           - publish
       release_tag:
-        description: Release tag matching source version (e.g. v0.3.4.r314); required for draft or publish
+        description: Release tag matching source version (e.g. v0.3.4); required for draft or publish
         type: string
         default: ''
 
@@ -38,6 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.metadata.outputs.version }}
+      public_tag: ${{ steps.metadata.outputs.public_tag }}
       release_mode: ${{ steps.metadata.outputs.release_mode }}
       release_tag: ${{ steps.metadata.outputs.release_tag }}
     steps:
@@ -61,10 +62,11 @@ jobs:
           if plan['dirty']:
               raise SystemExit('Release source must be clean.')
           sys.path.insert(0, str(Path('scripts').resolve()))
-          from release import validate_release_tag
+          from release import release_tag, validate_release_tag
           validate_release_tag(os.environ['RELEASE_MODE'], os.environ['RELEASE_TAG'], plan['version'])
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('version=' + plan['version'] + '\n')
+              output.write('public_tag=' + release_tag(plan['version']) + '\n')
               output.write('release_mode=' + os.environ['RELEASE_MODE'] + '\n')
               output.write('release_tag=' + os.environ['RELEASE_TAG'] + '\n')
           print(json.dumps(plan, indent=2))
@@ -153,6 +155,7 @@ jobs:
       - name: Verify both archives and create Release
         env:
           RELEASE_MODE: ${{ needs.prepare.outputs.release_mode }}
+          PUBLIC_TAG: ${{ needs.prepare.outputs.public_tag }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
@@ -175,4 +178,4 @@ jobs:
           if [[ "$RELEASE_MODE" == draft ]]; then mode_args+=(--draft); fi
           gh release create "$RELEASE_TAG" "${assets[@]}" \
             --target "$GITHUB_SHA" "${mode_args[@]}" --generate-notes \
-            --title "CPhasing v${RELEASE_VERSION}"
+            --title "CPhasing ${PUBLIC_TAG}"

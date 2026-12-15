@@ -174,8 +174,8 @@ jobs:
             assets+=("release-artifacts/$archive" "release-artifacts/$archive.sha256")
           done
           (cd release-artifacts && sha256sum --check -- *.sha256)
-          mode_args=()
-          if [[ "$RELEASE_MODE" == draft ]]; then mode_args+=(--draft); fi
+          release_args=(--generate-notes)
+          if [[ "$RELEASE_MODE" == draft ]]; then release_args+=(--draft); fi
           gh release create "$RELEASE_TAG" "${assets[@]}" \
-            --target "$GITHUB_SHA" "${mode_args[@]}" --generate-notes \
+            --target "$GITHUB_SHA" "${release_args[@]}" \
             --title "CPhasing ${PUBLIC_TAG}"

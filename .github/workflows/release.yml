@@ -162,9 +162,13 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          # Recheck the tag after the long builds; never move an existing tag.
+          # Only supply a target when creating a new tag.
+          release_args=(--generate-notes)
           if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
             [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$GITHUB_SHA" ]]
+            release_args+=(--verify-tag)
+          else
+            release_args+=(--target "$GITHUB_SHA")
           fi
           assets=()
           for platform in linux-64 linux-aarch64; do
@@ -174,8 +178,7 @@ jobs:
             assets+=("release-artifacts/$archive" "release-artifacts/$archive.sha256")
           done
           (cd release-artifacts && sha256sum --check -- *.sha256)
-          release_args=(--generate-notes)
           if [[ "$RELEASE_MODE" == draft ]]; then release_args+=(--draft); fi
           gh release create "$RELEASE_TAG" "${assets[@]}" \
-            --target "$GITHUB_SHA" "${release_args[@]}" \
+            "${release_args[@]}" \
             --title "CPhasing ${PUBLIC_TAG}"
